@@ -1,0 +1,1516 @@
+use crate::{
+    blend::{blend_pixel, BlendMode},
+    canvas::CanvasBuffer,
+    color::Rgba,
+    error::{validate_dimensions, SpriteError},
+    palette::Palette,
+    tilemap::{TileGrid, TileRef, Tileset},
+};
+use serde::{Deserialize, Serialize};
+
+pub type LayerId = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ColorMode {
+    #[default]
+    Rgba,
+    Indexed { transparent_index: u8 },
+    Grayscale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TiledMode {
+    #[default]
+    None,
+    X,
+    Y,
+    Both,
+}
+
+impl TiledMode {
+    #[inline]
+    pub const fn wraps_x(self) -> bool {
+        matches!(self, Self::X | Self::Both)
+    }
+
+    #[inline]
+    pub const fn wraps_y(self) -> bool {
+        matches!(self, Self::Y | Self::Both)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SymmetryConfig {
+    pub horizontal: bool,
+    pub vertical: bool,
+    pub diagonal: bool,
+    /// Center X coordinate in pixel space (e.g. `16.0` on a 32px wide sprite).
+    pub x_axis: f32,
+    /// Center Y coordinate in pixel space.
+    pub y_axis: f32,
+}
+
+impl SymmetryConfig {
+    pub fn for_size(width: u32, height: u32) -> Self {
+        Self {
+            horizontal: false,
+            vertical: false,
+            diagonal: false,
+            x_axis: width as f32 * 0.5,
+            y_axis: height as f32 * 0.5,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GridConfig {
+    pub pixel_grid_visible: bool,
+    pub tile_grid_visible: bool,
+    pub snap_to_grid: bool,
+    pub grid_width: u32,
+    pub grid_height: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+}
+
+impl Default for GridConfig {
+    fn default() -> Self {
+        Self {
+            pixel_grid_visible: true,
+            tile_grid_visible: false,
+            snap_to_grid: false,
+            grid_width: 16,
+            grid_height: 16,
+            offset_x: 0,
+            offset_y: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TintMode {
+    #[default]
+    RedBlue,
+    Ghost,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnionSkinConfig {
+    pub enabled: bool,
+    pub prev_frames: usize,
+    pub next_frames: usize,
+    pub base_opacity: u8,
+    pub tint_mode: TintMode,
+    pub in_front: bool,
+    pub loop_tag: bool,
+}
+
+impl Default for OnionSkinConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            prev_frames: 1,
+            next_frames: 1,
+            base_opacity: 96,
+            tint_mode: TintMode::RedBlue,
+            in_front: false,
+            loop_tag: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PlaybackDirection {
+    #[default]
+    Forward,
+    Reverse,
+    PingPong,
+    PingPongReverse,
+}
+
+impl PlaybackDirection {
+    pub const fn to_aseprite_id(self) -> u8 {
+        match self {
+            Self::Forward => 0,
+            Self::Reverse => 1,
+            Self::PingPong => 2,
+            Self::PingPongReverse => 3,
+        }
+    }
+
+    pub const fn from_aseprite_id(id: u8) -> Self {
+        match id {
+            1 => Self::Reverse,
+            2 => Self::PingPong,
+            3 => Self::PingPongReverse,
+            _ => Self::Forward,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Frame {
+    pub duration_ms: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FrameTag {
+    pub id: u32,
+    pub name: String,
+    pub from: usize,
+    pub to: usize,
+    pub direction: PlaybackDirection,
+    pub color: Rgba,
+    pub repeat: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceKey {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    /// Optional 9-slice inner center `(x, y, width, height)` relative to slice origin.
+    pub center: Option<(i32, i32, u32, u32)>,
+    /// Optional pivot `(x, y)` relative to slice origin.
+    pub pivot: Option<(i32, i32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slice {
+    pub id: u32,
+    pub name: String,
+    pub color: Rgba,
+    pub key: SliceKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferenceImage {
+    pub buffer: CanvasBuffer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LayerKind {
+    Image,
+    Group,
+    Tilemap { tileset_id: u32 },
+    Reference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CelData {
+    Empty,
+    Image(CanvasBuffer),
+    Linked { source_frame: usize },
+    Tilemap(TileGrid),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cel {
+    pub opacity: u8,
+    pub z_index: i16,
+    pub x: i32,
+    pub y: i32,
+    pub data: CelData,
+}
+
+impl Cel {
+    pub fn empty() -> Self {
+        Self {
+            opacity: 255,
+            z_index: 0,
+            x: 0,
+            y: 0,
+            data: CelData::Empty,
+        }
+    }
+
+    pub fn with_image(buf: CanvasBuffer) -> Self {
+        Self {
+            opacity: 255,
+            z_index: 0,
+            x: 0,
+            y: 0,
+            data: CelData::Image(buf),
+        }
+    }
+
+    pub fn with_tilemap(grid: TileGrid) -> Self {
+        Self {
+            opacity: 255,
+            z_index: 0,
+            x: 0,
+            y: 0,
+            data: CelData::Tilemap(grid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Layer {
+    pub id: LayerId,
+    pub name: String,
+    pub kind: LayerKind,
+    pub parent_id: Option<LayerId>,
+    pub visible: bool,
+    pub locked: bool,
+    pub continuous: bool,
+    pub collapsed: bool,
+    pub opacity: u8,
+    pub blend_mode: BlendMode,
+    pub cels: Vec<Cel>,
+    pub reference: Option<ReferenceImage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Document {
+    pub name: String,
+    width: u32,
+    height: u32,
+    pub pixel_aspect: (u8, u8),
+    pub color_mode: ColorMode,
+    pub palette: Palette,
+    layers: Vec<Layer>,
+    frames: Vec<Frame>,
+    tags: Vec<FrameTag>,
+    slices: Vec<Slice>,
+    tilesets: Vec<Tileset>,
+    pub active_layer_id: LayerId,
+    pub active_frame: usize,
+    pub symmetry: SymmetryConfig,
+    pub tiled_mode: TiledMode,
+    pub grid: GridConfig,
+    pub onion_skin: OnionSkinConfig,
+    next_id: u32,
+}
+
+impl Document {
+    pub fn new(
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        color_mode: ColorMode,
+    ) -> Result<Self, SpriteError> {
+        validate_dimensions(width, height)?;
+        let initial_canvas = CanvasBuffer::new(width, height)?;
+        let layer_id = 1;
+        let layer = Layer {
+            id: layer_id,
+            name: "Layer 1".into(),
+            kind: LayerKind::Image,
+            parent_id: None,
+            visible: true,
+            locked: false,
+            continuous: false,
+            collapsed: false,
+            opacity: 255,
+            blend_mode: BlendMode::Normal,
+            cels: vec![Cel::with_image(initial_canvas)],
+            reference: None,
+        };
+        let palette = match color_mode {
+            ColorMode::Grayscale => Palette::preset("grayscale-16").unwrap_or_default(),
+            _ => Palette::default(),
+        };
+
+        Ok(Self {
+            name: name.into(),
+            width,
+            height,
+            pixel_aspect: (1, 1),
+            color_mode,
+            palette,
+            layers: vec![layer],
+            frames: vec![Frame { duration_ms: 100 }],
+            tags: Vec::new(),
+            slices: Vec::new(),
+            tilesets: Vec::new(),
+            active_layer_id: layer_id,
+            active_frame: 0,
+            symmetry: SymmetryConfig::for_size(width, height),
+            tiled_mode: TiledMode::None,
+            grid: GridConfig::default(),
+            onion_skin: OnionSkinConfig::default(),
+            next_id: 2,
+        })
+    }
+
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[inline]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[inline]
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    #[inline]
+    pub fn frames(&self) -> &[Frame] {
+        &self.frames
+    }
+
+    #[inline]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    #[inline]
+    pub fn tags(&self) -> &[FrameTag] {
+        &self.tags
+    }
+
+    #[inline]
+    pub fn slices(&self) -> &[Slice] {
+        &self.slices
+    }
+
+    #[inline]
+    pub fn tilesets(&self) -> &[Tileset] {
+        &self.tilesets
+    }
+
+    pub fn tileset(&self, tileset_id: u32) -> Option<&Tileset> {
+        self.tilesets.iter().find(|t| t.id == tileset_id)
+    }
+
+    pub fn tileset_mut(&mut self, tileset_id: u32) -> Option<&mut Tileset> {
+        self.tilesets.iter_mut().find(|t| t.id == tileset_id)
+    }
+
+    pub fn layer(&self, id: LayerId) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn layer_mut(&mut self, id: LayerId) -> Option<&mut Layer> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+
+    pub fn is_layer_effectively_visible(&self, layer_id: LayerId) -> bool {
+        let mut cur = self.layer(layer_id);
+        while let Some(l) = cur {
+            if !l.visible {
+                return false;
+            }
+            cur = l.parent_id.and_then(|pid| self.layer(pid));
+        }
+        true
+    }
+
+    pub fn is_layer_effectively_locked(&self, layer_id: LayerId) -> bool {
+        let mut cur = self.layer(layer_id);
+        while let Some(l) = cur {
+            if l.locked {
+                return true;
+            }
+            cur = l.parent_id.and_then(|pid| self.layer(pid));
+        }
+        false
+    }
+
+    pub fn coerce_color(&self, color: Rgba) -> Rgba {
+        if color.a == 0 {
+            return Rgba::TRANSPARENT;
+        }
+        match self.color_mode {
+            ColorMode::Rgba => color,
+            ColorMode::Grayscale => color.to_grayscale(),
+            ColorMode::Indexed { transparent_index } => {
+                let idx = self
+                    .palette
+                    .nearest_color_index(Rgba::new(color.r, color.g, color.b, 255), Some(transparent_index as usize));
+                let mapped = self.palette.get(idx).unwrap_or(color);
+                Rgba::new(mapped.r, mapped.g, mapped.b, color.a)
+            }
+        }
+    }
+
+    pub fn set_color_mode(&mut self, mode: ColorMode) {
+        self.color_mode = mode;
+        if matches!(mode, ColorMode::Rgba) {
+            return;
+        }
+        let palette = self.palette.clone();
+        for layer in &mut self.layers {
+            for cel in &mut layer.cels {
+                if let CelData::Image(buf) = &mut cel.data {
+                    for chunk in buf.raw_rgba_mut().chunks_exact_mut(4) {
+                        if chunk[3] == 0 {
+                            continue;
+                        }
+                        let src = Rgba::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+                        let coerced = match mode {
+                            ColorMode::Rgba => src,
+                            ColorMode::Grayscale => src.to_grayscale(),
+                            ColorMode::Indexed { transparent_index } => {
+                                let idx = palette.nearest_color_index(
+                                    Rgba::new(src.r, src.g, src.b, 255),
+                                    Some(transparent_index as usize),
+                                );
+                                let c = palette.get(idx).unwrap_or(src);
+                                Rgba::new(c.r, c.g, c.b, src.a)
+                            }
+                        };
+                        chunk[0] = coerced.r;
+                        chunk[1] = coerced.g;
+                        chunk[2] = coerced.b;
+                        chunk[3] = coerced.a;
+                    }
+                }
+            }
+        }
+    }
+
+    // --- Layer Management ---
+
+    pub fn add_image_layer(
+        &mut self,
+        name: impl Into<String>,
+        parent_id: Option<LayerId>,
+    ) -> Result<LayerId, SpriteError> {
+        if let Some(pid) = parent_id {
+            let parent = self.layer(pid).ok_or(SpriteError::LayerNotFound { layer_id: pid })?;
+            if parent.kind != LayerKind::Group {
+                return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
+            }
+        }
+        let id = self.alloc_id();
+        let mut cels = Vec::with_capacity(self.frames.len());
+        for _ in 0..self.frames.len() {
+            cels.push(Cel::with_image(CanvasBuffer::new(self.width, self.height)?));
+        }
+        self.layers.push(Layer {
+            id,
+            name: name.into(),
+            kind: LayerKind::Image,
+            parent_id,
+            visible: true,
+            locked: false,
+            continuous: false,
+            collapsed: false,
+            opacity: 255,
+            blend_mode: BlendMode::Normal,
+            cels,
+            reference: None,
+        });
+        self.active_layer_id = id;
+        Ok(id)
+    }
+
+    pub fn add_group_layer(
+        &mut self,
+        name: impl Into<String>,
+        parent_id: Option<LayerId>,
+    ) -> Result<LayerId, SpriteError> {
+        if let Some(pid) = parent_id {
+            let parent = self.layer(pid).ok_or(SpriteError::LayerNotFound { layer_id: pid })?;
+            if parent.kind != LayerKind::Group {
+                return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
+            }
+        }
+        let id = self.alloc_id();
+        self.layers.push(Layer {
+            id,
+            name: name.into(),
+            kind: LayerKind::Group,
+            parent_id,
+            visible: true,
+            locked: false,
+            continuous: false,
+            collapsed: false,
+            opacity: 255,
+            blend_mode: BlendMode::Normal,
+            cels: Vec::new(),
+            reference: None,
+        });
+        Ok(id)
+    }
+
+    pub fn add_tilemap_layer(
+        &mut self,
+        name: impl Into<String>,
+        tile_width: u32,
+        tile_height: u32,
+        parent_id: Option<LayerId>,
+    ) -> Result<(LayerId, u32), SpriteError> {
+        validate_dimensions(tile_width, tile_height)?;
+        if let Some(pid) = parent_id {
+            let parent = self.layer(pid).ok_or(SpriteError::LayerNotFound { layer_id: pid })?;
+            if parent.kind != LayerKind::Group {
+                return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
+            }
+        }
+        let tileset_id = self.alloc_id();
+        let name_str = name.into();
+        let tileset = Tileset::new(tileset_id, format!("{name_str} Tileset"), tile_width, tile_height)?;
+        self.tilesets.push(tileset);
+
+        let cols = self.width.div_ceil(tile_width);
+        let rows = self.height.div_ceil(tile_height);
+        let layer_id = self.alloc_id();
+        let cels = (0..self.frames.len())
+            .map(|_| Cel::with_tilemap(TileGrid::new(cols, rows)))
+            .collect();
+        self.layers.push(Layer {
+            id: layer_id,
+            name: name_str,
+            kind: LayerKind::Tilemap { tileset_id },
+            parent_id,
+            visible: true,
+            locked: false,
+            continuous: false,
+            collapsed: false,
+            opacity: 255,
+            blend_mode: BlendMode::Normal,
+            cels,
+            reference: None,
+        });
+        self.active_layer_id = layer_id;
+        Ok((layer_id, tileset_id))
+    }
+
+    pub fn add_reference_layer(
+        &mut self,
+        name: impl Into<String>,
+        reference: ReferenceImage,
+    ) -> Result<LayerId, SpriteError> {
+        let id = self.alloc_id();
+        self.layers.push(Layer {
+            id,
+            name: name.into(),
+            kind: LayerKind::Reference,
+            parent_id: None,
+            visible: true,
+            locked: false,
+            continuous: false,
+            collapsed: false,
+            opacity: 140,
+            blend_mode: BlendMode::Normal,
+            cels: Vec::new(),
+            reference: Some(reference),
+        });
+        Ok(id)
+    }
+
+    pub fn add_tile_to_tileset(&mut self, tileset_id: u32, tile: CanvasBuffer) -> Result<u32, SpriteError> {
+        let ts = self
+            .tileset_mut(tileset_id)
+            .ok_or(SpriteError::TilesetNotFound { tileset_id })?;
+        ts.add_tile(tile)
+    }
+
+    pub fn set_tilemap_cell(
+        &mut self,
+        layer_id: LayerId,
+        frame: usize,
+        col: u32,
+        row: u32,
+        tile: TileRef,
+    ) -> Result<(), SpriteError> {
+        if frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame,
+                total: self.frames.len(),
+            });
+        }
+        if self.is_layer_effectively_locked(layer_id) {
+            let name = self.layer(layer_id).map(|l| l.name.clone()).unwrap_or_default();
+            return Err(SpriteError::LayerLocked { name });
+        }
+        let target_frame = self.resolve_cel_source_frame(layer_id, frame)?;
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        let LayerKind::Tilemap { tileset_id } = layer.kind else {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        };
+        let _ = tileset_id;
+        if let CelData::Tilemap(grid) = &mut layer.cels[target_frame].data {
+            grid.set(col, row, tile);
+            Ok(())
+        } else {
+            Err(SpriteError::IncompatibleLayerKind { layer_id })
+        }
+    }
+
+    pub fn set_layer_visible(&mut self, layer_id: LayerId, visible: bool) -> Result<(), SpriteError> {
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        layer.visible = visible;
+        Ok(())
+    }
+
+    pub fn set_layer_locked(&mut self, layer_id: LayerId, locked: bool) -> Result<(), SpriteError> {
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        layer.locked = locked;
+        Ok(())
+    }
+
+    pub fn set_layer_opacity(&mut self, layer_id: LayerId, opacity: u8) -> Result<(), SpriteError> {
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        layer.opacity = opacity;
+        Ok(())
+    }
+
+    pub fn set_layer_blend_mode(&mut self, layer_id: LayerId, mode: BlendMode) -> Result<(), SpriteError> {
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        layer.blend_mode = mode;
+        Ok(())
+    }
+
+    pub fn rename_layer(&mut self, layer_id: LayerId, name: impl Into<String>) -> Result<(), SpriteError> {
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        layer.name = name.into();
+        Ok(())
+    }
+
+    pub fn duplicate_layer(&mut self, layer_id: LayerId) -> Result<LayerId, SpriteError> {
+        let idx = self
+            .layers
+            .iter()
+            .position(|l| l.id == layer_id)
+            .ok_or(SpriteError::LayerNotFound { layer_id })?;
+        let mut cloned = self.layers[idx].clone();
+        let new_id = self.alloc_id();
+        cloned.id = new_id;
+        cloned.name = format!("{} Copy", cloned.name);
+        self.layers.insert(idx + 1, cloned);
+        self.active_layer_id = new_id;
+        Ok(new_id)
+    }
+
+    pub fn delete_layer(&mut self, layer_id: LayerId) -> Result<(), SpriteError> {
+        let drawables = self
+            .layers
+            .iter()
+            .filter(|l| matches!(l.kind, LayerKind::Image | LayerKind::Tilemap { .. }))
+            .count();
+        let target = self.layer(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if drawables <= 1 && matches!(target.kind, LayerKind::Image | LayerKind::Tilemap { .. }) {
+            return Err(SpriteError::InvalidArgument {
+                message: "Cannot delete the last drawable layer".into(),
+            });
+        }
+        // Collect layer_id and any nested group children
+        let mut to_remove = vec![layer_id];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for l in &self.layers {
+                if let Some(pid) = l.parent_id {
+                    if to_remove.contains(&pid) && !to_remove.contains(&l.id) {
+                        to_remove.push(l.id);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        self.layers.retain(|l| !to_remove.contains(&l.id));
+        if to_remove.contains(&self.active_layer_id) {
+            if let Some(first) = self
+                .layers
+                .iter()
+                .rev()
+                .find(|l| matches!(l.kind, LayerKind::Image | LayerKind::Tilemap { .. }))
+                .or_else(|| self.layers.last())
+            {
+                self.active_layer_id = first.id;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn move_layer(&mut self, layer_id: LayerId, new_index: usize) -> Result<(), SpriteError> {
+        let idx = self
+            .layers
+            .iter()
+            .position(|l| l.id == layer_id)
+            .ok_or(SpriteError::LayerNotFound { layer_id })?;
+        let layer = self.layers.remove(idx);
+        let dest = new_index.min(self.layers.len());
+        self.layers.insert(dest, layer);
+        Ok(())
+    }
+
+    pub fn merge_layer_down(&mut self, layer_id: LayerId) -> Result<LayerId, SpriteError> {
+        let idx = self
+            .layers
+            .iter()
+            .position(|l| l.id == layer_id)
+            .ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if idx == 0 {
+            return Err(SpriteError::InvalidArgument {
+                message: "Bottom layer has no layer below to merge into".into(),
+            });
+        }
+        let lower_id = self.layers[idx - 1].id;
+        if self.layers[idx].kind != LayerKind::Image || self.layers[idx - 1].kind != LayerKind::Image {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
+
+        let frame_count = self.frames.len();
+        let mut merged_cels = Vec::with_capacity(frame_count);
+        for f in 0..frame_count {
+            let mut canvas = CanvasBuffer::new(self.width, self.height)?;
+            self.composite_single_layer_cel(&self.layers[idx - 1], f, &mut canvas);
+            self.composite_single_layer_cel(&self.layers[idx], f, &mut canvas);
+            merged_cels.push(Cel::with_image(canvas));
+        }
+
+        self.layers[idx - 1].cels = merged_cels;
+        self.layers.remove(idx);
+        self.active_layer_id = lower_id;
+        Ok(lower_id)
+    }
+
+    pub fn flatten_visible_layers(&mut self) -> Result<LayerId, SpriteError> {
+        let frame_count = self.frames.len();
+        let mut cels = Vec::with_capacity(frame_count);
+        for f in 0..frame_count {
+            cels.push(Cel::with_image(self.composite_frame(f, false)));
+        }
+        let id = self.alloc_id();
+        self.layers = vec![Layer {
+            id,
+            name: "Flattened".into(),
+            kind: LayerKind::Image,
+            parent_id: None,
+            visible: true,
+            locked: false,
+            continuous: false,
+            collapsed: false,
+            opacity: 255,
+            blend_mode: BlendMode::Normal,
+            cels,
+            reference: None,
+        }];
+        self.active_layer_id = id;
+        Ok(id)
+    }
+
+    // --- Frames, Cels & Linked Cels ---
+
+    pub fn cel(&self, layer_id: LayerId, frame: usize) -> Option<&Cel> {
+        self.layer(layer_id)?.cels.get(frame)
+    }
+
+    pub fn resolve_cel_source_frame(&self, layer_id: LayerId, frame: usize) -> Result<usize, SpriteError> {
+        let layer = self.layer(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if frame >= layer.cels.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame,
+                total: layer.cels.len(),
+            });
+        }
+        let mut cur = frame;
+        let mut hops = 0usize;
+        while let CelData::Linked { source_frame } = layer.cels[cur].data {
+            if source_frame >= layer.cels.len() || hops > layer.cels.len() {
+                break;
+            }
+            cur = source_frame;
+            hops += 1;
+        }
+        Ok(cur)
+    }
+
+    pub fn cel_image_buffer(&self, layer_id: LayerId, frame: usize) -> Result<Option<&CanvasBuffer>, SpriteError> {
+        let src = self.resolve_cel_source_frame(layer_id, frame)?;
+        let layer = self.layer(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        match &layer.cels[src].data {
+            CelData::Image(buf) => Ok(Some(buf)),
+            CelData::Empty => Ok(None),
+            _ => Err(SpriteError::IncompatibleLayerKind { layer_id }),
+        }
+    }
+
+    pub fn ensure_editable_cel_buffer(
+        &mut self,
+        layer_id: LayerId,
+        frame: usize,
+    ) -> Result<&mut CanvasBuffer, SpriteError> {
+        if frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame,
+                total: self.frames.len(),
+            });
+        }
+        if self.is_layer_effectively_locked(layer_id) || !self.is_layer_effectively_visible(layer_id) {
+            let name = self.layer(layer_id).map(|l| l.name.clone()).unwrap_or_default();
+            return Err(SpriteError::LayerLocked { name });
+        }
+        let src = self.resolve_cel_source_frame(layer_id, frame)?;
+        let w = self.width;
+        let h = self.height;
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if layer.kind != LayerKind::Image {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
+        if matches!(layer.cels[src].data, CelData::Empty) {
+            layer.cels[src].data = CelData::Image(CanvasBuffer::new(w, h)?);
+        }
+        match &mut layer.cels[src].data {
+            CelData::Image(buf) => Ok(buf),
+            _ => Err(SpriteError::IncompatibleLayerKind { layer_id }),
+        }
+    }
+
+    pub fn set_cel_pixel(
+        &mut self,
+        layer_id: LayerId,
+        frame: usize,
+        x: i32,
+        y: i32,
+        color: Rgba,
+    ) -> Result<(), SpriteError> {
+        let coerced = self.coerce_color(color);
+        let buf = self.ensure_editable_cel_buffer(layer_id, frame)?;
+        buf.set_pixel(x, y, coerced);
+        Ok(())
+    }
+
+    pub fn link_cels(&mut self, layer_id: LayerId, frames: &[usize]) -> Result<(), SpriteError> {
+        if frames.len() < 2 {
+            return Ok(());
+        }
+        let total = self.frames.len();
+        let mut sorted: Vec<usize> = frames.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        if let Some(&bad) = sorted.iter().find(|&&f| f >= total) {
+            return Err(SpriteError::FrameOutOfRange { frame: bad, total });
+        }
+
+        let root = self.resolve_cel_source_frame(layer_id, sorted[0])?;
+        let canonical = sorted[0].min(root);
+        let w = self.width;
+        let h = self.height;
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if !matches!(layer.kind, LayerKind::Image | LayerKind::Tilemap { .. }) {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
+
+        // Ensure canonical frame owns concrete data rather than a link
+        if let CelData::Linked { source_frame } = layer.cels[canonical].data {
+            let concrete = layer.cels[source_frame].data.clone();
+            layer.cels[canonical].data = concrete;
+        } else if matches!(layer.cels[canonical].data, CelData::Empty) && layer.kind == LayerKind::Image {
+            layer.cels[canonical].data = CelData::Image(CanvasBuffer::new(w, h)?);
+        }
+
+        for &f in &sorted {
+            if f != canonical {
+                layer.cels[f].data = CelData::Linked {
+                    source_frame: canonical,
+                };
+            }
+        }
+        Ok(())
+    }
+
+    pub fn unlink_cel(&mut self, layer_id: LayerId, frame: usize) -> Result<(), SpriteError> {
+        let src = self.resolve_cel_source_frame(layer_id, frame)?;
+        if src == frame {
+            return Ok(());
+        }
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        let cloned_data = layer.cels[src].data.clone();
+        layer.cels[frame].data = cloned_data;
+        Ok(())
+    }
+
+    pub fn clear_cel(&mut self, layer_id: LayerId, frame: usize) -> Result<(), SpriteError> {
+        if frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame,
+                total: self.frames.len(),
+            });
+        }
+        let w = self.width;
+        let h = self.height;
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        match layer.kind {
+            LayerKind::Image => {
+                layer.cels[frame].data = CelData::Image(CanvasBuffer::new(w, h)?);
+            }
+            LayerKind::Tilemap { tileset_id } => {
+                let (tw, th) = self
+                    .tilesets
+                    .iter()
+                    .find(|t| t.id == tileset_id)
+                    .map(|t| (t.tile_width, t.tile_height))
+                    .unwrap_or((16, 16));
+                let layer_mut = self.layers.iter_mut().find(|l| l.id == layer_id).unwrap();
+                layer_mut.cels[frame].data =
+                    CelData::Tilemap(TileGrid::new(w.div_ceil(tw), h.div_ceil(th)));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub fn set_cel_properties(
+        &mut self,
+        layer_id: LayerId,
+        frame: usize,
+        opacity: Option<u8>,
+        z_index: Option<i16>,
+        offset: Option<(i32, i32)>,
+    ) -> Result<(), SpriteError> {
+        let total = self.frames.len();
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        let cel = layer.cels.get_mut(frame).ok_or(SpriteError::FrameOutOfRange { frame, total })?;
+        if let Some(op) = opacity {
+            cel.opacity = op;
+        }
+        if let Some(z) = z_index {
+            cel.z_index = z;
+        }
+        if let Some((x, y)) = offset {
+            cel.x = x;
+            cel.y = y;
+        }
+        Ok(())
+    }
+
+    pub fn add_frame(&mut self, duration_ms: u16) -> Result<usize, SpriteError> {
+        let duration_ms = duration_ms.max(1);
+        let insert_idx = self.frames.len();
+        self.frames.push(Frame { duration_ms });
+
+        let tileset_dims: Vec<(u32, u32, u32)> = self
+            .tilesets
+            .iter()
+            .map(|t| (t.id, t.tile_width, t.tile_height))
+            .collect();
+
+        for layer in &mut self.layers {
+            match layer.kind {
+                LayerKind::Image => {
+                    if layer.continuous && insert_idx > 0 {
+                        let src = match layer.cels[insert_idx - 1].data {
+                            CelData::Linked { source_frame } => source_frame,
+                            _ => insert_idx - 1,
+                        };
+                        layer.cels.push(Cel {
+                            opacity: 255,
+                            z_index: 0,
+                            x: 0,
+                            y: 0,
+                            data: CelData::Linked { source_frame: src },
+                        });
+                    } else {
+                        layer
+                            .cels
+                            .push(Cel::with_image(CanvasBuffer::new(self.width, self.height)?));
+                    }
+                }
+                LayerKind::Tilemap { tileset_id } => {
+                    let (tw, th) = tileset_dims
+                        .iter()
+                        .find(|(id, _, _)| *id == tileset_id)
+                        .map(|(_, w, h)| (*w, *h))
+                        .unwrap_or((16, 16));
+                    layer.cels.push(Cel::with_tilemap(TileGrid::new(
+                        self.width.div_ceil(tw),
+                        self.height.div_ceil(th),
+                    )));
+                }
+                LayerKind::Group | LayerKind::Reference => {}
+            }
+        }
+        self.active_frame = insert_idx;
+        Ok(insert_idx)
+    }
+
+    pub fn duplicate_frame(&mut self, source_frame: usize) -> Result<usize, SpriteError> {
+        if source_frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame: source_frame,
+                total: self.frames.len(),
+            });
+        }
+        let duration_ms = self.frames[source_frame].duration_ms;
+        let insert_at = source_frame + 1;
+        self.frames.insert(insert_at, Frame { duration_ms });
+
+        for layer in &mut self.layers {
+            if !matches!(layer.kind, LayerKind::Image | LayerKind::Tilemap { .. }) {
+                continue;
+            }
+            // Shift any existing linked source_frame references >= insert_at
+            for cel in &mut layer.cels {
+                if let CelData::Linked { source_frame: sf } = &mut cel.data {
+                    if *sf >= insert_at {
+                        *sf += 1;
+                    }
+                }
+            }
+            let new_cel = if layer.continuous {
+                let root = match layer.cels[source_frame].data {
+                    CelData::Linked { source_frame: sf } => sf,
+                    _ => source_frame,
+                };
+                Cel {
+                    data: CelData::Linked { source_frame: root },
+                    ..layer.cels[source_frame].clone()
+                }
+            } else {
+                let concrete_idx = match layer.cels[source_frame].data {
+                    CelData::Linked { source_frame: sf } => sf,
+                    _ => source_frame,
+                };
+                Cel {
+                    data: layer.cels[concrete_idx].data.clone(),
+                    ..layer.cels[source_frame].clone()
+                }
+            };
+            layer.cels.insert(insert_at, new_cel);
+        }
+
+        for tag in &mut self.tags {
+            if tag.from > source_frame {
+                tag.from += 1;
+            }
+            if tag.to >= source_frame {
+                tag.to += 1;
+            }
+        }
+        self.active_frame = insert_at;
+        Ok(insert_at)
+    }
+
+    pub fn delete_frame(&mut self, frame: usize) -> Result<(), SpriteError> {
+        if self.frames.len() <= 1 {
+            return Err(SpriteError::CannotDeleteLastFrame);
+        }
+        if frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame,
+                total: self.frames.len(),
+            });
+        }
+
+        for layer in &mut self.layers {
+            if layer.cels.is_empty() {
+                continue;
+            }
+            // If `frame` owns concrete data and later cels link to `frame`, promote the earliest dependent cel!
+            let dependents: Vec<usize> = layer
+                .cels
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cel)| match cel.data {
+                    CelData::Linked { source_frame } if source_frame == frame && idx != frame => {
+                        Some(idx)
+                    }
+                    _ => None,
+                })
+                .collect();
+
+            if let Some(&promoted_idx) = dependents.first() {
+                let owned_data = layer.cels[frame].data.clone();
+                layer.cels[promoted_idx].data = owned_data;
+                for &dep_idx in dependents.iter().skip(1) {
+                    layer.cels[dep_idx].data = CelData::Linked {
+                        source_frame: promoted_idx,
+                    };
+                }
+            }
+
+            layer.cels.remove(frame);
+
+            // Decrement any source_frame > deleted `frame`
+            for cel in &mut layer.cels {
+                if let CelData::Linked { source_frame } = &mut cel.data {
+                    if *source_frame > frame {
+                        *source_frame -= 1;
+                    }
+                }
+            }
+        }
+
+        self.frames.remove(frame);
+        let max_frame = self.frames.len() - 1;
+        self.tags.retain_mut(|tag| {
+            if tag.from == frame && tag.to == frame {
+                return false;
+            }
+            if tag.from > frame {
+                tag.from -= 1;
+            }
+            if tag.to >= frame && tag.to > 0 {
+                tag.to = (tag.to - 1).min(max_frame);
+            }
+            tag.from <= tag.to
+        });
+        if self.active_frame >= self.frames.len() {
+            self.active_frame = max_frame;
+        }
+        Ok(())
+    }
+
+    pub fn set_frame_duration(&mut self, frame: usize, duration_ms: u16) -> Result<(), SpriteError> {
+        let total = self.frames.len();
+        let f = self
+            .frames
+            .get_mut(frame)
+            .ok_or(SpriteError::FrameOutOfRange { frame, total })?;
+        f.duration_ms = duration_ms.max(1);
+        Ok(())
+    }
+
+    // --- Frame Tags & Playback ---
+
+    pub fn add_frame_tag(
+        &mut self,
+        name: impl Into<String>,
+        from: usize,
+        to: usize,
+        direction: PlaybackDirection,
+        color: Rgba,
+    ) -> Result<u32, SpriteError> {
+        let total = self.frames.len();
+        if from > to || to >= total {
+            return Err(SpriteError::FrameOutOfRange {
+                frame: to.max(from),
+                total,
+            });
+        }
+        let id = self.alloc_id();
+        self.tags.push(FrameTag {
+            id,
+            name: name.into(),
+            from,
+            to,
+            direction,
+            color,
+            repeat: 0,
+        });
+        Ok(id)
+    }
+
+    pub fn remove_frame_tag(&mut self, tag_id: u32) {
+        self.tags.retain(|t| t.id != tag_id);
+    }
+
+    pub fn playback_sequence(&self, tag_id: Option<u32>) -> Result<Vec<usize>, SpriteError> {
+        let (from, to, direction) = if let Some(tid) = tag_id {
+            let tag = self.tags.iter().find(|t| t.id == tid).ok_or_else(|| {
+                SpriteError::InvalidArgument {
+                    message: format!("Frame tag {tid} not found"),
+                }
+            })?;
+            (tag.from, tag.to.min(self.frames.len() - 1), tag.direction)
+        } else {
+            (0, self.frames.len() - 1, PlaybackDirection::Forward)
+        };
+
+        let seq: Vec<usize> = match direction {
+            PlaybackDirection::Forward => (from..=to).collect(),
+            PlaybackDirection::Reverse => (from..=to).rev().collect(),
+            PlaybackDirection::PingPong => {
+                let mut v: Vec<usize> = (from..=to).collect();
+                if to > from + 1 {
+                    v.extend(((from + 1)..to).rev());
+                }
+                v
+            }
+            PlaybackDirection::PingPongReverse => {
+                let mut v: Vec<usize> = (from..=to).rev().collect();
+                if to > from + 1 {
+                    v.extend((from + 1)..to);
+                }
+                v
+            }
+        };
+        Ok(seq)
+    }
+
+    // --- Slices & Onion Skin ---
+
+    pub fn add_slice(&mut self, mut slice: Slice) -> u32 {
+        let id = self.alloc_id();
+        slice.id = id;
+        self.slices.push(slice);
+        id
+    }
+
+    pub fn update_slice(&mut self, slice: Slice) -> Result<(), SpriteError> {
+        let existing = self
+            .slices
+            .iter_mut()
+            .find(|s| s.id == slice.id)
+            .ok_or_else(|| SpriteError::InvalidArgument {
+                message: format!("Slice {} not found", slice.id),
+            })?;
+        *existing = slice;
+        Ok(())
+    }
+
+    pub fn remove_slice(&mut self, slice_id: u32) {
+        self.slices.retain(|s| s.id != slice_id);
+    }
+
+    pub fn set_onion_skin(
+        &mut self,
+        enabled: bool,
+        prev_frames: usize,
+        next_frames: usize,
+        base_opacity: u8,
+        tint_mode: TintMode,
+        in_front: bool,
+    ) {
+        self.onion_skin.enabled = enabled;
+        self.onion_skin.prev_frames = prev_frames;
+        self.onion_skin.next_frames = next_frames;
+        self.onion_skin.base_opacity = base_opacity;
+        self.onion_skin.tint_mode = tint_mode;
+        self.onion_skin.in_front = in_front;
+    }
+
+    // --- Sprite & Canvas Resize ---
+
+    pub fn resize_canvas(&mut self, new_width: u32, new_height: u32, offset_x: i32, offset_y: i32) -> Result<(), SpriteError> {
+        validate_dimensions(new_width, new_height)?;
+        for layer in &mut self.layers {
+            for cel in &mut layer.cels {
+                if let CelData::Image(buf) = &mut cel.data {
+                    *buf = buf.resize_canvas(new_width, new_height, offset_x, offset_y)?;
+                }
+            }
+        }
+        self.width = new_width;
+        self.height = new_height;
+        self.symmetry.x_axis = new_width as f32 * 0.5;
+        self.symmetry.y_axis = new_height as f32 * 0.5;
+        Ok(())
+    }
+
+    pub fn resize_sprite_nearest(&mut self, new_width: u32, new_height: u32) -> Result<(), SpriteError> {
+        validate_dimensions(new_width, new_height)?;
+        for layer in &mut self.layers {
+            for cel in &mut layer.cels {
+                if let CelData::Image(buf) = &mut cel.data {
+                    *buf = buf.scale_nearest(new_width, new_height)?;
+                }
+            }
+        }
+        self.width = new_width;
+        self.height = new_height;
+        self.symmetry.x_axis = new_width as f32 * 0.5;
+        self.symmetry.y_axis = new_height as f32 * 0.5;
+        Ok(())
+    }
+
+    // --- Hierarchical Compositor ---
+
+    fn composite_single_layer_cel(&self, layer: &Layer, frame: usize, dst: &mut CanvasBuffer) {
+        if !layer.visible || layer.opacity == 0 {
+            return;
+        }
+        let Some(cel_meta) = layer.cels.get(frame) else {
+            return;
+        };
+        if cel_meta.opacity == 0 {
+            return;
+        }
+        let src_frame = match cel_meta.data {
+            CelData::Linked { source_frame } => source_frame.min(layer.cels.len().saturating_sub(1)),
+            _ => frame,
+        };
+        let combined_opacity = ((layer.opacity as u16 * cel_meta.opacity as u16) / 255) as u8;
+        match &layer.cels[src_frame].data {
+            CelData::Empty | CelData::Linked { .. } => {}
+            CelData::Image(buf) => {
+                for y in 0..buf.height() as i32 {
+                    let dy = y + cel_meta.y;
+                    if dy < 0 || dy >= dst.height() as i32 {
+                        continue;
+                    }
+                    for x in 0..buf.width() as i32 {
+                        let dx = x + cel_meta.x;
+                        if dx < 0 || dx >= dst.width() as i32 {
+                            continue;
+                        }
+                        let src_px = buf.get_pixel(x, y);
+                        if src_px.a == 0 {
+                            continue;
+                        }
+                        let cur = dst.get_pixel(dx, dy);
+                        dst.set_pixel(dx, dy, blend_pixel(cur, src_px, layer.blend_mode, combined_opacity));
+                    }
+                }
+            }
+            CelData::Tilemap(grid) => {
+                if let LayerKind::Tilemap { tileset_id } = layer.kind {
+                    if let Some(ts) = self.tileset(tileset_id) {
+                        grid.composite_onto(
+                            dst,
+                            ts,
+                            cel_meta.x,
+                            cel_meta.y,
+                            layer.blend_mode,
+                            combined_opacity,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn composite_group_children(
+        &self,
+        parent_id: Option<LayerId>,
+        frame: usize,
+        include_editor_overlays: bool,
+        dst: &mut CanvasBuffer,
+    ) {
+        // Collect direct children of `parent_id` in layer order, sorted stably by cel `z_index`
+        let mut items: Vec<(i16, usize, &Layer)> = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.parent_id == parent_id && l.visible && l.opacity > 0)
+            .map(|(order, l)| {
+                let z = l.cels.get(frame).map(|c| c.z_index).unwrap_or(0);
+                (z, order, l)
+            })
+            .collect();
+
+        items.sort_by_key(|&(z, order, _)| (z, order));
+
+        for (_, _, layer) in items {
+            match layer.kind {
+                LayerKind::Image | LayerKind::Tilemap { .. } => {
+                    self.composite_single_layer_cel(layer, frame, dst);
+                }
+                LayerKind::Group => {
+                    if layer.opacity == 255 && layer.blend_mode == BlendMode::Normal {
+                        self.composite_group_children(Some(layer.id), frame, include_editor_overlays, dst);
+                    } else if let Ok(mut group_buf) = CanvasBuffer::new(self.width, self.height) {
+                        self.composite_group_children(
+                            Some(layer.id),
+                            frame,
+                            include_editor_overlays,
+                            &mut group_buf,
+                        );
+                        for y in 0..self.height as i32 {
+                            for x in 0..self.width as i32 {
+                                let spx = group_buf.get_pixel(x, y);
+                                if spx.a > 0 {
+                                    let cur = dst.get_pixel(x, y);
+                                    dst.set_pixel(x, y, blend_pixel(cur, spx, layer.blend_mode, layer.opacity));
+                                }
+                            }
+                        }
+                    }
+                }
+                LayerKind::Reference => {
+                    if include_editor_overlays {
+                        if let Some(ref_img) = &layer.reference {
+                            if let Ok(scaled) = ref_img.buffer.scale_nearest(self.width, self.height) {
+                                for y in 0..self.height as i32 {
+                                    for x in 0..self.width as i32 {
+                                        let spx = scaled.get_pixel(x, y);
+                                        if spx.a > 0 {
+                                            let cur = dst.get_pixel(x, y);
+                                            dst.set_pixel(
+                                                x,
+                                                y,
+                                                blend_pixel(cur, spx, layer.blend_mode, layer.opacity),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn render_onion_ghost(&self, target_frame: usize, is_prev: bool, step: usize, max_steps: usize, dst: &mut CanvasBuffer) {
+        let mut raw = CanvasBuffer::new(self.width, self.height).expect("valid document dimensions");
+        self.composite_group_children(None, target_frame, false, &mut raw);
+
+        let falloff = (max_steps.saturating_sub(step - 1) as f32) / (max_steps.max(1) as f32);
+        let alpha_scale = ((self.onion_skin.base_opacity as f32) * falloff).round().clamp(8.0, 255.0) as u8;
+
+        for y in 0..self.height as i32 {
+            for x in 0..self.width as i32 {
+                let mut px = raw.get_pixel(x, y);
+                if px.a == 0 {
+                    continue;
+                }
+                if self.onion_skin.tint_mode == TintMode::RedBlue {
+                    if is_prev {
+                        // Warm crimson tint for previous frames
+                        px.r = ((px.r as u16 + 255) / 2) as u8;
+                        px.g = (px.g as u16 / 3) as u8;
+                        px.b = (px.b as u16 / 3) as u8;
+                    } else {
+                        // Cool azure tint for upcoming frames
+                        px.r = (px.r as u16 / 3) as u8;
+                        px.g = ((px.g as u16 + 140) / 2) as u8;
+                        px.b = ((px.b as u16 + 255) / 2) as u8;
+                    }
+                }
+                let cur = dst.get_pixel(x, y);
+                dst.set_pixel(x, y, blend_pixel(cur, px, BlendMode::Normal, alpha_scale));
+            }
+        }
+    }
+
+    /// Composites `frame`. When `include_editor_overlays` is true, renders enabled Onion Skinning
+    /// and visible Reference layers; when false (for PNG/GIF/Atlas export), renders pure artwork.
+    pub fn composite_frame(&self, frame: usize, include_editor_overlays: bool) -> CanvasBuffer {
+        let mut out = CanvasBuffer::new(self.width, self.height).expect("valid document dimensions");
+        let clamped_frame = frame.min(self.frames.len().saturating_sub(1));
+
+        let draw_onions = |canvas: &mut CanvasBuffer| {
+            if include_editor_overlays && self.onion_skin.enabled && self.frames.len() > 1 {
+                for step in (1..=self.onion_skin.prev_frames).rev() {
+                    if clamped_frame >= step {
+                        self.render_onion_ghost(
+                            clamped_frame - step,
+                            true,
+                            step,
+                            self.onion_skin.prev_frames,
+                            canvas,
+                        );
+                    }
+                }
+                for step in (1..=self.onion_skin.next_frames).rev() {
+                    if clamped_frame + step < self.frames.len() {
+                        self.render_onion_ghost(
+                            clamped_frame + step,
+                            false,
+                            step,
+                            self.onion_skin.next_frames,
+                            canvas,
+                        );
+                    }
+                }
+            }
+        };
+
+        if !self.onion_skin.in_front {
+            draw_onions(&mut out);
+        }
+        self.composite_group_children(None, clamped_frame, include_editor_overlays, &mut out);
+        if self.onion_skin.in_front {
+            draw_onions(&mut out);
+        }
+        out
+    }
+}
