@@ -5,7 +5,12 @@ pub mod canvas;
 pub mod color;
 pub mod document;
 pub mod error;
+pub mod fx;
+pub mod history;
 pub mod palette;
+pub mod selection;
 pub mod tilemap;
+pub mod tools;
+pub mod transform;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

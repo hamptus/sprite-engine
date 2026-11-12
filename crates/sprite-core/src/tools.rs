@@ -1,0 +1,943 @@
+use crate::{
+    blend::{blend_pixel, BlendMode},
+    canvas::CanvasBuffer,
+    color::Rgba,
+    document::{Document, LayerId},
+    error::SpriteError,
+    selection::SelectionMask,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BrushShape {
+    #[default]
+    Circle,
+    Square,
+    SlashForward,
+    SlashBack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomStamp {
+    pub buffer: CanvasBuffer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Brush {
+    pub size: u32,
+    pub shape: BrushShape,
+    pub stamp: Option<CustomStamp>,
+}
+
+impl Default for Brush {
+    fn default() -> Self {
+        Self::single_pixel()
+    }
+}
+
+impl Brush {
+    pub fn single_pixel() -> Self {
+        Self {
+            size: 1,
+            shape: BrushShape::Square,
+            stamp: None,
+        }
+    }
+
+    pub fn footprint_offsets(&self) -> Vec<(i32, i32, Option<Rgba>)> {
+        if let Some(stamp) = &self.stamp {
+            let mut out = Vec::new();
+            let hw = (stamp.buffer.width() as i32) / 2;
+            let hh = (stamp.buffer.height() as i32) / 2;
+            for y in 0..stamp.buffer.height() as i32 {
+                for x in 0..stamp.buffer.width() as i32 {
+                    let px = stamp.buffer.get_pixel(x, y);
+                    if px.a > 0 {
+                        out.push((x - hw, y - hh, Some(px)));
+                    }
+                }
+            }
+            return out;
+        }
+
+        let sz = self.size.clamp(1, 128) as i32;
+        if sz == 1 {
+            return vec![(0, 0, None)];
+        }
+        let half = sz / 2;
+        let start = -half;
+        let end = start + sz;
+        let mut out = Vec::new();
+
+        match self.shape {
+            BrushShape::Square => {
+                for dy in start..end {
+                    for dx in start..end {
+                        out.push((dx, dy, None));
+                    }
+                }
+            }
+            BrushShape::Circle => {
+                let cx = (start as f32 + end as f32) * 0.5;
+                let cy = cx;
+                let r = sz as f32 * 0.5;
+                for dy in start..end {
+                    for dx in start..end {
+                        let fx = dx as f32 + 0.5 - cx;
+                        let fy = dy as f32 + 0.5 - cy;
+                        if fx * fx + fy * fy <= r * r + 0.15 {
+                            out.push((dx, dy, None));
+                        }
+                    }
+                }
+            }
+            BrushShape::SlashForward => {
+                for i in 0..sz {
+                    out.push((start + i, end - 1 - i, None));
+                }
+            }
+            BrushShape::SlashBack => {
+                for i in 0..sz {
+                    out.push((start + i, start + i, None));
+                }
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum InkMode {
+    #[default]
+    Simple,
+    AlphaCompositing,
+    CopyColorAlpha,
+    LockAlpha,
+    Shading,
+    Eraser,
+    ColorReplacer,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StrokeParams {
+    pub brush: Brush,
+    pub ink: InkMode,
+    pub primary: Rgba,
+    pub secondary: Rgba,
+    pub use_secondary: bool,
+    pub shading_ramp: Vec<Rgba>,
+    pub pixel_perfect: bool,
+}
+
+impl Default for StrokeParams {
+    fn default() -> Self {
+        Self {
+            brush: Brush::single_pixel(),
+            ink: InkMode::Simple,
+            primary: Rgba::BLACK,
+            secondary: Rgba::TRANSPARENT,
+            use_secondary: false,
+            shading_ramp: Vec::new(),
+            pixel_perfect: true,
+        }
+    }
+}
+
+/// Aseprite's Pixel-Perfect filter: removes L-shaped 1-pixel corner artifacts
+/// from sequential freehand points.
+pub fn filter_pixel_perfect(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    // Deduplicate consecutive identical coordinates first
+    let mut dedup: Vec<(i32, i32)> = Vec::with_capacity(points.len());
+    for &pt in points {
+        if dedup.last().copied() != Some(pt) {
+            dedup.push(pt);
+        }
+    }
+    if dedup.len() < 3 {
+        return dedup;
+    }
+
+    let mut out = Vec::with_capacity(dedup.len());
+    let mut i = 0;
+    while i < dedup.len() {
+        if i > 0 && i + 1 < dedup.len() {
+            let prev = *out.last().unwrap_or(&dedup[i - 1]);
+            let cur = dedup[i];
+            let next = dedup[i + 1];
+            let l_corner = ((prev.0 == cur.0 && (prev.1 - cur.1).abs() == 1)
+                && (next.1 == cur.1 && (next.0 - cur.0).abs() == 1))
+                || ((prev.1 == cur.1 && (prev.0 - cur.0).abs() == 1)
+                    && (next.0 == cur.0 && (next.1 - cur.1).abs() == 1));
+            if l_corner && (prev.0 - next.0).abs() == 1 && (prev.1 - next.1).abs() == 1 {
+                // Skip `cur`, keep `next` immediately so double-eliminations don't detach lines
+                out.push(next);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(dedup[i]);
+        i += 1;
+    }
+    out
+}
+
+pub fn bresenham_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+    let mut pts = Vec::new();
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    let mut cx = x0;
+    let mut cy = y0;
+
+    loop {
+        pts.push((cx, cy));
+        if cx == x1 && cy == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            cx += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            cy += sy;
+        }
+    }
+    pts
+}
+
+/// Snaps `(x1, y1)` relative to `(x0, y0)` to pixel-art friendly angles:
+/// 0°, 26.565° (2:1 isometric), 45° (1:1), 63.435° (1:2), 90°.
+pub fn snap_line_endpoint(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32) {
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    if dx == 0 && dy == 0 {
+        return (x1, y1);
+    }
+    let adx = dx.abs() as f32;
+    let ady = dy.abs() as f32;
+    let sx = dx.signum();
+    let sy = dy.signum();
+    let ratio = if adx < 0.001 { 999.0 } else { ady / adx };
+
+    if ratio < 0.25 {
+        // Horizontal
+        (x1, y0)
+    } else if ratio < 0.72 {
+        // 2:1 isometric pixel-art slope
+        let steps = (adx / 2.0).round() as i32;
+        (x0 + sx * steps * 2, y0 + sy * steps)
+    } else if ratio < 1.38 {
+        // 45° 1:1 diagonal
+        let len = adx.max(ady).round() as i32;
+        (x0 + sx * len, y0 + sy * len)
+    } else if ratio < 4.0 {
+        // 1:2 steep pixel-art slope
+        let steps = (ady / 2.0).round() as i32;
+        (x0 + sx * steps, y0 + sy * steps * 2)
+    } else {
+        // Vertical
+        (x0, y1)
+    }
+}
+
+pub fn quadratic_bezier_points(
+    p0: (i32, i32),
+    p1: (i32, i32),
+    p2: (i32, i32),
+) -> Vec<(i32, i32)> {
+    let approx_len = ((p1.0 - p0.0).abs() + (p1.1 - p0.1).abs() + (p2.0 - p1.0).abs() + (p2.1 - p1.1).abs()).max(4);
+    let steps = (approx_len * 2) as usize;
+    let mut raw = Vec::with_capacity(steps + 1);
+    let mut prev = p0;
+    raw.push(p0);
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let inv = 1.0 - t;
+        let x = (inv * inv * p0.0 as f32 + 2.0 * inv * t * p1.0 as f32 + t * t * p2.0 as f32).round() as i32;
+        let y = (inv * inv * p0.1 as f32 + 2.0 * inv * t * p1.1 as f32 + t * t * p2.1 as f32).round() as i32;
+        if (x, y) != prev {
+            for seg in bresenham_line(prev.0, prev.1, x, y).into_iter().skip(1) {
+                raw.push(seg);
+            }
+            prev = (x, y);
+        }
+    }
+    filter_pixel_perfect(&raw)
+}
+
+pub fn rect_points(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool) -> Vec<(i32, i32)> {
+    let min_x = x0.min(x1);
+    let max_x = x0.max(x1);
+    let min_y = y0.min(y1);
+    let max_y = y0.max(y1);
+    let mut pts = Vec::new();
+    if filled {
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                pts.push((x, y));
+            }
+        }
+    } else {
+        for x in min_x..=max_x {
+            pts.push((x, min_y));
+            if max_y != min_y {
+                pts.push((x, max_y));
+            }
+        }
+        for y in (min_y + 1)..max_y {
+            pts.push((min_x, y));
+            if max_x != min_x {
+                pts.push((max_x, y));
+            }
+        }
+    }
+    pts
+}
+
+pub fn ellipse_points(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool) -> Vec<(i32, i32)> {
+    let min_x = x0.min(x1);
+    let max_x = x0.max(x1);
+    let min_y = y0.min(y1);
+    let max_y = y0.max(y1);
+    let w = (max_x - min_x + 1).max(1) as f32;
+    let h = (max_y - min_y + 1).max(1) as f32;
+    let cx = min_x as f32 + w * 0.5;
+    let cy = min_y as f32 + h * 0.5;
+    let rx = (w * 0.5).max(0.5);
+    let ry = (h * 0.5).max(0.5);
+
+    let mut inside_grid = vec![false; (w as usize) * (h as usize)];
+    let wi = w as i32;
+    let hi = h as i32;
+    for ly in 0..hi {
+        for lx in 0..wi {
+            let dx = (min_x + lx) as f32 + 0.5 - cx;
+            let dy = (min_y + ly) as f32 + 0.5 - cy;
+            if (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0 {
+                inside_grid[(ly as usize) * (wi as usize) + (lx as usize)] = true;
+            }
+        }
+    }
+
+    let mut pts = Vec::new();
+    for ly in 0..hi {
+        for lx in 0..wi {
+            let idx = (ly as usize) * (wi as usize) + (lx as usize);
+            if !inside_grid[idx] {
+                continue;
+            }
+            if filled {
+                pts.push((min_x + lx, min_y + ly));
+            } else {
+                // Outline pixel if any 4-neighbor is outside the ellipse
+                let border = [(lx - 1, ly), (lx + 1, ly), (lx, ly - 1), (lx, ly + 1)]
+                    .into_iter()
+                    .any(|(nx, ny)| {
+                        nx < 0
+                            || ny < 0
+                            || nx >= wi
+                            || ny >= hi
+                            || !inside_grid[(ny as usize) * (wi as usize) + (nx as usize)]
+                    });
+                if border {
+                    pts.push((min_x + lx, min_y + ly));
+                }
+            }
+        }
+    }
+    pts
+}
+
+pub fn contour_polygon_points(vertices: &[(i32, i32)]) -> Vec<(i32, i32)> {
+    if vertices.is_empty() {
+        return Vec::new();
+    }
+    if vertices.len() < 3 {
+        return if vertices.len() == 2 {
+            bresenham_line(vertices[0].0, vertices[0].1, vertices[1].0, vertices[1].1)
+        } else {
+            vertices.to_vec()
+        };
+    }
+    let min_x = vertices.iter().map(|p| p.0).min().unwrap_or(0);
+    let max_x = vertices.iter().map(|p| p.0).max().unwrap_or(0);
+    let min_y = vertices.iter().map(|p| p.1).min().unwrap_or(0);
+    let max_y = vertices.iter().map(|p| p.1).max().unwrap_or(0);
+    let mut pts = Vec::new();
+
+    for py in min_y..=max_y {
+        let yf = py as f32 + 0.5;
+        for px in min_x..=max_x {
+            let xf = px as f32 + 0.5;
+            let mut inside = false;
+            let mut j = vertices.len() - 1;
+            for i in 0..vertices.len() {
+                let (xi, yi) = (vertices[i].0 as f32 + 0.5, vertices[i].1 as f32 + 0.5);
+                let (xj, yj) = (vertices[j].0 as f32 + 0.5, vertices[j].1 as f32 + 0.5);
+                if ((yi > yf) != (yj > yf)) && (xf < (xj - xi) * (yf - yi) / (yj - yi) + xi) {
+                    inside = !inside;
+                }
+                j = i;
+            }
+            if inside {
+                pts.push((px, py));
+            }
+        }
+    }
+    // Include clean perimeter edges
+    for i in 0..vertices.len() {
+        let next = vertices[(i + 1) % vertices.len()];
+        pts.extend(bresenham_line(vertices[i].0, vertices[i].1, next.0, next.1));
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+pub fn spray_points(center: (i32, i32), radius: u32, density: u32, mut seed: u64) -> Vec<(i32, i32)> {
+    let r = radius.clamp(1, 64) as i32;
+    let count = density.clamp(1, 128);
+    let mut pts = Vec::with_capacity(count as usize);
+    if seed == 0 {
+        seed = 0x9e37_79b9_7f4a_7c15;
+    }
+    for _ in 0..count {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let dx = ((seed as i32).rem_euclid(2 * r + 1)) - r;
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let dy = ((seed as i32).rem_euclid(2 * r + 1)) - r;
+        if dx * dx + dy * dy <= r * r {
+            pts.push((center.0 + dx, center.1 + dy));
+        }
+    }
+    pts
+}
+
+fn expand_symmetry_points(doc: &Document, x: i32, y: i32) -> Vec<(i32, i32)> {
+    let mut pts = vec![(x, y)];
+    let sym = doc.symmetry;
+    if sym.horizontal {
+        let mx = (2.0 * sym.x_axis - 1.0 - x as f32).round() as i32;
+        pts.push((mx, y));
+    }
+    if sym.vertical {
+        let current = pts.clone();
+        for (px, py) in current {
+            let my = (2.0 * sym.y_axis - 1.0 - py as f32).round() as i32;
+            pts.push((px, my));
+        }
+    }
+    if sym.diagonal {
+        let current = pts.clone();
+        for (px, py) in current {
+            pts.push((py, px));
+        }
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
+fn apply_ink_pixel(existing: Rgba, draw_color: Rgba, params: &StrokeParams) -> Rgba {
+    match params.ink {
+        InkMode::Simple | InkMode::CopyColorAlpha => draw_color,
+        InkMode::Eraser => Rgba::TRANSPARENT,
+        InkMode::AlphaCompositing => blend_pixel(existing, draw_color, BlendMode::Normal, 255),
+        InkMode::LockAlpha => {
+            if existing.a == 0 {
+                existing
+            } else {
+                Rgba::new(draw_color.r, draw_color.g, draw_color.b, existing.a)
+            }
+        }
+        InkMode::ColorReplacer => {
+            if existing == params.primary {
+                params.secondary
+            } else {
+                existing
+            }
+        }
+        InkMode::Shading => {
+            if existing.a == 0 || params.shading_ramp.len() < 2 {
+                return existing;
+            }
+            if let Some(pos) = params.shading_ramp.iter().position(|&c| {
+                c.r == existing.r && c.g == existing.g && c.b == existing.b
+            }) {
+                let next_idx = if params.use_secondary {
+                    pos.saturating_sub(1)
+                } else {
+                    (pos + 1).min(params.shading_ramp.len() - 1)
+                };
+                let c = params.shading_ramp[next_idx];
+                Rgba::new(c.r, c.g, c.b, existing.a)
+            } else {
+                existing
+            }
+        }
+    }
+}
+
+pub fn apply_stroke_points(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame: usize,
+    raw_points: &[(i32, i32)],
+    params: &StrokeParams,
+    selection: Option<&SelectionMask>,
+) -> Result<(), SpriteError> {
+    if raw_points.is_empty() {
+        return Ok(());
+    }
+    // Interpolate Bresenham segments between consecutive input points
+    let mut expanded = Vec::new();
+    for (idx, &pt) in raw_points.iter().enumerate() {
+        if idx == 0 {
+            expanded.push(pt);
+        } else {
+            let prev = raw_points[idx - 1];
+            for seg_pt in bresenham_line(prev.0, prev.1, pt.0, pt.1).into_iter().skip(1) {
+                expanded.push(seg_pt);
+            }
+        }
+    }
+    let points = if params.pixel_perfect && params.brush.size == 1 && params.brush.stamp.is_none() {
+        filter_pixel_perfect(&expanded)
+    } else {
+        expanded
+    };
+
+    let active_color = if params.use_secondary && !matches!(params.ink, InkMode::Shading | InkMode::ColorReplacer) {
+        doc.coerce_color(params.secondary)
+    } else {
+        doc.coerce_color(params.primary)
+    };
+
+    let footprint = params.brush.footprint_offsets();
+    let wrap_x = doc.tiled_mode.wraps_x();
+    let wrap_y = doc.tiled_mode.wraps_y();
+    let sel_active = selection.filter(|s| !s.is_empty());
+
+    // Expand centers via symmetry before borrowing mutable cel buffer
+    let mut all_centers = Vec::with_capacity(points.len() * 2);
+    for &(cx, cy) in &points {
+        all_centers.extend(expand_symmetry_points(doc, cx, cy));
+    }
+
+    // Track visited coordinates for Shading / AlphaCompositing so a single stroke doesn't re-apply per dab
+    let single_hit_per_stroke = matches!(params.ink, InkMode::Shading | InkMode::AlphaCompositing);
+    let w = doc.width() as usize;
+    let h = doc.height() as usize;
+    let mut visited = if single_hit_per_stroke {
+        vec![false; w * h]
+    } else {
+        Vec::new()
+    };
+
+    let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+    for (cx, cy) in all_centers {
+        for &(ox, oy, stamp_px) in &footprint {
+            let Some((rx, ry)) = buf.resolve_coords(cx + ox, cy + oy, wrap_x, wrap_y) else {
+                continue;
+            };
+            if let Some(mask) = sel_active {
+                if !mask.contains(rx, ry) {
+                    continue;
+                }
+            }
+            if single_hit_per_stroke {
+                let v_idx = (ry as usize) * w + (rx as usize);
+                if visited[v_idx] {
+                    continue;
+                }
+                visited[v_idx] = true;
+            }
+            let existing = buf.get_pixel(rx, ry);
+            let draw_col = stamp_px.unwrap_or(active_color);
+            let out_col = apply_ink_pixel(existing, draw_col, params);
+            buf.set_pixel(rx, ry, out_col);
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_shape_points(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame: usize,
+    points: &[(i32, i32)],
+    color: Rgba,
+    selection: Option<&SelectionMask>,
+) -> Result<(), SpriteError> {
+    let params = StrokeParams {
+        brush: Brush::single_pixel(),
+        ink: InkMode::Simple,
+        primary: color,
+        secondary: Rgba::TRANSPARENT,
+        use_secondary: false,
+        shading_ramp: Vec::new(),
+        pixel_perfect: false,
+    };
+    let wrap_x = doc.tiled_mode.wraps_x();
+    let wrap_y = doc.tiled_mode.wraps_y();
+    let coerced = doc.coerce_color(color);
+    let sel_active = selection.filter(|s| !s.is_empty());
+
+    let mut sym_points = Vec::with_capacity(points.len() * 2);
+    for &(x, y) in points {
+        sym_points.extend(expand_symmetry_points(doc, x, y));
+    }
+
+    let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+    for (x, y) in sym_points {
+        if let Some((rx, ry)) = buf.resolve_coords(x, y, wrap_x, wrap_y) {
+            if sel_active.is_some_and(|m| !m.contains(rx, ry)) {
+                continue;
+            }
+            let existing = buf.get_pixel(rx, ry);
+            buf.set_pixel(rx, ry, apply_ink_pixel(existing, coerced, &params));
+        }
+    }
+    Ok(())
+}
+
+pub fn apply_jumble_or_blur(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame: usize,
+    points: &[(i32, i32)],
+    radius: u32,
+    jumble: bool,
+    mut seed: u64,
+    selection: Option<&SelectionMask>,
+) -> Result<(), SpriteError> {
+    let sel_active = selection.filter(|s| !s.is_empty());
+    let brush = Brush {
+        size: radius.clamp(1, 32),
+        shape: BrushShape::Circle,
+        stamp: None,
+    };
+    let footprint = brush.footprint_offsets();
+    let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+    if seed == 0 {
+        seed = 0x517c_c1b7_2722_0a95;
+    }
+
+    if jumble {
+        for &(cx, cy) in points {
+            for &(ox, oy, _) in &footprint {
+                let x = cx + ox;
+                let y = cy + oy;
+                if !buf.in_bounds(x, y) || sel_active.is_some_and(|m| !m.contains(x, y)) {
+                    continue;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let dir = (seed % 4) as usize;
+                let (nx, ny) = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)][dir];
+                if buf.in_bounds(nx, ny) && !sel_active.is_some_and(|m| !m.contains(nx, ny)) {
+                    let a = buf.get_pixel(x, y);
+                    let b = buf.get_pixel(nx, ny);
+                    buf.set_pixel(x, y, b);
+                    buf.set_pixel(nx, ny, a);
+                }
+            }
+        }
+    } else {
+        let orig = buf.clone();
+        for &(cx, cy) in points {
+            for &(ox, oy, _) in &footprint {
+                let x = cx + ox;
+                let y = cy + oy;
+                if !buf.in_bounds(x, y) || sel_active.is_some_and(|m| !m.contains(x, y)) {
+                    continue;
+                }
+                let mut sr = 0u32;
+                let mut sg = 0u32;
+                let mut sb = 0u32;
+                let mut sa = 0u32;
+                let mut cnt = 0u32;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if orig.in_bounds(x + dx, y + dy) {
+                            let p = orig.get_pixel(x + dx, y + dy);
+                            sr += p.r as u32;
+                            sg += p.g as u32;
+                            sb += p.b as u32;
+                            sa += p.a as u32;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    buf.set_pixel(
+                        x,
+                        y,
+                        Rgba::new(
+                            (sr / cnt) as u8,
+                            (sg / cnt) as u8,
+                            (sb / cnt) as u8,
+                            (sa / cnt) as u8,
+                        ),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Flood Fill & Bayer Dithering Gradients ---
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct FloodFillOptions {
+    pub tolerance: u8,
+    pub contiguous: bool,
+    pub eight_connected: bool,
+    pub sample_all_layers: bool,
+    pub stop_at_grid: bool,
+}
+
+impl Default for FloodFillOptions {
+    fn default() -> Self {
+        Self {
+            tolerance: 0,
+            contiguous: true,
+            eight_connected: false,
+            sample_all_layers: false,
+            stop_at_grid: false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_flood_fill(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame: usize,
+    seed_x: i32,
+    seed_y: i32,
+    fill_color: Rgba,
+    opts: &FloodFillOptions,
+    selection: Option<&SelectionMask>,
+) -> Result<(), SpriteError> {
+    let w = doc.width() as i32;
+    let h = doc.height() as i32;
+    if seed_x < 0 || seed_y < 0 || seed_x >= w || seed_y >= h {
+        return Ok(());
+    }
+    let sel_active = selection.filter(|s| !s.is_empty());
+    if sel_active.is_some_and(|m| !m.contains(seed_x, seed_y)) {
+        return Ok(());
+    }
+
+    let coerced_fill = doc.coerce_color(fill_color);
+    let grid = doc.grid;
+    let sample_buf = if opts.sample_all_layers {
+        doc.composite_frame(frame, false)
+    } else {
+        doc.ensure_editable_cel_buffer(layer_id, frame)?.clone()
+    };
+
+    let target = sample_buf.get_pixel(seed_x, seed_y);
+    if target == coerced_fill && opts.tolerance == 0 {
+        return Ok(());
+    }
+
+    let seed_cell = (
+        (seed_x - grid.offset_x).div_euclid(grid.grid_width.max(1) as i32),
+        (seed_y - grid.offset_y).div_euclid(grid.grid_height.max(1) as i32),
+    );
+
+    let mut to_fill = vec![false; (w as usize) * (h as usize)];
+    if opts.contiguous {
+        let mut queue = VecDeque::new();
+        queue.push_back((seed_x, seed_y));
+        to_fill[(seed_y as usize) * (w as usize) + (seed_x as usize)] = true;
+
+        while let Some((cx, cy)) = queue.pop_front() {
+            let neighbors: &[(i32, i32)] = if opts.eight_connected {
+                &[
+                    (cx - 1, cy),
+                    (cx + 1, cy),
+                    (cx, cy - 1),
+                    (cx, cy + 1),
+                    (cx - 1, cy - 1),
+                    (cx + 1, cy - 1),
+                    (cx - 1, cy + 1),
+                    (cx + 1, cy + 1),
+                ]
+            } else {
+                &[(cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)]
+            };
+
+            for &(nx, ny) in neighbors {
+                if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                    continue;
+                }
+                if sel_active.is_some_and(|m| !m.contains(nx, ny)) {
+                    continue;
+                }
+                if opts.stop_at_grid {
+                    let n_cell = (
+                        (nx - grid.offset_x).div_euclid(grid.grid_width.max(1) as i32),
+                        (ny - grid.offset_y).div_euclid(grid.grid_height.max(1) as i32),
+                    );
+                    if n_cell != seed_cell {
+                        continue;
+                    }
+                }
+                let idx = (ny as usize) * (w as usize) + (nx as usize);
+                if to_fill[idx] {
+                    continue;
+                }
+                if sample_buf.get_pixel(nx, ny).max_channel_diff(target) <= opts.tolerance {
+                    to_fill[idx] = true;
+                    queue.push_back((nx, ny));
+                }
+            }
+        }
+    } else {
+        for y in 0..h {
+            for x in 0..w {
+                if sel_active.is_some_and(|m| !m.contains(x, y)) {
+                    continue;
+                }
+                if sample_buf.get_pixel(x, y).max_channel_diff(target) <= opts.tolerance {
+                    to_fill[(y as usize) * (w as usize) + (x as usize)] = true;
+                }
+            }
+        }
+    }
+
+    let dst = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+    for y in 0..h {
+        for x in 0..w {
+            if to_fill[(y as usize) * (w as usize) + (x as usize)] {
+                dst.set_pixel(x, y, coerced_fill);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum GradientKind {
+    #[default]
+    Linear,
+    Radial,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DitherMatrix {
+    #[default]
+    None,
+    Bayer2x2,
+    Bayer4x4,
+    Bayer8x8,
+    Checkerboard,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct GradientOptions {
+    pub kind: GradientKind,
+    pub dither: DitherMatrix,
+    pub start: (i32, i32),
+    pub end: (i32, i32),
+    pub primary: Rgba,
+    pub secondary: Rgba,
+}
+
+pub fn bayer_threshold(x: u32, y: u32, matrix: DitherMatrix) -> f32 {
+    const BAYER2: [[u8; 2]; 2] = [[0, 2], [3, 1]];
+    const BAYER4: [[u8; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+    const BAYER8: [[u8; 8]; 8] = [
+        [0, 32, 8, 40, 2, 34, 10, 42],
+        [48, 16, 56, 24, 50, 18, 58, 26],
+        [12, 44, 4, 36, 14, 46, 6, 38],
+        [60, 28, 52, 20, 62, 30, 54, 22],
+        [3, 35, 11, 43, 1, 33, 9, 41],
+        [51, 19, 59, 27, 49, 17, 57, 25],
+        [15, 47, 7, 39, 13, 45, 5, 37],
+        [63, 31, 55, 23, 61, 29, 53, 21],
+    ];
+
+    match matrix {
+        DitherMatrix::None => 0.5,
+        DitherMatrix::Checkerboard => {
+            if ((x + y) & 1) == 0 {
+                0.33
+            } else {
+                0.67
+            }
+        }
+        DitherMatrix::Bayer2x2 => (BAYER2[(y & 1) as usize][(x & 1) as usize] as f32 + 0.5) / 4.0,
+        DitherMatrix::Bayer4x4 => (BAYER4[(y & 3) as usize][(x & 3) as usize] as f32 + 0.5) / 16.0,
+        DitherMatrix::Bayer8x8 => (BAYER8[(y & 7) as usize][(x & 7) as usize] as f32 + 0.5) / 64.0,
+    }
+}
+
+pub fn apply_gradient(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame: usize,
+    opts: &GradientOptions,
+    selection: Option<&SelectionMask>,
+) -> Result<(), SpriteError> {
+    let w = doc.width() as i32;
+    let h = doc.height() as i32;
+    let sel_active = selection.filter(|s| !s.is_empty());
+    let c0 = doc.coerce_color(opts.primary);
+    let c1 = doc.coerce_color(opts.secondary);
+
+    let dx = (opts.end.0 - opts.start.0) as f32;
+    let dy = (opts.end.1 - opts.start.1) as f32;
+    let len_sq = (dx * dx + dy * dy).max(1.0);
+    let len = len_sq.sqrt();
+
+    let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+    for y in 0..h {
+        for x in 0..w {
+            if sel_active.is_some_and(|m| !m.contains(x, y)) {
+                continue;
+            }
+            let px = x as f32 - opts.start.0 as f32;
+            let py = y as f32 - opts.start.1 as f32;
+            let t = match opts.kind {
+                GradientKind::Linear => ((px * dx + py * dy) / len_sq).clamp(0.0, 1.0),
+                GradientKind::Radial => ((px * px + py * py).sqrt() / len).clamp(0.0, 1.0),
+            };
+
+            let out = if opts.dither == DitherMatrix::None {
+                c0.lerp(c1, t)
+            } else {
+                let thresh = bayer_threshold(x as u32, y as u32, opts.dither);
+                if t > thresh {
+                    c1
+                } else {
+                    c0
+                }
+            };
+            buf.set_pixel(x, y, out);
+        }
+    }
+    Ok(())
+}
