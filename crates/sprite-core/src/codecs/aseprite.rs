@@ -179,13 +179,17 @@ fn collect_layers_dfs<'a>(
     all_layers: &'a [Layer],
     parent_id: Option<LayerId>,
     depth: u16,
+    visited: &mut std::collections::HashSet<LayerId>,
     out: &mut Vec<(&'a Layer, u16)>,
 ) {
+    if depth as usize > all_layers.len() {
+        return;
+    }
     for l in all_layers {
-        if l.parent_id == parent_id && l.kind != LayerKind::Reference {
+        if l.parent_id == parent_id && l.kind != LayerKind::Reference && visited.insert(l.id) {
             out.push((l, depth));
             if l.kind == LayerKind::Group {
-                collect_layers_dfs(all_layers, Some(l.id), depth + 1, out);
+                collect_layers_dfs(all_layers, Some(l.id), depth.saturating_add(1), visited, out);
             }
         }
     }
@@ -198,7 +202,8 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     let frame_count = doc.frame_count().min(u16::MAX as usize) as u16;
 
     let mut ordered_layers: Vec<(&Layer, u16)> = Vec::new();
-    collect_layers_dfs(doc.layers(), None, 0, &mut ordered_layers);
+    let mut visited = std::collections::HashSet::with_capacity(doc.layers().len());
+    collect_layers_dfs(doc.layers(), None, 0, &mut visited, &mut ordered_layers);
 
     // Map tileset IDs to sequential 0-based indices for Layer chunks
     let tilesets = doc.tilesets();
@@ -231,8 +236,12 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
 
             // 2. Tileset chunks (0x2023)
             for (ts_seq_idx, ts) in tilesets.iter().enumerate() {
-                let mut raw_tiles =
-                    Vec::with_capacity((ts.tile_width * ts.tile_height * 4) as usize * ts.tiles.len());
+                let cap = (ts.tile_width as usize)
+                    .checked_mul(ts.tile_height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .and_then(|b| b.checked_mul(ts.tiles.len()))
+                    .ok_or_else(|| ase_err("Tileset byte size overflow"))?;
+                let mut raw_tiles = Vec::with_capacity(cap);
                 for tile_buf in &ts.tiles {
                     raw_tiles.extend_from_slice(tile_buf.raw_rgba());
                 }
@@ -474,19 +483,28 @@ fn expand_pixels_to_rgba(
     palette: &[Rgba],
     transparent_idx: u8,
 ) -> Result<Vec<u8>, SpriteError> {
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    let out_bytes = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| ase_err("Cel pixel count overflows RGBA buffer size"))?;
+    if (out_bytes as u64) > MAX_DECOMPRESSED_BYTES {
+        return Err(ase_err("Expanded RGBA buffer exceeds maximum allowed size"));
+    }
+    let mut rgba = Vec::with_capacity(out_bytes);
     match color_depth {
         32 => {
-            if raw.len() < pixel_count * 4 {
+            if raw.len() < out_bytes {
                 return Err(ase_err("RGBA cel pixel buffer shorter than width*height*4"));
             }
-            rgba.extend_from_slice(&raw[..pixel_count * 4]);
+            rgba.extend_from_slice(&raw[..out_bytes]);
         }
         16 => {
-            if raw.len() < pixel_count * 2 {
+            let gray_bytes = pixel_count
+                .checked_mul(2)
+                .ok_or_else(|| ase_err("Grayscale cel pixel count overflow"))?;
+            if raw.len() < gray_bytes {
                 return Err(ase_err("Grayscale cel pixel buffer shorter than width*height*2"));
             }
-            for chunk in raw[..pixel_count * 2].chunks_exact(2) {
+            for chunk in raw[..gray_bytes].chunks_exact(2) {
                 rgba.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
         }
@@ -693,18 +711,33 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                         let comp_len = cr.u32()? as usize;
                         let comp_bytes = cr.take(comp_len)?;
                         let raw = zlib_decompress(comp_bytes, MAX_DECOMPRESSED_BYTES)?;
-                        let px_per_tile = (tw * th) as usize;
+                        let px_per_tile = (tw as usize)
+                            .checked_mul(th as usize)
+                            .ok_or_else(|| ase_err("Tileset dimensions overflow"))?;
+                        let total_px = px_per_tile
+                            .checked_mul(num_tiles)
+                            .ok_or_else(|| ase_err("Tileset total pixel count overflow"))?;
                         let rgba_all = expand_pixels_to_rgba(
                             &raw,
-                            px_per_tile * num_tiles,
+                            total_px,
                             color_depth,
                             &palette_colors,
                             transparent_idx,
                         )?;
-                        let bytes_per_tile = px_per_tile * 4;
+                        let bytes_per_tile = px_per_tile
+                            .checked_mul(4)
+                            .ok_or_else(|| ase_err("Tileset tile byte size overflow"))?;
                         for ti in 0..num_tiles {
-                            let start = ti * bytes_per_tile;
-                            let slice = rgba_all[start..start + bytes_per_tile].to_vec();
+                            let start = ti
+                                .checked_mul(bytes_per_tile)
+                                .ok_or_else(|| ase_err("Tileset tile offset overflow"))?;
+                            let end = start
+                                .checked_add(bytes_per_tile)
+                                .ok_or_else(|| ase_err("Tileset tile end overflow"))?;
+                            if end > rgba_all.len() {
+                                return Err(ase_err("Tileset buffer truncated"));
+                            }
+                            let slice = rgba_all[start..end].to_vec();
                             ts.tiles.push(CanvasBuffer::from_rgba_vec(tw, th, slice)?);
                         }
                     }
@@ -817,15 +850,18 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                     match cel_type {
                         1 => {
                             let linked_frame = cr.u16()? as usize;
-                            layer.cels[frame_idx] = Cel {
-                                opacity: cel_opacity,
-                                z_index,
-                                x: cel_x,
-                                y: cel_y,
-                                data: CelData::Linked {
-                                    source_frame: linked_frame.min(num_frames - 1),
-                                },
-                            };
+                            let safe_src = linked_frame.min(num_frames - 1);
+                            if safe_src != frame_idx {
+                                layer.cels[frame_idx] = Cel {
+                                    opacity: cel_opacity,
+                                    z_index,
+                                    x: 0,
+                                    y: 0,
+                                    data: CelData::Linked {
+                                        source_frame: safe_src,
+                                    },
+                                };
+                            }
                         }
                         0 | 2 => {
                             let cw = cr.u16()? as u32;
@@ -834,14 +870,18 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                             if cw == 0 || ch == 0 {
                                 continue;
                             }
+                            validate_dimensions(cw, ch)?;
                             let raw_pixels = if cel_type == 2 {
                                 zlib_decompress(rem, MAX_DECOMPRESSED_BYTES)?
                             } else {
                                 rem.to_vec()
                             };
+                            let px_count = (cw as usize)
+                                .checked_mul(ch as usize)
+                                .ok_or_else(|| ase_err("Cel dimensions overflow"))?;
                             let rgba = expand_pixels_to_rgba(
                                 &raw_pixels,
-                                (cw as usize) * (ch as usize),
+                                px_count,
                                 color_depth,
                                 &palette_colors,
                                 transparent_idx,
@@ -869,6 +909,7 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                         3 => {
                             let cols = (cr.u16()? as u32).max(1);
                             let rows = (cr.u16()? as u32).max(1);
+                            validate_dimensions(cols, rows)?;
                             let bits_per_tile = cr.u16()?;
                             let mask_id = cr.u32()?;
                             let mask_x = cr.u32()?;
@@ -878,7 +919,9 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                             let comp = cr.take(cr.remaining())?;
                             let raw = zlib_decompress(comp, MAX_DECOMPRESSED_BYTES)?;
                             let mut grid = TileGrid::new(cols, rows);
-                            let total_cells = (cols * rows) as usize;
+                            let total_cells = (cols as usize)
+                                .checked_mul(rows as usize)
+                                .ok_or_else(|| ase_err("Tilemap grid overflow"))?;
                             let mut tr = BinReader::new(&raw);
                             for idx in 0..total_cells {
                                 let val = match bits_per_tile {

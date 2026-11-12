@@ -232,3 +232,60 @@ fn animated_gif_roundtrip_and_svg_export() {
     assert!(svg.contains("shape-rendering=\"crispEdges\""));
     assert!(svg.contains("#FF0080"));
 }
+
+#[test]
+fn project_deserialization_validates_invariants_and_rejects_cycles() {
+    let mut doc = Document::new("Safe", 4, 4, ColorMode::Rgba).unwrap();
+    let g1 = doc.add_group_layer("G1", None).unwrap();
+    let g2 = doc.add_group_layer("G2", Some(g1)).unwrap();
+
+    // Craft tampered .spritestudio payload where G1 -> G2 -> G1 cycle exists
+    let saved = save_project_bytes(&doc).unwrap();
+    let header_len = b"SPST\x01".len();
+    let mut decoder = flate2::read::ZlibDecoder::new(&saved[header_len..]);
+    let mut json_str = String::new();
+    std::io::Read::read_to_string(&mut decoder, &mut json_str).unwrap();
+
+    let mut json_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    for layer in json_val["layers"].as_array_mut().unwrap() {
+        if layer["id"] == g1 {
+            layer["parent_id"] = serde_json::json!(g2);
+        }
+    }
+    let tampered_json = serde_json::to_vec(&json_val).unwrap();
+    let mut enc = flate2::write::ZlibEncoder::new(b"SPST\x01".to_vec(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut enc, &tampered_json).unwrap();
+    let tampered = enc.finish().unwrap();
+
+    assert!(load_project_bytes(&tampered).is_err());
+}
+
+#[test]
+fn multi_frame_large_gif_quantization_succeeds_beyond_4096_sample_columns() {
+    // 128 x 128 x 300 frames = 4,915,200 total pixels (> 4096 * 1024 = 4,194,304)
+    let mut doc = Document::new("LargeAnim", 128, 128, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    doc.set_cel_pixel(lid, 0, 10, 10, Rgba::new(240, 80, 40, 255)).unwrap();
+    for i in 1..12i32 {
+        let f = doc.add_frame(60).unwrap();
+        doc.set_cel_pixel(
+            lid,
+            f,
+            i * 5,
+            i * 5,
+            Rgba::new((i * 20) as u8, 120, 220, 255),
+        )
+        .unwrap();
+    }
+    // Scale 4 => 512 x 512 x 12 = 3,145,728 pixels; scale 5 => 640 x 640 x 12 = 4,915,200 pixels!
+    let gif_bytes = encode_gif(
+        &doc,
+        &GifExportOptions {
+            scale: 5,
+            repeat_infinite: true,
+            tag_id: None,
+        },
+    )
+    .expect("large multi-frame GIF export must succeed via strided quantization");
+    assert!(gif_bytes.starts_with(b"GIF89a"));
+}

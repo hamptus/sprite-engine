@@ -24,10 +24,25 @@ pub struct GifExportOptions {
 }
 
 pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, SpriteError> {
-    let scale = opts.scale.max(1);
+    let scale = opts.scale.clamp(1, 32);
     let seq = doc.playback_sequence(opts.tag_id)?;
-    let out_w = (doc.width() * scale).min(u16::MAX as u32) as u16;
-    let out_h = (doc.height() * scale).min(u16::MAX as u32) as u16;
+    let scaled_w = doc
+        .width()
+        .checked_mul(scale)
+        .ok_or(SpriteError::InvalidDimensions {
+            width: u32::MAX,
+            height: doc.height(),
+        })?;
+    let scaled_h = doc
+        .height()
+        .checked_mul(scale)
+        .ok_or(SpriteError::InvalidDimensions {
+            width: scaled_w,
+            height: u32::MAX,
+        })?;
+    validate_dimensions(scaled_w, scaled_h)?;
+    let out_w = scaled_w as u16;
+    let out_h = scaled_h as u16;
 
     // Render all requested frames first and build a shared 255-color palette (+ index 0 reserved for transparency)
     let mut rendered_frames: Vec<(CanvasBuffer, u16)> = Vec::with_capacity(seq.len());
@@ -42,24 +57,28 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
         rendered_frames.push((scaled, delay_cs));
     }
 
-    // Build combined sample buffer to quantize up to 255 opaque colors across the whole animation
-    let mut sample_pixels = Vec::new();
+    // Collect strided opaque samples across all frames (unconstrained by CanvasBuffer MAX_DIMENSION)
+    let total_frame_pixels = rendered_frames
+        .iter()
+        .map(|(b, _)| (b.width() as usize) * (b.height() as usize))
+        .sum::<usize>();
+    let sample_stride = (total_frame_pixels / 65_536).max(1);
+    let mut sample_colors = Vec::with_capacity(total_frame_pixels.min(65_536));
+    let mut px_counter = 0usize;
     for (buf, _) in &rendered_frames {
         for chunk in buf.raw_rgba().chunks_exact(4) {
             if chunk[3] >= 128 {
-                sample_pixels.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+                if px_counter.is_multiple_of(sample_stride) {
+                    sample_colors.push(Rgba::new(chunk[0], chunk[1], chunk[2], 255));
+                }
+                px_counter += 1;
             }
         }
     }
-    let pal = if sample_pixels.is_empty() {
+    let pal = if sample_colors.is_empty() {
         Palette::from_colors("GIF", vec![Rgba::BLACK])
     } else {
-        let count = (sample_pixels.len() / 4) as u32;
-        let sw = count.min(1024);
-        let sh = count.div_ceil(sw).max(1);
-        sample_pixels.resize((sw * sh * 4) as usize, 0);
-        let sample_canvas = CanvasBuffer::from_rgba_vec(sw, sh, sample_pixels)?;
-        Palette::quantize_from_canvas(&sample_canvas, 255)
+        Palette::quantize_from_rgba_samples("GIF", &sample_colors, 255)
     };
 
     // Global GIF palette: index 0 = transparent placeholder, indices 1..=N = quantized colors

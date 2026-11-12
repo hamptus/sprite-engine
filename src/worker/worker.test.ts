@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import worker from './index';
 
@@ -31,6 +33,8 @@ describe('SpriteStudio Hono Cloudflare Worker', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get('X-Content-Type-Options')).toBe('nosniff');
+    expect(res.headers.get('X-Frame-Options')).toBe('SAMEORIGIN');
+    expect(res.headers.get('Permissions-Policy')).toContain('camera=()');
     const body = (await res.json()) as { status: string; offlineCapable: boolean; engine: string };
     expect(body.status).toBe('ok');
     expect(body.offlineCapable).toBe(true);
@@ -59,5 +63,14 @@ describe('SpriteStudio Hono Cloudflare Worker', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers.get('Content-Type')).toBe('application/wasm');
+    expect(res.headers.get('Permissions-Policy')).toContain('microphone=()');
+  });
+
+  it('ships Cloudflare static asset _headers rules for edge-served bundles and WASM', () => {
+    const headersFile = readFileSync(resolve(process.cwd(), 'public/_headers'), 'utf8');
+    expect(headersFile).toContain('X-Content-Type-Options: nosniff');
+    expect(headersFile).toContain('Permissions-Policy: camera=(), microphone=(), geolocation=()');
+    expect(headersFile).toContain('Content-Type: application/wasm');
+    expect(headersFile).toContain('Cache-Control: public, max-age=31536000, immutable');
   });
 });

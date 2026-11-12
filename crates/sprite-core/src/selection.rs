@@ -124,10 +124,12 @@ impl SelectionMask {
     }
 
     pub fn select_rect(&mut self, x: i32, y: i32, width: i32, height: i32, mode: SelectionMode) {
-        let x0 = x.min(x + width);
-        let y0 = y.min(y + height);
-        let x1 = x.max(x + width);
-        let y1 = y.max(y + height);
+        let ex = x.saturating_add(width);
+        let ey = y.saturating_add(height);
+        let x0 = x.min(ex);
+        let y0 = y.min(ey);
+        let x1 = x.max(ex);
+        let y1 = y.max(ey);
 
         let mut incoming = vec![false; self.mask.len()];
         for py in y0.max(0)..y1.min(self.height as i32) {
@@ -139,10 +141,12 @@ impl SelectionMask {
     }
 
     pub fn select_ellipse(&mut self, x: i32, y: i32, width: i32, height: i32, mode: SelectionMode) {
-        let x0 = x.min(x + width);
-        let y0 = y.min(y + height);
-        let w = width.abs().max(1) as f32;
-        let h = height.abs().max(1) as f32;
+        let ex = x.saturating_add(width);
+        let ey = y.saturating_add(height);
+        let x0 = x.min(ex);
+        let y0 = y.min(ey);
+        let w = (width as i64).abs().max(1) as f32;
+        let h = (height as i64).abs().max(1) as f32;
         let cx = x0 as f32 + w * 0.5;
         let cy = y0 as f32 + h * 0.5;
         let rx = (w * 0.5).max(0.5);

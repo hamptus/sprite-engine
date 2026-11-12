@@ -19,6 +19,7 @@ export const ExportModal: FC<ExportModalProps> = ({ session, onClose }) => {
   const [tab, setTab] = useState<ExportTab>('spritesheet');
   const [scale, setScale] = useState(2);
   const [copiedJson, setCopiedJson] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
 
   // Sprite Sheet options
   const [layout, setLayout] = useState<SpritesheetExportRequest['layout']>('horizontal');
@@ -306,26 +307,38 @@ export const ExportModal: FC<ExportModalProps> = ({ session, onClose }) => {
                   <button
                     type="button"
                     data-testid="download-aseprite-btn"
-                    onClick={() =>
-                      downloadBinaryFile(
-                        `${baseName}.aseprite`,
-                        session.exportAseprite(),
-                        'application/octet-stream'
-                      )
-                    }
+                    onClick={() => {
+                      try {
+                        setExportError(null);
+                        downloadBinaryFile(
+                          `${baseName}.aseprite`,
+                          session.exportAseprite(),
+                          'application/octet-stream'
+                        );
+                        session.markSaved();
+                      } catch (err) {
+                        setExportError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
                     className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" /> Download .aseprite
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      downloadBinaryFile(
-                        `${baseName}.spritestudio`,
-                        session.saveProjectBytes(),
-                        'application/octet-stream'
-                      )
-                    }
+                    onClick={() => {
+                      try {
+                        setExportError(null);
+                        downloadBinaryFile(
+                          `${baseName}.spritestudio`,
+                          session.saveProjectBytes(),
+                          'application/octet-stream'
+                        );
+                        session.markSaved();
+                      } catch (err) {
+                        setExportError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
                     className="px-3 py-1.5 rounded-md bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" /> .spritestudio
@@ -425,17 +438,28 @@ export const ExportModal: FC<ExportModalProps> = ({ session, onClose }) => {
               </>
             )}
 
+            {exportError && (
+              <div className="p-2 rounded bg-red-950/60 border border-red-500/40 text-red-200 text-[11px]">
+                {exportError}
+              </div>
+            )}
+
             {tab === 'gif' && (
               <button
                 type="button"
                 data-testid="download-gif-btn"
-                onClick={() =>
-                  downloadBinaryFile(
-                    `${baseName}.gif`,
-                    session.exportGif(scale, true, tagId),
-                    'image/gif'
-                  )
-                }
+                onClick={() => {
+                  try {
+                    setExportError(null);
+                    downloadBinaryFile(
+                      `${baseName}.gif`,
+                      session.exportGif(scale, true, tagId),
+                      'image/gif'
+                    );
+                  } catch (err) {
+                    setExportError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
                 className="py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium flex items-center justify-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" /> Download Animated GIF
@@ -446,13 +470,18 @@ export const ExportModal: FC<ExportModalProps> = ({ session, onClose }) => {
               <button
                 type="button"
                 data-testid="download-png-btn"
-                onClick={() =>
-                  downloadBinaryFile(
-                    `${baseName}-f${session.state.activeFrame + 1}.png`,
-                    session.exportPng(session.state.activeFrame, scale),
-                    'image/png'
-                  )
-                }
+                onClick={() => {
+                  try {
+                    setExportError(null);
+                    downloadBinaryFile(
+                      `${baseName}-f${session.state.activeFrame + 1}.png`,
+                      session.exportPng(session.state.activeFrame, scale),
+                      'image/png'
+                    );
+                  } catch (err) {
+                    setExportError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
                 className="py-2 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white font-medium flex items-center justify-center gap-1.5"
               >
                 <Download className="w-3.5 h-3.5" /> Download PNG Frame

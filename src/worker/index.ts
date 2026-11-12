@@ -64,6 +64,7 @@ function applySecurityHeaders(headers: Headers, pathname: string): void {
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
   headers.set('X-Frame-Options', 'SAMEORIGIN');
+  headers.set('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
 
   if (pathname.endsWith('.wasm')) {
     headers.set('Content-Type', 'application/wasm');

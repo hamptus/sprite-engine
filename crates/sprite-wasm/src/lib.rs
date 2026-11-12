@@ -1,5 +1,6 @@
 //! WebAssembly bindings and interactive session controller for SpriteStudio.
 
+use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sprite_core::{
@@ -219,6 +220,7 @@ pub struct EngineSession {
     history: HistoryStack,
     selection: SelectionMask,
     floating: Option<FloatingSelection>,
+    floating_cancel_doc: Option<Document>,
     clipboard: Option<CanvasBuffer>,
     custom_stamp: Option<CustomStamp>,
     active_op: Option<ActivePointerOp>,
@@ -240,6 +242,7 @@ impl EngineSession {
             history,
             selection,
             floating: None,
+            floating_cancel_doc: None,
             clipboard: None,
             custom_stamp: None,
             active_op: None,
@@ -296,6 +299,14 @@ impl EngineSession {
 
     pub fn frame_count(&self) -> usize {
         self.doc.frame_count()
+    }
+
+    pub fn document(&self) -> &Document {
+        &self.doc
+    }
+
+    pub fn document_mut(&mut self) -> &mut Document {
+        &mut self.doc
     }
 
     pub fn sync_selection_dimensions(&mut self) {
@@ -372,6 +383,67 @@ impl EngineSession {
         })
     }
 
+    fn snap_endpoints_to_grid(
+        &self,
+        tool: &str,
+        raw_start: (i32, i32),
+        raw_end: (i32, i32),
+    ) -> ((i32, i32), (i32, i32)) {
+        if !self.doc.grid.snap_to_grid
+            || !matches!(
+                tool,
+                "rect"
+                    | "filled_rect"
+                    | "ellipse"
+                    | "filled_ellipse"
+                    | "line"
+                    | "slice"
+                    | "select_rect"
+            )
+        {
+            return (raw_start, raw_end);
+        }
+        let gw = self.doc.grid.grid_width.max(1) as i32;
+        let gh = self.doc.grid.grid_height.max(1) as i32;
+        let ox = self.doc.grid.offset_x;
+        let oy = self.doc.grid.offset_y;
+
+        let scx = (raw_start.0.saturating_sub(ox)).div_euclid(gw);
+        let scy = (raw_start.1.saturating_sub(oy)).div_euclid(gh);
+        let ecx = (raw_end.0.saturating_sub(ox)).div_euclid(gw);
+        let ecy = (raw_end.1.saturating_sub(oy)).div_euclid(gh);
+
+        if tool == "line" {
+            let sx = ox.saturating_add(scx.saturating_mul(gw));
+            let sy = oy.saturating_add(scy.saturating_mul(gh));
+            let ex = ox.saturating_add(ecx.saturating_mul(gw));
+            let ey = oy.saturating_add(ecy.saturating_mul(gh));
+            return ((sx, sy), (ex, ey));
+        }
+
+        let min_cx = scx.min(ecx);
+        let max_cx = scx.max(ecx);
+        let min_cy = scy.min(ecy);
+        let max_cy = scy.max(ecy);
+
+        let min_px = ox.saturating_add(min_cx.saturating_mul(gw));
+        let max_px = ox.saturating_add((max_cx.saturating_add(1)).saturating_mul(gw).saturating_sub(1));
+        let min_py = oy.saturating_add(min_cy.saturating_mul(gh));
+        let max_py = oy.saturating_add((max_cy.saturating_add(1)).saturating_mul(gh).saturating_sub(1));
+
+        let (sx, ex) = if raw_end.0 >= raw_start.0 {
+            (min_px, max_px)
+        } else {
+            (max_px, min_px)
+        };
+        let (sy, ey) = if raw_end.1 >= raw_start.1 {
+            (min_py, max_py)
+        } else {
+            (max_py, min_py)
+        };
+        ((sx, sy), (ex, ey))
+    }
+
     pub fn begin_pointer(
         &mut self,
         x: i32,
@@ -388,12 +460,6 @@ impl EngineSession {
         // Auto-commit floating selection if switching away from move/transform tools
         if self.floating.is_some() && cfg.tool != "move" {
             self.commit_floating()?;
-        }
-
-        if self.doc.grid.snap_to_grid && matches!(cfg.tool.as_str(), "rect" | "filled_rect" | "line" | "slice") {
-            let gw = self.doc.grid.grid_width.max(1) as i32;
-            let gh = self.doc.grid.grid_height.max(1) as i32;
-            let _ = (gw, gh);
         }
 
         let layer_id = self.doc.active_layer_id;
@@ -444,6 +510,9 @@ impl EngineSession {
                     cfg.selection_mode,
                 );
                 return Ok(());
+            }
+            "move" if self.floating.is_none() && !self.selection.is_empty() => {
+                self.lift_selection_to_floating()?;
             }
             "eraser" => {
                 cfg.ink = InkMode::Eraser;
@@ -570,35 +639,48 @@ impl EngineSession {
                     let dst = self.doc.ensure_editable_cel_buffer(op.layer_id, op.frame)?;
                     *dst = base.clone();
                 }
+                let (snapped_start, snapped_end) =
+                    self.snap_endpoints_to_grid(&op.cfg.tool, start, (x, y));
+                let shape_start = snapped_start;
                 let end = if shift_held && op.cfg.tool == "line" {
-                    snap_line_endpoint(start.0, start.1, x, y)
+                    snap_line_endpoint(shape_start.0, shape_start.1, snapped_end.0, snapped_end.1)
                 } else if shift_held && matches!(op.cfg.tool.as_str(), "rect" | "filled_rect" | "ellipse" | "filled_ellipse") {
-                    let dx = x - start.0;
-                    let dy = y - start.1;
+                    let dx = (snapped_end.0 as i64) - (shape_start.0 as i64);
+                    let dy = (snapped_end.1 as i64) - (shape_start.1 as i64);
                     let side = dx.abs().max(dy.abs());
-                    (start.0 + dx.signum() * side, start.1 + dy.signum() * side)
+                    let ex = ((shape_start.0 as i64) + dx.signum() * side)
+                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    let ey = ((shape_start.1 as i64) + dy.signum() * side)
+                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    (ex, ey)
                 } else {
-                    (x, y)
+                    snapped_end
                 };
 
                 let shape_pts = match op.cfg.tool.as_str() {
-                    "line" => bresenham_line(start.0, start.1, end.0, end.1),
+                    "line" => bresenham_line(shape_start.0, shape_start.1, end.0, end.1),
                     "curve" => {
                         // Control point bowed perpendicular or midpoint of drag path
                         let mid = op.points[op.points.len() / 2];
-                        let ctrl = if op.points.len() > 2 && mid != start && mid != end {
+                        let ctrl = if op.points.len() > 2 && mid != shape_start && mid != end {
                             mid
                         } else {
-                            let mx = (start.0 + end.0) / 2 - (end.1 - start.1) / 3;
-                            let my = (start.1 + end.1) / 2 + (end.0 - start.0) / 3;
+                            let mx = ((shape_start.0 as i64 + end.0 as i64) / 2
+                                - (end.1 as i64 - shape_start.1 as i64) / 3)
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32;
+                            let my = ((shape_start.1 as i64 + end.1 as i64) / 2
+                                + (end.0 as i64 - shape_start.0 as i64) / 3)
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32;
                             (mx, my)
                         };
-                        quadratic_bezier_points(start, ctrl, end)
+                        quadratic_bezier_points(shape_start, ctrl, end)
                     }
-                    "rect" => rect_points(start.0, start.1, end.0, end.1, false),
-                    "filled_rect" => rect_points(start.0, start.1, end.0, end.1, true),
-                    "ellipse" => ellipse_points(start.0, start.1, end.0, end.1, false),
-                    "filled_ellipse" => ellipse_points(start.0, start.1, end.0, end.1, true),
+                    "rect" => rect_points(shape_start.0, shape_start.1, end.0, end.1, false),
+                    "filled_rect" => rect_points(shape_start.0, shape_start.1, end.0, end.1, true),
+                    "ellipse" => ellipse_points(shape_start.0, shape_start.1, end.0, end.1, false),
+                    "filled_ellipse" => ellipse_points(shape_start.0, shape_start.1, end.0, end.1, true),
                     "contour" => contour_polygon_points(&op.points),
                     _ => Vec::new(),
                 };
@@ -660,18 +742,23 @@ impl EngineSession {
             }
             "select_rect" => {
                 self.selection = op.base_selection.clone();
-                let rx = start.0.min(x);
-                let ry = start.1.min(y);
-                let rw = (x - start.0).abs() + 1;
-                let rh = (y - start.1).abs() + 1;
+                let (s_start, s_end) = self.snap_endpoints_to_grid("select_rect", start, (x, y));
+                let rx = s_start.0.min(s_end.0);
+                let ry = s_start.1.min(s_end.1);
+                let rw = ((s_end.0 as i64 - s_start.0 as i64).abs() + 1)
+                    .min(i32::MAX as i64) as i32;
+                let rh = ((s_end.1 as i64 - s_start.1 as i64).abs() + 1)
+                    .min(i32::MAX as i64) as i32;
                 self.selection.select_rect(rx, ry, rw, rh, op.cfg.selection_mode);
             }
             "select_ellipse" => {
                 self.selection = op.base_selection.clone();
                 let rx = start.0.min(x);
                 let ry = start.1.min(y);
-                let rw = (x - start.0).abs() + 1;
-                let rh = (y - start.1).abs() + 1;
+                let rw = ((x as i64 - start.0 as i64).abs() + 1)
+                    .min(i32::MAX as i64) as i32;
+                let rh = ((y as i64 - start.1 as i64).abs() + 1)
+                    .min(i32::MAX as i64) as i32;
                 self.selection
                     .select_ellipse(rx, ry, rw, rh, op.cfg.selection_mode);
             }
@@ -681,22 +768,21 @@ impl EngineSession {
             }
             "select_lasso" => {}
             "move" => {
-                let dx = x - op.move_origin.0;
-                let dy = y - op.move_origin.1;
+                let dx = x.saturating_sub(op.move_origin.0);
+                let dy = y.saturating_sub(op.move_origin.1);
                 if let Some(fl) = &mut self.floating {
-                    fl.x = op.move_initial_float_xy.0 + dx;
-                    fl.y = op.move_initial_float_xy.1 + dy;
-                } else {
-                    self.doc.set_cel_properties(
-                        op.layer_id,
-                        op.frame,
-                        None,
-                        None,
-                        Some((op.move_initial_cel_xy.0 + dx, op.move_initial_cel_xy.1 + dy)),
-                    )?;
+                    fl.x = op.move_initial_float_xy.0.saturating_add(dx);
+                    fl.y = op.move_initial_float_xy.1.saturating_add(dy);
+                } else if let Some(base) = &op.base_cel {
+                    let _ = op.move_initial_cel_xy;
+                    let shifted = base.resize_canvas(self.doc.width(), self.doc.height(), dx, dy)?;
+                    let dst = self.doc.ensure_editable_cel_buffer(op.layer_id, op.frame)?;
+                    *dst = shifted;
                     if let Some(active) = &mut self.active_op {
                         active.mutated_doc = true;
                     }
+                } else {
+                    let _ = self.doc.ensure_editable_cel_buffer(op.layer_id, op.frame)?;
                 }
             }
             "tile_paint" => {
@@ -739,12 +825,13 @@ impl EngineSession {
             return Ok(());
         };
         if op.cfg.tool == "slice" {
-            let start = op.points[0];
-            let end = *op.points.last().unwrap_or(&start);
+            let raw_start = op.points[0];
+            let raw_end = *op.points.last().unwrap_or(&raw_start);
+            let (start, end) = self.snap_endpoints_to_grid("slice", raw_start, raw_end);
             let sx = start.0.min(end.0);
             let sy = start.1.min(end.1);
-            let sw = ((end.0 - start.0).abs() + 1) as u32;
-            let sh = ((end.1 - start.1).abs() + 1) as u32;
+            let sw = (((end.0 as i64 - start.0 as i64).abs() + 1).clamp(1, 4096)) as u32;
+            let sh = (((end.1 as i64 - start.1 as i64).abs() + 1).clamp(1, 4096)) as u32;
             let count = self.doc.slices().len() + 1;
             self.doc.add_slice(Slice {
                 id: 0,
@@ -797,6 +884,7 @@ impl EngineSession {
 
     pub fn undo(&mut self) -> bool {
         self.floating = None;
+        self.floating_cancel_doc = None;
         if let Some(snap) = self.history.undo() {
             self.doc = snap.clone();
             self.sync_selection_dimensions();
@@ -808,6 +896,7 @@ impl EngineSession {
 
     pub fn redo(&mut self) -> bool {
         self.floating = None;
+        self.floating_cancel_doc = None;
         if let Some(snap) = self.history.redo() {
             self.doc = snap.clone();
             self.sync_selection_dimensions();
@@ -819,6 +908,7 @@ impl EngineSession {
 
     pub fn jump_history(&mut self, index: usize) -> bool {
         self.floating = None;
+        self.floating_cancel_doc = None;
         if let Some(snap) = self.history.jump_to(index) {
             self.doc = snap.clone();
             self.sync_selection_dimensions();
@@ -881,6 +971,9 @@ impl EngineSession {
     }
 
     pub fn cut_selection(&mut self) -> Result<(), SpriteError> {
+        if self.floating.is_some() {
+            self.commit_floating()?;
+        }
         if self.selection.is_empty() {
             return Err(SpriteError::InvalidArgument {
                 message: "No active selection to cut".into(),
@@ -891,6 +984,7 @@ impl EngineSession {
         let fl = FloatingSelection::cut_from_document(&mut self.doc, lid, frame, &self.selection)?;
         self.clipboard = Some(fl.source.clone());
         self.floating = Some(fl);
+        self.floating_cancel_doc = None;
         self.selection.deselect();
         self.history.record("Cut Selection", &self.doc);
         Ok(())
@@ -908,6 +1002,7 @@ impl EngineSession {
         let cx = ((self.doc.width() as i32 - clip.width() as i32) / 2).max(0);
         let cy = ((self.doc.height() as i32 - clip.height() as i32) / 2).max(0);
         self.floating = Some(FloatingSelection::from_buffer(cx, cy, clip));
+        self.floating_cancel_doc = None;
         self.selection.deselect();
         Ok(())
     }
@@ -916,10 +1011,12 @@ impl EngineSession {
         if self.floating.is_some() || self.selection.is_empty() {
             return Ok(());
         }
+        let pre_lift = self.doc.clone();
         let lid = self.doc.active_layer_id;
         let frame = self.doc.active_frame;
         let fl = FloatingSelection::cut_from_document(&mut self.doc, lid, frame, &self.selection)?;
         self.floating = Some(fl);
+        self.floating_cancel_doc = Some(pre_lift);
         self.selection.deselect();
         Ok(())
     }
@@ -927,6 +1024,9 @@ impl EngineSession {
     pub fn delete_selection_pixels(&mut self) -> Result<(), SpriteError> {
         if self.floating.is_some() {
             self.floating = None;
+            if self.floating_cancel_doc.take().is_some() {
+                self.history.record("Delete Selection", &self.doc);
+            }
             return Ok(());
         }
         let lid = self.doc.active_layer_id;
@@ -968,7 +1068,9 @@ impl EngineSession {
         fl.x = x;
         fl.y = y;
         fl.scale(scale_x, scale_y);
-        let alg = if algorithm.eq_ignore_ascii_case("nearest") {
+        let alg = if algorithm.eq_ignore_ascii_case("nearest")
+            || algorithm.eq_ignore_ascii_case("nearestneighbor")
+        {
             RotationAlgorithm::NearestNeighbor
         } else {
             RotationAlgorithm::RotSprite
@@ -978,16 +1080,23 @@ impl EngineSession {
     }
 
     pub fn commit_floating(&mut self) -> Result<(), SpriteError> {
-        if let Some(fl) = self.floating.take() {
-            let lid = self.doc.active_layer_id;
-            let frame = self.doc.active_frame;
-            fl.commit_onto_document(&mut self.doc, lid, frame)?;
-            self.history.record("Transform Selection", &self.doc);
-        }
+        let Some(fl) = self.floating.clone() else {
+            return Ok(());
+        };
+        let lid = self.doc.active_layer_id;
+        let frame = self.doc.active_frame;
+        fl.commit_onto_document(&mut self.doc, lid, frame)?;
+        self.floating = None;
+        self.floating_cancel_doc = None;
+        self.history.record("Transform Selection", &self.doc);
         Ok(())
     }
 
     pub fn cancel_floating(&mut self) {
+        if let Some(prev_doc) = self.floating_cancel_doc.take() {
+            self.doc = prev_doc;
+            self.sync_selection_dimensions();
+        }
         self.floating = None;
     }
 
@@ -1012,15 +1121,110 @@ impl EngineSession {
 
     // --- FX & Adjustments ---
 
-    pub fn preview_fx_rgba(&self, fx_json: &str) -> Result<Vec<u8>, SpriteError> {
+    fn apply_fx_with_scope(
+        doc: &mut Document,
+        pfx: &PixelFx,
+        scope: &str,
+        selection: Option<&SelectionMask>,
+    ) -> Result<(), SpriteError> {
+        let active_layer = doc.active_layer_id;
+        let active_frame = doc.active_frame;
+
+        match scope {
+            "frame" => {
+                let ids: Vec<LayerId> = doc
+                    .layers()
+                    .iter()
+                    .filter(|l| {
+                        l.kind == LayerKind::Image
+                            && !doc.is_layer_effectively_locked(l.id)
+                            && doc.is_layer_effectively_visible(l.id)
+                    })
+                    .map(|l| l.id)
+                    .collect();
+                if ids.is_empty() {
+                    return Err(SpriteError::InvalidArgument {
+                        message: "No unlocked visible image layers on current frame".into(),
+                    });
+                }
+                let mut seen: HashSet<(LayerId, usize)> = HashSet::new();
+                for lid in ids {
+                    let src = doc.resolve_cel_source_frame(lid, active_frame)?;
+                    if !seen.insert((lid, src)) {
+                        continue;
+                    }
+                    {
+                        let buf = doc.ensure_editable_cel_buffer(lid, src)?;
+                        apply_fx(buf, pfx, selection);
+                    }
+                    doc.coerce_cel(lid, src);
+                }
+            }
+            "all_frames" => {
+                // Validate active layer is an unlocked visible image layer before iterating
+                let _ = doc.ensure_editable_cel_buffer(active_layer, active_frame)?;
+                let mut seen_frames: HashSet<usize> = HashSet::new();
+                for f in 0..doc.frame_count() {
+                    let src = doc.resolve_cel_source_frame(active_layer, f)?;
+                    if !seen_frames.insert(src) {
+                        continue;
+                    }
+                    {
+                        let buf = doc.ensure_editable_cel_buffer(active_layer, src)?;
+                        apply_fx(buf, pfx, selection);
+                    }
+                    doc.coerce_cel(active_layer, src);
+                }
+            }
+            "sprite" => {
+                let ids: Vec<LayerId> = doc
+                    .layers()
+                    .iter()
+                    .filter(|l| {
+                        l.kind == LayerKind::Image
+                            && !doc.is_layer_effectively_locked(l.id)
+                            && doc.is_layer_effectively_visible(l.id)
+                    })
+                    .map(|l| l.id)
+                    .collect();
+                if ids.is_empty() {
+                    return Err(SpriteError::InvalidArgument {
+                        message: "No unlocked visible image layers in sprite".into(),
+                    });
+                }
+                let mut seen: HashSet<(LayerId, usize)> = HashSet::new();
+                for lid in ids {
+                    for f in 0..doc.frame_count() {
+                        let src = doc.resolve_cel_source_frame(lid, f)?;
+                        if !seen.insert((lid, src)) {
+                            continue;
+                        }
+                        {
+                            let buf = doc.ensure_editable_cel_buffer(lid, src)?;
+                            apply_fx(buf, pfx, selection);
+                        }
+                        doc.coerce_cel(lid, src);
+                    }
+                }
+            }
+            _ => {
+                {
+                    let buf = doc.ensure_editable_cel_buffer(active_layer, active_frame)?;
+                    apply_fx(buf, pfx, selection);
+                }
+                doc.coerce_cel(active_layer, active_frame);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn preview_fx_rgba(&self, fx_json: &str, scope: &str) -> Result<Vec<u8>, SpriteError> {
         let req: FxRequest = serde_json::from_str(fx_json).map_err(|e| SpriteError::InvalidArgument {
             message: format!("Invalid FX JSON: {e}"),
         })?;
         let pfx = req.to_pixel_fx()?;
         let mut preview_doc = self.doc.clone();
-        if let Ok(buf) = preview_doc.ensure_editable_cel_buffer(self.doc.active_layer_id, self.doc.active_frame) {
-            apply_fx(buf, &pfx, Some(&self.selection));
-        }
+        let _ = Self::apply_fx_with_scope(&mut preview_doc, &pfx, scope, Some(&self.selection));
         Ok(preview_doc
             .composite_frame(self.doc.active_frame, false)
             .raw_rgba()
@@ -1032,38 +1236,7 @@ impl EngineSession {
             message: format!("Invalid FX JSON: {e}"),
         })?;
         let pfx = req.to_pixel_fx()?;
-        let active_layer = self.doc.active_layer_id;
-        let active_frame = self.doc.active_frame;
-
-        match scope {
-            "all_frames" => {
-                for f in 0..self.doc.frame_count() {
-                    if let Ok(buf) = self.doc.ensure_editable_cel_buffer(active_layer, f) {
-                        apply_fx(buf, &pfx, Some(&self.selection));
-                    }
-                }
-            }
-            "sprite" => {
-                let ids: Vec<LayerId> = self
-                    .doc
-                    .layers()
-                    .iter()
-                    .filter(|l| l.kind == LayerKind::Image && !l.locked)
-                    .map(|l| l.id)
-                    .collect();
-                for lid in ids {
-                    for f in 0..self.doc.frame_count() {
-                        if let Ok(buf) = self.doc.ensure_editable_cel_buffer(lid, f) {
-                            apply_fx(buf, &pfx, Some(&self.selection));
-                        }
-                    }
-                }
-            }
-            _ => {
-                let buf = self.doc.ensure_editable_cel_buffer(active_layer, active_frame)?;
-                apply_fx(buf, &pfx, Some(&self.selection));
-            }
-        }
+        Self::apply_fx_with_scope(&mut self.doc, &pfx, scope, Some(&self.selection))?;
         self.history.record("Apply PixelFX", &self.doc);
         Ok(())
     }
@@ -1084,12 +1257,21 @@ impl EngineSession {
                 .doc
                 .layers()
                 .iter()
-                .filter(|l| l.kind == LayerKind::Image && !l.locked)
+                .filter(|l| {
+                    l.kind == LayerKind::Image
+                        && !self.doc.is_layer_effectively_locked(l.id)
+                        && self.doc.is_layer_effectively_visible(l.id)
+                })
                 .map(|l| l.id)
                 .collect();
+            let mut seen: HashSet<(LayerId, usize)> = HashSet::new();
             for lid in ids {
                 for f in 0..self.doc.frame_count() {
-                    if let Ok(buf) = self.doc.ensure_editable_cel_buffer(lid, f) {
+                    let src = self.doc.resolve_cel_source_frame(lid, f)?;
+                    if !seen.insert((lid, src)) {
+                        continue;
+                    }
+                    if let Ok(buf) = self.doc.ensure_editable_cel_buffer(lid, src) {
                         if horizontal {
                             buf.flip_horizontal();
                         } else {
@@ -1126,34 +1308,124 @@ impl EngineSession {
                 buf.rotate_90_ccw();
             }
         } else {
-            let new_w = self.doc.height();
-            let new_h = self.doc.width();
+            let old_w = self.doc.width();
+            let old_h = self.doc.height();
+            let new_w = old_h;
+            let new_h = old_w;
+            let prev_active_layer = self.doc.active_layer_id;
+            let prev_active_frame = self.doc.active_frame;
+            let prev_symmetry = self.doc.symmetry;
+            let prev_tiled = self.doc.tiled_mode;
+            let prev_onion = self.doc.onion_skin;
+
             let mut rotated_layers = self.doc.layers().to_vec();
             for layer in &mut rotated_layers {
                 for cel in &mut layer.cels {
-                    if let CelData::Image(buf) = &mut cel.data {
-                        if clockwise {
-                            buf.rotate_90_cw();
-                        } else {
-                            buf.rotate_90_ccw();
+                    match &mut cel.data {
+                        CelData::Image(buf) => {
+                            if clockwise {
+                                buf.rotate_90_cw();
+                            } else {
+                                buf.rotate_90_ccw();
+                            }
                         }
+                        CelData::Tilemap(grid) => {
+                            *grid = grid.rotate_90(clockwise);
+                        }
+                        CelData::Empty | CelData::Linked { .. } => {}
+                    }
+                }
+                if let Some(ref_img) = &mut layer.reference {
+                    if clockwise {
+                        ref_img.buffer.rotate_90_cw();
+                    } else {
+                        ref_img.buffer.rotate_90_ccw();
                     }
                 }
             }
+
+            let mut rotated_tilesets = self.doc.tilesets().to_vec();
+            for ts in &mut rotated_tilesets {
+                std::mem::swap(&mut ts.tile_width, &mut ts.tile_height);
+                for tb in &mut ts.tiles {
+                    if clockwise {
+                        tb.rotate_90_cw();
+                    } else {
+                        tb.rotate_90_ccw();
+                    }
+                }
+            }
+
+            let mut rotated_slices = self.doc.slices().to_vec();
+            for s in &mut rotated_slices {
+                let sx = s.key.x;
+                let sy = s.key.y;
+                let sw = s.key.width;
+                let sh = s.key.height;
+                if clockwise {
+                    s.key.x = (old_h as i32).saturating_sub(sy.saturating_add(sh as i32));
+                    s.key.y = sx;
+                } else {
+                    s.key.x = sy;
+                    s.key.y = (old_w as i32).saturating_sub(sx.saturating_add(sw as i32));
+                }
+                s.key.width = sh;
+                s.key.height = sw;
+                if let Some((cx, cy, cw, ch)) = s.key.center {
+                    if clockwise {
+                        s.key.center = Some((
+                            (sh as i32).saturating_sub(cy.saturating_add(ch as i32)),
+                            cx,
+                            ch,
+                            cw,
+                        ));
+                    } else {
+                        s.key.center = Some((
+                            cy,
+                            (sw as i32).saturating_sub(cx.saturating_add(cw as i32)),
+                            ch,
+                            cw,
+                        ));
+                    }
+                }
+                if let Some((px, py)) = s.key.pivot {
+                    if clockwise {
+                        s.key.pivot = Some(((sh as i32).saturating_sub(py), px));
+                    } else {
+                        s.key.pivot = Some((py, (sw as i32).saturating_sub(px)));
+                    }
+                }
+            }
+
             self.doc = Document::from_decoded_parts(
                 self.doc.name.clone(),
                 new_w,
                 new_h,
-                self.doc.pixel_aspect,
+                (self.doc.pixel_aspect.1, self.doc.pixel_aspect.0),
                 self.doc.color_mode,
                 self.doc.palette.clone(),
                 rotated_layers,
                 self.doc.frames().to_vec(),
                 self.doc.tags().to_vec(),
-                self.doc.slices().to_vec(),
-                self.doc.tilesets().to_vec(),
+                rotated_slices,
+                rotated_tilesets,
                 self.doc.grid,
             )?;
+            if self.doc.layer(prev_active_layer).is_some() {
+                self.doc.active_layer_id = prev_active_layer;
+            }
+            if prev_active_frame < self.doc.frame_count() {
+                self.doc.active_frame = prev_active_frame;
+            }
+            self.doc.symmetry.horizontal = prev_symmetry.vertical;
+            self.doc.symmetry.vertical = prev_symmetry.horizontal;
+            self.doc.symmetry.diagonal = prev_symmetry.diagonal;
+            self.doc.tiled_mode = match prev_tiled {
+                TiledMode::X => TiledMode::Y,
+                TiledMode::Y => TiledMode::X,
+                other => other,
+            };
+            self.doc.onion_skin = prev_onion;
             self.sync_selection_dimensions();
         }
         self.history.record(
@@ -1374,6 +1646,10 @@ impl EngineSession {
         };
 
         let floating_json = self.floating.as_ref().map(|fl| {
+            let alg_str = match fl.algorithm {
+                RotationAlgorithm::RotSprite => "RotSprite",
+                RotationAlgorithm::NearestNeighbor => "Nearest",
+            };
             json!({
                 "x": fl.x,
                 "y": fl.y,
@@ -1382,7 +1658,7 @@ impl EngineSession {
                 "scaleX": fl.scale_x,
                 "scaleY": fl.scale_y,
                 "angleDeg": fl.angle_deg,
-                "algorithm": format!("{:?}", fl.algorithm)
+                "algorithm": alg_str
             })
         });
 
@@ -2186,8 +2462,8 @@ impl WasmSpriteEngine {
 
     // --- FX, Transforms & Exporters ---
 
-    pub fn preview_fx_rgba(&self, fx_json: &str) -> Result<Vec<u8>, JsValue> {
-        self.inner.preview_fx_rgba(fx_json).map_err(js_err)
+    pub fn preview_fx_rgba(&self, fx_json: &str, scope: &str) -> Result<Vec<u8>, JsValue> {
+        self.inner.preview_fx_rgba(fx_json, scope).map_err(js_err)
     }
 
     pub fn apply_fx(&mut self, fx_json: &str, scope: &str) -> Result<(), JsValue> {

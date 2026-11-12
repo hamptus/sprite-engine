@@ -1,6 +1,7 @@
 import { type FC, render, useEffect, useState } from 'hono/jsx/dom';
 import { App } from './App';
 import './styles.css';
+import { onWasmReady } from './wasm/engineClient';
 
 function collectLoadedBundleUrls(): string[] {
   const urls = new Set<string>([
@@ -33,9 +34,10 @@ const RootBootstrap: FC = () => {
     }
 
     let cancelled = false;
+    let unsubscribeWasm: (() => void) | null = null;
 
     const handleSwMessage = (e: MessageEvent) => {
-      if (e.data && e.data.type === 'PRECACHE_COMPLETE' && !cancelled) {
+      if (e.data && e.data.type === 'PRECACHE_COMPLETE' && e.data.ok === true && !cancelled) {
         setSwReady(true);
       }
     };
@@ -45,17 +47,20 @@ const RootBootstrap: FC = () => {
       try {
         await navigator.serviceWorker.register('/sw.js', { scope: '/' });
         const reg = await navigator.serviceWorker.ready;
+        if (cancelled) return;
         const activeWorker = reg.active ?? navigator.serviceWorker.controller;
         if (activeWorker) {
-          window.setTimeout(() => {
+          unsubscribeWasm = onWasmReady(() => {
             if (cancelled) return;
             const urls = collectLoadedBundleUrls();
             const channel = new MessageChannel();
-            channel.port1.onmessage = () => {
-              if (!cancelled) setSwReady(true);
+            channel.port1.onmessage = (ev: MessageEvent) => {
+              if (!cancelled && ev.data?.ok === true) {
+                setSwReady(true);
+              }
             };
             activeWorker.postMessage({ type: 'PRECACHE_URLS', urls }, [channel.port2]);
-          }, 300);
+          });
         }
       } catch {
         // Service worker registration skipped on unsupported protocols
@@ -64,6 +69,9 @@ const RootBootstrap: FC = () => {
 
     return () => {
       cancelled = true;
+      if (unsubscribeWasm) {
+        unsubscribeWasm();
+      }
       navigator.serviceWorker.removeEventListener('message', handleSwMessage);
     };
   }, []);

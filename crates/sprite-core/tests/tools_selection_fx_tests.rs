@@ -353,3 +353,26 @@ fn pixel_fx_outline_adjustments_and_history_undo_redo() {
     let initial = history.jump_to(0).expect("jump to 0");
     assert_eq!(initial.composite_frame(0, false).get_pixel(4, 4), Rgba::TRANSPARENT);
 }
+
+#[test]
+fn blur_convolution_preserves_rgb_without_dark_transparent_halos() {
+    let mut doc = Document::new("BlurEdge", 5, 5, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    let pure_white = Rgba::new(255, 255, 255, 255);
+    doc.set_cel_pixel(lid, 0, 2, 2, pure_white).unwrap();
+    {
+        let buf = doc.ensure_editable_cel_buffer(lid, 0).unwrap();
+        apply_fx(
+            buf,
+            &PixelFx::Convolution {
+                preset: ConvolutionPreset::Blur,
+            },
+            None,
+        );
+    }
+    let blurred = doc.composite_frame(0, false);
+    // Neighboring pixel (1, 2) blended with transparent neighbors must stay pure white RGB (255,255,255) with reduced alpha!
+    let edge = blurred.get_pixel(1, 2);
+    assert!(edge.a > 0 && edge.a < 255);
+    assert_eq!((edge.r, edge.g, edge.b), (255, 255, 255));
+}

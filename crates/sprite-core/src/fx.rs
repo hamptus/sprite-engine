@@ -235,36 +235,63 @@ pub fn apply_fx(canvas: &mut CanvasBuffer, fx: &PixelFx, selection: Option<&Sele
                     if center.a == 0 && !matches!(preset, ConvolutionPreset::Blur) {
                         continue;
                     }
-                    let mut r = 0.0f32;
-                    let mut g = 0.0f32;
-                    let mut b = 0.0f32;
-                    let mut a = 0.0f32;
-                    for (ky, row) in kernel.iter().enumerate() {
-                        for (kx, &weight) in row.iter().enumerate() {
-                            let sx = (x + kx as i32 - 1).clamp(0, w - 1);
-                            let sy = (y + ky as i32 - 1).clamp(0, h - 1);
-                            let p = orig.get_pixel(sx, sy);
-                            r += p.r as f32 * weight;
-                            g += p.g as f32 * weight;
-                            b += p.b as f32 * weight;
-                            a += p.a as f32 * weight;
+                    if matches!(preset, ConvolutionPreset::Blur) {
+                        let mut premul_r = 0.0f32;
+                        let mut premul_g = 0.0f32;
+                        let mut premul_b = 0.0f32;
+                        let mut sum_a = 0.0f32;
+                        for (ky, row) in kernel.iter().enumerate() {
+                            for (kx, &weight) in row.iter().enumerate() {
+                                let sx = (x + kx as i32 - 1).clamp(0, w - 1);
+                                let sy = (y + ky as i32 - 1).clamp(0, h - 1);
+                                let p = orig.get_pixel(sx, sy);
+                                let aw = (p.a as f32) * weight;
+                                premul_r += (p.r as f32) * aw;
+                                premul_g += (p.g as f32) * aw;
+                                premul_b += (p.b as f32) * aw;
+                                sum_a += aw;
+                            }
                         }
-                    }
-                    let out_a = if matches!(preset, ConvolutionPreset::Blur) {
-                        (a / div).round().clamp(0.0, 255.0) as u8
+                        let out_a = (sum_a / div).round().clamp(0.0, 255.0) as u8;
+                        if out_a == 0 || sum_a <= 0.001 {
+                            canvas.set_pixel(x, y, Rgba::TRANSPARENT);
+                        } else {
+                            canvas.set_pixel(
+                                x,
+                                y,
+                                Rgba::new(
+                                    (premul_r / sum_a).round().clamp(0.0, 255.0) as u8,
+                                    (premul_g / sum_a).round().clamp(0.0, 255.0) as u8,
+                                    (premul_b / sum_a).round().clamp(0.0, 255.0) as u8,
+                                    out_a,
+                                ),
+                            );
+                        }
                     } else {
-                        center.a
-                    };
-                    canvas.set_pixel(
-                        x,
-                        y,
-                        Rgba::new(
-                            (r / div + bias).round().clamp(0.0, 255.0) as u8,
-                            (g / div + bias).round().clamp(0.0, 255.0) as u8,
-                            (b / div + bias).round().clamp(0.0, 255.0) as u8,
-                            out_a,
-                        ),
-                    );
+                        let mut r = 0.0f32;
+                        let mut g = 0.0f32;
+                        let mut b = 0.0f32;
+                        for (ky, row) in kernel.iter().enumerate() {
+                            for (kx, &weight) in row.iter().enumerate() {
+                                let sx = (x + kx as i32 - 1).clamp(0, w - 1);
+                                let sy = (y + ky as i32 - 1).clamp(0, h - 1);
+                                let p = orig.get_pixel(sx, sy);
+                                r += p.r as f32 * weight;
+                                g += p.g as f32 * weight;
+                                b += p.b as f32 * weight;
+                            }
+                        }
+                        canvas.set_pixel(
+                            x,
+                            y,
+                            Rgba::new(
+                                (r / div + bias).round().clamp(0.0, 255.0) as u8,
+                                (g / div + bias).round().clamp(0.0, 255.0) as u8,
+                                (b / div + bias).round().clamp(0.0, 255.0) as u8,
+                                center.a,
+                            ),
+                        );
+                    }
                 }
             }
         }

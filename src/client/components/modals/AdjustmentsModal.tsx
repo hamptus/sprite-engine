@@ -31,7 +31,8 @@ export const AdjustmentsModal: FC<AdjustmentsModalProps> = ({
   onClose,
 }) => {
   const [tab, setTab] = useState<FxTabKind>(initialTab);
-  const [scope, setScope] = useState<'cel' | 'frame' | 'all_frames'>('cel');
+  const [scope, setScope] = useState<'cel' | 'frame' | 'all_frames' | 'sprite'>('cel');
+  const [applyError, setApplyError] = useState<string | null>(null);
 
   // Outline state
   const [outlineColor, setOutlineColor] = useState(primaryColor);
@@ -111,8 +112,9 @@ export const AdjustmentsModal: FC<AdjustmentsModalProps> = ({
   ]);
 
   useEffect(() => {
+    setApplyError(null);
     try {
-      const preview = session.previewFxRgba(fxRequest);
+      const preview = session.previewFxRgba(fxRequest, scope);
       onPreviewRgba(preview);
     } catch {
       onPreviewRgba(null);
@@ -120,12 +122,16 @@ export const AdjustmentsModal: FC<AdjustmentsModalProps> = ({
     return () => {
       onPreviewRgba(null);
     };
-  }, [fxRequest, onPreviewRgba, session]);
+  }, [fxRequest, onPreviewRgba, scope, session]);
 
   const handleApply = () => {
-    session.applyFx(fxRequest, scope);
-    onPreviewRgba(null);
-    onClose();
+    try {
+      session.applyFx(fxRequest, scope);
+      onPreviewRgba(null);
+      onClose();
+    } catch (err) {
+      setApplyError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -414,16 +420,27 @@ export const AdjustmentsModal: FC<AdjustmentsModalProps> = ({
             value={scope}
             onChange={(e: Event) =>
               setScope(
-                (e.currentTarget as HTMLSelectElement).value as 'cel' | 'frame' | 'all_frames'
+                (e.currentTarget as HTMLSelectElement).value as
+                  | 'cel'
+                  | 'frame'
+                  | 'all_frames'
+                  | 'sprite'
               )
             }
             className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-zinc-100"
           >
             <option value="cel">Active Cel Only</option>
-            <option value="frame">All Layers in Current Frame</option>
-            <option value="all_frames">Entire Sprite (All Frames)</option>
+            <option value="frame">Current Frame (All Layers)</option>
+            <option value="all_frames">Active Layer (All Frames)</option>
+            <option value="sprite">Entire Sprite (All Layers &amp; Frames)</option>
           </select>
         </label>
+
+        {applyError && (
+          <div className="p-2 rounded bg-red-950/60 border border-red-500/40 text-red-200 text-[11px]">
+            {applyError}
+          </div>
+        )}
       </div>
 
       <div className="px-4 py-2.5 border-t border-zinc-800 flex justify-end gap-2 bg-zinc-950/60">

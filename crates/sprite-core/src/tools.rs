@@ -185,19 +185,34 @@ pub fn filter_pixel_perfect(points: &[(i32, i32)]) -> Vec<(i32, i32)> {
     out
 }
 
+const MIN_SHAPE_COORD: i32 = -4096;
+const MAX_SHAPE_COORD: i32 = 8192;
+
+#[inline]
+fn clamp_pt(x: i32, y: i32) -> (i32, i32) {
+    (
+        x.clamp(MIN_SHAPE_COORD, MAX_SHAPE_COORD),
+        y.clamp(MIN_SHAPE_COORD, MAX_SHAPE_COORD),
+    )
+}
+
 pub fn bresenham_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
+    let (x0, y0) = clamp_pt(x0, y0);
+    let (x1, y1) = clamp_pt(x1, y1);
     let mut pts = Vec::new();
-    let dx = (x1 - x0).abs();
-    let sx = if x0 < x1 { 1 } else { -1 };
-    let dy = -(y1 - y0).abs();
-    let sy = if y0 < y1 { 1 } else { -1 };
+    let dx = (x1 as i64 - x0 as i64).abs();
+    let sx: i64 = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 as i64 - y0 as i64).abs();
+    let sy: i64 = if y0 < y1 { 1 } else { -1 };
     let mut err = dx + dy;
-    let mut cx = x0;
-    let mut cy = y0;
+    let mut cx = x0 as i64;
+    let mut cy = y0 as i64;
+    let tx = x1 as i64;
+    let ty = y1 as i64;
 
     loop {
-        pts.push((cx, cy));
-        if cx == x1 && cy == y1 {
+        pts.push((cx as i32, cy as i32));
+        if cx == tx && cy == ty {
             break;
         }
         let e2 = 2 * err;
@@ -216,6 +231,8 @@ pub fn bresenham_line(x0: i32, y0: i32, x1: i32, y1: i32) -> Vec<(i32, i32)> {
 /// Snaps `(x1, y1)` relative to `(x0, y0)` to pixel-art friendly angles:
 /// 0°, 26.565° (2:1 isometric), 45° (1:1), 63.435° (1:2), 90°.
 pub fn snap_line_endpoint(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32) {
+    let (x0, y0) = clamp_pt(x0, y0);
+    let (x1, y1) = clamp_pt(x1, y1);
     let dx = x1 - x0;
     let dy = y1 - y0;
     if dx == 0 && dy == 0 {
@@ -253,7 +270,14 @@ pub fn quadratic_bezier_points(
     p1: (i32, i32),
     p2: (i32, i32),
 ) -> Vec<(i32, i32)> {
-    let approx_len = ((p1.0 - p0.0).abs() + (p1.1 - p0.1).abs() + (p2.0 - p1.0).abs() + (p2.1 - p1.1).abs()).max(4);
+    let p0 = clamp_pt(p0.0, p0.1);
+    let p1 = clamp_pt(p1.0, p1.1);
+    let p2 = clamp_pt(p2.0, p2.1);
+    let approx_len = ((p1.0 - p0.0).abs()
+        + (p1.1 - p0.1).abs()
+        + (p2.0 - p1.0).abs()
+        + (p2.1 - p1.1).abs())
+    .clamp(4, 16_384);
     let steps = (approx_len * 2) as usize;
     let mut raw = Vec::with_capacity(steps + 1);
     let mut prev = p0;
@@ -274,6 +298,8 @@ pub fn quadratic_bezier_points(
 }
 
 pub fn rect_points(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool) -> Vec<(i32, i32)> {
+    let (x0, y0) = clamp_pt(x0, y0);
+    let (x1, y1) = clamp_pt(x1, y1);
     let min_x = x0.min(x1);
     let max_x = x0.max(x1);
     let min_y = y0.min(y1);
@@ -303,20 +329,22 @@ pub fn rect_points(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool) -> Vec<(i32
 }
 
 pub fn ellipse_points(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool) -> Vec<(i32, i32)> {
+    let (x0, y0) = clamp_pt(x0, y0);
+    let (x1, y1) = clamp_pt(x1, y1);
     let min_x = x0.min(x1);
     let max_x = x0.max(x1);
     let min_y = y0.min(y1);
     let max_y = y0.max(y1);
-    let w = (max_x - min_x + 1).max(1) as f32;
-    let h = (max_y - min_y + 1).max(1) as f32;
+    let wi = (max_x - min_x + 1).clamp(1, 4096);
+    let hi = (max_y - min_y + 1).clamp(1, 4096);
+    let w = wi as f32;
+    let h = hi as f32;
     let cx = min_x as f32 + w * 0.5;
     let cy = min_y as f32 + h * 0.5;
     let rx = (w * 0.5).max(0.5);
     let ry = (h * 0.5).max(0.5);
 
-    let mut inside_grid = vec![false; (w as usize) * (h as usize)];
-    let wi = w as i32;
-    let hi = h as i32;
+    let mut inside_grid = vec![false; (wi as usize) * (hi as usize)];
     for ly in 0..hi {
         for lx in 0..wi {
             let dx = (min_x + lx) as f32 + 0.5 - cx;
@@ -360,17 +388,18 @@ pub fn contour_polygon_points(vertices: &[(i32, i32)]) -> Vec<(i32, i32)> {
     if vertices.is_empty() {
         return Vec::new();
     }
-    if vertices.len() < 3 {
-        return if vertices.len() == 2 {
-            bresenham_line(vertices[0].0, vertices[0].1, vertices[1].0, vertices[1].1)
+    let clamped: Vec<(i32, i32)> = vertices.iter().map(|&(x, y)| clamp_pt(x, y)).collect();
+    if clamped.len() < 3 {
+        return if clamped.len() == 2 {
+            bresenham_line(clamped[0].0, clamped[0].1, clamped[1].0, clamped[1].1)
         } else {
-            vertices.to_vec()
+            clamped
         };
     }
-    let min_x = vertices.iter().map(|p| p.0).min().unwrap_or(0);
-    let max_x = vertices.iter().map(|p| p.0).max().unwrap_or(0);
-    let min_y = vertices.iter().map(|p| p.1).min().unwrap_or(0);
-    let max_y = vertices.iter().map(|p| p.1).max().unwrap_or(0);
+    let min_x = clamped.iter().map(|p| p.0).min().unwrap_or(0);
+    let max_x = clamped.iter().map(|p| p.0).max().unwrap_or(0).min(min_x + 4096);
+    let min_y = clamped.iter().map(|p| p.1).min().unwrap_or(0);
+    let max_y = clamped.iter().map(|p| p.1).max().unwrap_or(0).min(min_y + 4096);
     let mut pts = Vec::new();
 
     for py in min_y..=max_y {
@@ -378,10 +407,10 @@ pub fn contour_polygon_points(vertices: &[(i32, i32)]) -> Vec<(i32, i32)> {
         for px in min_x..=max_x {
             let xf = px as f32 + 0.5;
             let mut inside = false;
-            let mut j = vertices.len() - 1;
-            for i in 0..vertices.len() {
-                let (xi, yi) = (vertices[i].0 as f32 + 0.5, vertices[i].1 as f32 + 0.5);
-                let (xj, yj) = (vertices[j].0 as f32 + 0.5, vertices[j].1 as f32 + 0.5);
+            let mut j = clamped.len() - 1;
+            for i in 0..clamped.len() {
+                let (xi, yi) = (clamped[i].0 as f32 + 0.5, clamped[i].1 as f32 + 0.5);
+                let (xj, yj) = (clamped[j].0 as f32 + 0.5, clamped[j].1 as f32 + 0.5);
                 if ((yi > yf) != (yj > yf)) && (xf < (xj - xi) * (yf - yi) / (yj - yi) + xi) {
                     inside = !inside;
                 }
@@ -393,9 +422,9 @@ pub fn contour_polygon_points(vertices: &[(i32, i32)]) -> Vec<(i32, i32)> {
         }
     }
     // Include clean perimeter edges
-    for i in 0..vertices.len() {
-        let next = vertices[(i + 1) % vertices.len()];
-        pts.extend(bresenham_line(vertices[i].0, vertices[i].1, next.0, next.1));
+    for i in 0..clamped.len() {
+        let next = clamped[(i + 1) % clamped.len()];
+        pts.extend(bresenham_line(clamped[i].0, clamped[i].1, next.0, next.1));
     }
     pts.sort_unstable();
     pts.dedup();
@@ -463,7 +492,13 @@ fn apply_ink_pixel(existing: Rgba, draw_color: Rgba, params: &StrokeParams) -> R
             }
         }
         InkMode::ColorReplacer => {
-            if existing == params.primary {
+            if params.use_secondary {
+                if existing == params.secondary {
+                    params.primary
+                } else {
+                    existing
+                }
+            } else if existing == params.primary {
                 params.secondary
             } else {
                 existing
@@ -519,13 +554,29 @@ pub fn apply_stroke_points(
         expanded
     };
 
-    let active_color = if params.use_secondary && !matches!(params.ink, InkMode::Shading | InkMode::ColorReplacer) {
-        doc.coerce_color(params.secondary)
+    let mut coerced_params = params.clone();
+    coerced_params.primary = doc.coerce_color(params.primary);
+    coerced_params.secondary = doc.coerce_color(params.secondary);
+    coerced_params.shading_ramp = params
+        .shading_ramp
+        .iter()
+        .map(|&c| doc.coerce_color(c))
+        .collect();
+
+    let active_color = if coerced_params.use_secondary
+        && !matches!(coerced_params.ink, InkMode::Shading | InkMode::ColorReplacer)
+    {
+        coerced_params.secondary
     } else {
-        doc.coerce_color(params.primary)
+        coerced_params.primary
     };
 
-    let footprint = params.brush.footprint_offsets();
+    let footprint: Vec<(i32, i32, Option<Rgba>)> = coerced_params
+        .brush
+        .footprint_offsets()
+        .into_iter()
+        .map(|(ox, oy, spx)| (ox, oy, spx.map(|c| doc.coerce_color(c))))
+        .collect();
     let wrap_x = doc.tiled_mode.wraps_x();
     let wrap_y = doc.tiled_mode.wraps_y();
     let sel_active = selection.filter(|s| !s.is_empty());
@@ -537,7 +588,8 @@ pub fn apply_stroke_points(
     }
 
     // Track visited coordinates for Shading / AlphaCompositing so a single stroke doesn't re-apply per dab
-    let single_hit_per_stroke = matches!(params.ink, InkMode::Shading | InkMode::AlphaCompositing);
+    let single_hit_per_stroke =
+        matches!(coerced_params.ink, InkMode::Shading | InkMode::AlphaCompositing);
     let w = doc.width() as usize;
     let h = doc.height() as usize;
     let mut visited = if single_hit_per_stroke {
@@ -546,30 +598,33 @@ pub fn apply_stroke_points(
         Vec::new()
     };
 
-    let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
-    for (cx, cy) in all_centers {
-        for &(ox, oy, stamp_px) in &footprint {
-            let Some((rx, ry)) = buf.resolve_coords(cx + ox, cy + oy, wrap_x, wrap_y) else {
-                continue;
-            };
-            if let Some(mask) = sel_active {
-                if !mask.contains(rx, ry) {
+    {
+        let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+        for (cx, cy) in all_centers {
+            for &(ox, oy, stamp_px) in &footprint {
+                let Some((rx, ry)) = buf.resolve_coords(cx + ox, cy + oy, wrap_x, wrap_y) else {
                     continue;
+                };
+                if let Some(mask) = sel_active {
+                    if !mask.contains(rx, ry) {
+                        continue;
+                    }
                 }
-            }
-            if single_hit_per_stroke {
-                let v_idx = (ry as usize) * w + (rx as usize);
-                if visited[v_idx] {
-                    continue;
+                if single_hit_per_stroke {
+                    let v_idx = (ry as usize) * w + (rx as usize);
+                    if visited[v_idx] {
+                        continue;
+                    }
+                    visited[v_idx] = true;
                 }
-                visited[v_idx] = true;
+                let existing = buf.get_pixel(rx, ry);
+                let draw_col = stamp_px.unwrap_or(active_color);
+                let out_col = apply_ink_pixel(existing, draw_col, &coerced_params);
+                buf.set_pixel(rx, ry, out_col);
             }
-            let existing = buf.get_pixel(rx, ry);
-            let draw_col = stamp_px.unwrap_or(active_color);
-            let out_col = apply_ink_pixel(existing, draw_col, params);
-            buf.set_pixel(rx, ry, out_col);
         }
     }
+    doc.coerce_cel(layer_id, frame);
     Ok(())
 }
 
@@ -666,38 +721,43 @@ pub fn apply_jumble_or_blur(
                 if !buf.in_bounds(x, y) || sel_active.is_some_and(|m| !m.contains(x, y)) {
                     continue;
                 }
-                let mut sr = 0u32;
-                let mut sg = 0u32;
-                let mut sb = 0u32;
+                let mut premul_r = 0u32;
+                let mut premul_g = 0u32;
+                let mut premul_b = 0u32;
                 let mut sa = 0u32;
                 let mut cnt = 0u32;
                 for dy in -1..=1 {
                     for dx in -1..=1 {
                         if orig.in_bounds(x + dx, y + dy) {
                             let p = orig.get_pixel(x + dx, y + dy);
-                            sr += p.r as u32;
-                            sg += p.g as u32;
-                            sb += p.b as u32;
-                            sa += p.a as u32;
+                            let pa = p.a as u32;
+                            premul_r += (p.r as u32) * pa;
+                            premul_g += (p.g as u32) * pa;
+                            premul_b += (p.b as u32) * pa;
+                            sa += pa;
                             cnt += 1;
                         }
                     }
                 }
-                if let Some(mr) = sr.checked_div(cnt) {
-                    buf.set_pixel(
-                        x,
-                        y,
+                if let Some(avg_a) = sa.checked_div(cnt) {
+                    let out_a = avg_a as u8;
+                    let out_px = if out_a == 0 || sa == 0 {
+                        Rgba::TRANSPARENT
+                    } else {
                         Rgba::new(
-                            mr as u8,
-                            (sg / cnt) as u8,
-                            (sb / cnt) as u8,
-                            (sa / cnt) as u8,
-                        ),
-                    );
+                            ((premul_r + sa / 2) / sa).min(255) as u8,
+                            ((premul_g + sa / 2) / sa).min(255) as u8,
+                            ((premul_b + sa / 2) / sa).min(255) as u8,
+                            out_a,
+                        )
+                    };
+                    buf.set_pixel(x, y, out_px);
                 }
             }
         }
     }
+    let _ = buf;
+    doc.coerce_cel(layer_id, frame);
     Ok(())
 }
 

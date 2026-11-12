@@ -13,21 +13,27 @@ export const ResizeSpriteModal: FC<ResizeSpriteModalProps> = ({ session, onClose
   const [height, setHeight] = useState(session.state.height);
   const [anchorX, setAnchorX] = useState<-1 | 0 | 1>(0);
   const [anchorY, setAnchorY] = useState<-1 | 0 | 1>(0);
+  const [error, setError] = useState<string | null>(null);
 
   const handleApply = () => {
-    const w = Math.max(1, Math.min(2048, Math.round(width)));
-    const h = Math.max(1, Math.min(2048, Math.round(height)));
+    const w = Math.max(1, Math.min(4096, Math.round(width)));
+    const h = Math.max(1, Math.min(4096, Math.round(height)));
 
-    if (mode === 'sprite') {
-      session.resizeSprite(w, h);
-    } else {
-      const diffX = w - session.state.width;
-      const diffY = h - session.state.height;
-      const offsetX = anchorX === -1 ? 0 : anchorX === 0 ? Math.floor(diffX / 2) : diffX;
-      const offsetY = anchorY === -1 ? 0 : anchorY === 0 ? Math.floor(diffY / 2) : diffY;
-      session.resizeCanvas(w, h, offsetX, offsetY);
+    try {
+      setError(null);
+      if (mode === 'sprite') {
+        session.resizeSprite(w, h);
+      } else {
+        const diffX = w - session.state.width;
+        const diffY = h - session.state.height;
+        const offsetX = anchorX === -1 ? 0 : anchorX === 0 ? Math.floor(diffX / 2) : diffX;
+        const offsetY = anchorY === -1 ? 0 : anchorY === 0 ? Math.floor(diffY / 2) : diffY;
+        session.resizeCanvas(w, h, offsetX, offsetY);
+      }
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
     }
-    onClose();
   };
 
   return (
@@ -149,6 +155,12 @@ export const ResizeSpriteModal: FC<ResizeSpriteModalProps> = ({ session, onClose
                   ))
                 )}
               </div>
+            </div>
+          )}
+
+          {error && (
+            <div className="p-2 rounded bg-red-950/60 border border-red-500/40 text-red-200 text-[11px]">
+              {error}
             </div>
           )}
         </div>

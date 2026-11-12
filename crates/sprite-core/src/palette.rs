@@ -243,23 +243,36 @@ impl Palette {
 
     /// Median-Cut color quantization from visible opaque pixels in `canvas`.
     pub fn quantize_from_canvas(canvas: &CanvasBuffer, max_colors: usize) -> Self {
-        let target_count = max_colors.clamp(2, 256);
         let mut samples = Vec::new();
         for chunk in canvas.raw_rgba().chunks_exact(4) {
             if chunk[3] >= 16 {
                 samples.push(Rgba::new(chunk[0], chunk[1], chunk[2], 255));
             }
         }
-        if samples.is_empty() {
-            return Self::from_colors("Quantized", vec![Rgba::BLACK, Rgba::WHITE]);
+        Self::quantize_from_rgba_samples("Quantized", &samples, max_colors)
+    }
+
+    /// Median-Cut color quantization from an arbitrary slice of opaque RGBA samples.
+    pub fn quantize_from_rgba_samples(name: &str, raw_samples: &[Rgba], max_colors: usize) -> Self {
+        let target_count = max_colors.clamp(2, 256);
+        if raw_samples.is_empty() {
+            return Self::from_colors(name, vec![Rgba::BLACK, Rgba::WHITE]);
         }
+
+        // Subsample evenly if input exceeds 65,536 samples to bound memory and runtime
+        let step = (raw_samples.len() / 65_536).max(1);
+        let samples: Vec<Rgba> = raw_samples
+            .iter()
+            .step_by(step)
+            .map(|c| Rgba::new(c.r, c.g, c.b, 255))
+            .collect();
 
         // Deduplicate exact colors first if already <= target_count
         let mut unique = samples.clone();
         unique.sort_by_key(|c| (c.r, c.g, c.b));
         unique.dedup();
         if unique.len() <= target_count {
-            return Self::from_colors("Quantized", unique);
+            return Self::from_colors(name, unique);
         }
 
         let mut boxes: Vec<Vec<Rgba>> = vec![samples];

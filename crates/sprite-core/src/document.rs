@@ -393,7 +393,7 @@ impl Document {
             .map(|l| l.id)
             .unwrap_or(1);
 
-        Ok(Self {
+        let doc = Self {
             name: name.into(),
             width,
             height,
@@ -411,8 +411,171 @@ impl Document {
             tiled_mode: TiledMode::None,
             grid,
             onion_skin: OnionSkinConfig::default(),
-            next_id: max_id + 1,
-        })
+            next_id: max_id.saturating_add(1),
+        };
+        doc.validate()?;
+        Ok(doc)
+    }
+
+    /// Validates all structural invariants of a `Document` (dimensions, buffer byte lengths,
+    /// frame counts, acyclic layer parenting, linked cel targets, and tilemap dimensions).
+    pub fn validate(&self) -> Result<(), SpriteError> {
+        validate_dimensions(self.width, self.height)?;
+        if self.frames.is_empty() {
+            return Err(SpriteError::InvalidArgument {
+                message: "Document must have at least one frame".into(),
+            });
+        }
+        if self.active_frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame: self.active_frame,
+                total: self.frames.len(),
+            });
+        }
+        if self.layers.is_empty() {
+            return Err(SpriteError::InvalidArgument {
+                message: "Document must have at least one layer".into(),
+            });
+        }
+        if self.palette.colors().is_empty() {
+            return Err(SpriteError::PaletteError {
+                message: "Document palette must not be empty".into(),
+            });
+        }
+        if self.layer(self.active_layer_id).is_none() {
+            return Err(SpriteError::LayerNotFound {
+                layer_id: self.active_layer_id,
+            });
+        }
+
+        let expected_rgba_len = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or(SpriteError::InvalidDimensions {
+                width: self.width,
+                height: self.height,
+            })?;
+
+        let mut seen_ids = std::collections::HashSet::with_capacity(self.layers.len());
+        for l in &self.layers {
+            if !seen_ids.insert(l.id) {
+                return Err(SpriteError::InvalidArgument {
+                    message: format!("Duplicate layer id {}", l.id),
+                });
+            }
+            // Verify parent_id chain is valid and acyclic
+            let mut cur_pid = l.parent_id;
+            let mut hops = 0usize;
+            while let Some(pid) = cur_pid {
+                hops += 1;
+                if hops > self.layers.len() {
+                    return Err(SpriteError::InvalidArgument {
+                        message: format!("Cyclic layer parent chain detected at layer {}", l.id),
+                    });
+                }
+                let parent = self.layer(pid).ok_or(SpriteError::LayerNotFound {
+                    layer_id: pid,
+                })?;
+                if parent.kind != LayerKind::Group {
+                    return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
+                }
+                cur_pid = parent.parent_id;
+            }
+
+            if matches!(l.kind, LayerKind::Image | LayerKind::Tilemap { .. })
+                && l.cels.len() != self.frames.len()
+            {
+                return Err(SpriteError::InvalidArgument {
+                    message: format!(
+                        "Layer '{}' cel count ({}) does not match frame count ({})",
+                        l.name,
+                        l.cels.len(),
+                        self.frames.len()
+                    ),
+                });
+            }
+
+            for (f_idx, cel) in l.cels.iter().enumerate() {
+                match &cel.data {
+                    CelData::Empty => {}
+                    CelData::Image(buf) => {
+                        if buf.width() != self.width
+                            || buf.height() != self.height
+                            || buf.raw_rgba().len() != expected_rgba_len
+                        {
+                            return Err(SpriteError::InvalidDimensions {
+                                width: buf.width(),
+                                height: buf.height(),
+                            });
+                        }
+                    }
+                    CelData::Linked { source_frame } => {
+                        if *source_frame >= self.frames.len() || *source_frame == f_idx {
+                            return Err(SpriteError::InvalidArgument {
+                                message: format!(
+                                    "Invalid linked cel at frame {f_idx} -> {source_frame}"
+                                ),
+                            });
+                        }
+                    }
+                    CelData::Tilemap(grid) => {
+                        validate_dimensions(grid.cols, grid.rows)?;
+                        let expected_cells = (grid.cols as usize)
+                            .checked_mul(grid.rows as usize)
+                            .ok_or(SpriteError::InvalidDimensions {
+                                width: grid.cols,
+                                height: grid.rows,
+                            })?;
+                        if grid.cells.len() != expected_cells {
+                            return Err(SpriteError::InvalidArgument {
+                                message: "TileGrid cells length mismatch".into(),
+                            });
+                        }
+                    }
+                }
+            }
+
+            if let Some(ref_img) = &l.reference {
+                validate_dimensions(ref_img.buffer.width(), ref_img.buffer.height())?;
+                let ref_len = (ref_img.buffer.width() as usize)
+                    .checked_mul(ref_img.buffer.height() as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or(SpriteError::InvalidDimensions {
+                        width: ref_img.buffer.width(),
+                        height: ref_img.buffer.height(),
+                    })?;
+                if ref_img.buffer.raw_rgba().len() != ref_len {
+                    return Err(SpriteError::InvalidDimensions {
+                        width: ref_img.buffer.width(),
+                        height: ref_img.buffer.height(),
+                    });
+                }
+            }
+        }
+
+        for ts in &self.tilesets {
+            validate_dimensions(ts.tile_width, ts.tile_height)?;
+            let ts_len = (ts.tile_width as usize)
+                .checked_mul(ts.tile_height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or(SpriteError::InvalidDimensions {
+                    width: ts.tile_width,
+                    height: ts.tile_height,
+                })?;
+            for tb in &ts.tiles {
+                if tb.width() != ts.tile_width
+                    || tb.height() != ts.tile_height
+                    || tb.raw_rgba().len() != ts_len
+                {
+                    return Err(SpriteError::InvalidDimensions {
+                        width: tb.width(),
+                        height: tb.height(),
+                    });
+                }
+            }
+        }
+
+        Ok(())
     }
 
     fn alloc_id(&mut self) -> u32 {
@@ -479,9 +642,14 @@ impl Document {
 
     pub fn is_layer_effectively_visible(&self, layer_id: LayerId) -> bool {
         let mut cur = self.layer(layer_id);
+        let mut hops = 0usize;
         while let Some(l) = cur {
             if !l.visible {
                 return false;
+            }
+            hops += 1;
+            if hops > self.layers.len() {
+                break;
             }
             cur = l.parent_id.and_then(|pid| self.layer(pid));
         }
@@ -490,9 +658,14 @@ impl Document {
 
     pub fn is_layer_effectively_locked(&self, layer_id: LayerId) -> bool {
         let mut cur = self.layer(layer_id);
+        let mut hops = 0usize;
         while let Some(l) = cur {
             if l.locked {
                 return true;
+            }
+            hops += 1;
+            if hops > self.layers.len() {
+                break;
             }
             cur = l.parent_id.and_then(|pid| self.layer(pid));
         }
@@ -512,6 +685,59 @@ impl Document {
                     .nearest_color_index(Rgba::new(color.r, color.g, color.b, 255), Some(transparent_index as usize));
                 let mapped = self.palette.get(idx).unwrap_or(color);
                 Rgba::new(mapped.r, mapped.g, mapped.b, color.a)
+            }
+        }
+    }
+
+    pub fn coerce_canvas(&self, canvas: &mut CanvasBuffer) {
+        if matches!(self.color_mode, ColorMode::Rgba) {
+            return;
+        }
+        for y in 0..canvas.height() as i32 {
+            for x in 0..canvas.width() as i32 {
+                let px = canvas.get_pixel(x, y);
+                if px.a > 0 {
+                    canvas.set_pixel(x, y, self.coerce_color(px));
+                }
+            }
+        }
+    }
+
+    pub fn coerce_cel(&mut self, layer_id: LayerId, frame: usize) {
+        if matches!(self.color_mode, ColorMode::Rgba) {
+            return;
+        }
+        let Ok(src_frame) = self.resolve_cel_source_frame(layer_id, frame) else {
+            return;
+        };
+        let mode = self.color_mode;
+        let palette = self.palette.clone();
+        if let Some(layer) = self.layer_mut(layer_id) {
+            if let Some(cel) = layer.cels.get_mut(src_frame) {
+                if let CelData::Image(buf) = &mut cel.data {
+                    for chunk in buf.raw_rgba_mut().chunks_exact_mut(4) {
+                        if chunk[3] == 0 {
+                            continue;
+                        }
+                        let src = Rgba::new(chunk[0], chunk[1], chunk[2], chunk[3]);
+                        let coerced = match mode {
+                            ColorMode::Rgba => src,
+                            ColorMode::Grayscale => src.to_grayscale(),
+                            ColorMode::Indexed { transparent_index } => {
+                                let idx = palette.nearest_color_index(
+                                    Rgba::new(src.r, src.g, src.b, 255),
+                                    Some(transparent_index as usize),
+                                );
+                                let c = palette.get(idx).unwrap_or(src);
+                                Rgba::new(c.r, c.g, c.b, src.a)
+                            }
+                        };
+                        chunk[0] = coerced.r;
+                        chunk[1] = coerced.g;
+                        chunk[2] = coerced.b;
+                        chunk[3] = coerced.a;
+                    }
+                }
             }
         }
     }
@@ -1014,12 +1240,17 @@ impl Document {
                 total: self.frames.len(),
             });
         }
+        if self.is_layer_effectively_locked(layer_id) || !self.is_layer_effectively_visible(layer_id) {
+            let name = self.layer(layer_id).map(|l| l.name.clone()).unwrap_or_default();
+            return Err(SpriteError::LayerLocked { name });
+        }
+        let src = self.resolve_cel_source_frame(layer_id, frame)?;
         let w = self.width;
         let h = self.height;
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
         match layer.kind {
             LayerKind::Image => {
-                layer.cels[frame].data = CelData::Image(CanvasBuffer::new(w, h)?);
+                layer.cels[src].data = CelData::Image(CanvasBuffer::new(w, h)?);
             }
             LayerKind::Tilemap { tileset_id } => {
                 let (tw, th) = self
@@ -1029,10 +1260,12 @@ impl Document {
                     .map(|t| (t.tile_width, t.tile_height))
                     .unwrap_or((16, 16));
                 let layer_mut = self.layers.iter_mut().find(|l| l.id == layer_id).unwrap();
-                layer_mut.cels[frame].data =
+                layer_mut.cels[src].data =
                     CelData::Tilemap(TileGrid::new(w.div_ceil(tw), h.div_ceil(th)));
             }
-            _ => {}
+            _ => {
+                return Err(SpriteError::IncompatibleLayerKind { layer_id });
+            }
         }
         Ok(())
     }
@@ -1045,6 +1278,10 @@ impl Document {
         z_index: Option<i16>,
         offset: Option<(i32, i32)>,
     ) -> Result<(), SpriteError> {
+        if offset.is_some() && self.is_layer_effectively_locked(layer_id) {
+            let name = self.layer(layer_id).map(|l| l.name.clone()).unwrap_or_default();
+            return Err(SpriteError::LayerLocked { name });
+        }
         let total = self.frames.len();
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
         let cel = layer.cels.get_mut(frame).ok_or(SpriteError::FrameOutOfRange { frame, total })?;
@@ -1283,15 +1520,21 @@ impl Document {
     }
 
     pub fn playback_sequence(&self, tag_id: Option<u32>) -> Result<Vec<usize>, SpriteError> {
+        if self.frames.is_empty() {
+            return Ok(vec![0]);
+        }
+        let last_frame = self.frames.len() - 1;
         let (from, to, direction) = if let Some(tid) = tag_id {
             let tag = self.tags.iter().find(|t| t.id == tid).ok_or_else(|| {
                 SpriteError::InvalidArgument {
                     message: format!("Frame tag {tid} not found"),
                 }
             })?;
-            (tag.from, tag.to.min(self.frames.len() - 1), tag.direction)
+            let clamped_from = tag.from.min(last_frame);
+            let clamped_to = tag.to.min(last_frame).max(clamped_from);
+            (clamped_from, clamped_to, tag.direction)
         } else {
-            (0, self.frames.len() - 1, PlaybackDirection::Forward)
+            (0, last_frame, PlaybackDirection::Forward)
         };
 
         let seq: Vec<usize> = match direction {
@@ -1361,12 +1604,35 @@ impl Document {
 
     pub fn resize_canvas(&mut self, new_width: u32, new_height: u32, offset_x: i32, offset_y: i32) -> Result<(), SpriteError> {
         validate_dimensions(new_width, new_height)?;
+        let ts_dims: std::collections::HashMap<u32, (u32, u32)> = self
+            .tilesets
+            .iter()
+            .map(|t| (t.id, (t.tile_width.max(1), t.tile_height.max(1))))
+            .collect();
         for layer in &mut self.layers {
+            let tile_wh = match layer.kind {
+                LayerKind::Tilemap { tileset_id } => ts_dims.get(&tileset_id).copied().unwrap_or((16, 16)),
+                _ => (16, 16),
+            };
             for cel in &mut layer.cels {
-                if let CelData::Image(buf) = &mut cel.data {
-                    *buf = buf.resize_canvas(new_width, new_height, offset_x, offset_y)?;
+                match &mut cel.data {
+                    CelData::Image(buf) => {
+                        *buf = buf.resize_canvas(new_width, new_height, offset_x, offset_y)?;
+                    }
+                    CelData::Tilemap(grid) => {
+                        let new_cols = new_width.div_ceil(tile_wh.0);
+                        let new_rows = new_height.div_ceil(tile_wh.1);
+                        let off_col = offset_x / (tile_wh.0 as i32);
+                        let off_row = offset_y / (tile_wh.1 as i32);
+                        *grid = grid.resize(new_cols, new_rows, off_col, off_row);
+                    }
+                    _ => {}
                 }
             }
+        }
+        for s in &mut self.slices {
+            s.key.x = s.key.x.saturating_add(offset_x);
+            s.key.y = s.key.y.saturating_add(offset_y);
         }
         self.width = new_width;
         self.height = new_height;
@@ -1377,12 +1643,37 @@ impl Document {
 
     pub fn resize_sprite_nearest(&mut self, new_width: u32, new_height: u32) -> Result<(), SpriteError> {
         validate_dimensions(new_width, new_height)?;
+        let sx = new_width as f32 / (self.width.max(1) as f32);
+        let sy = new_height as f32 / (self.height.max(1) as f32);
+        let ts_dims: std::collections::HashMap<u32, (u32, u32)> = self
+            .tilesets
+            .iter()
+            .map(|t| (t.id, (t.tile_width.max(1), t.tile_height.max(1))))
+            .collect();
         for layer in &mut self.layers {
+            let tile_wh = match layer.kind {
+                LayerKind::Tilemap { tileset_id } => ts_dims.get(&tileset_id).copied().unwrap_or((16, 16)),
+                _ => (16, 16),
+            };
             for cel in &mut layer.cels {
-                if let CelData::Image(buf) = &mut cel.data {
-                    *buf = buf.scale_nearest(new_width, new_height)?;
+                match &mut cel.data {
+                    CelData::Image(buf) => {
+                        *buf = buf.scale_nearest(new_width, new_height)?;
+                    }
+                    CelData::Tilemap(grid) => {
+                        let new_cols = new_width.div_ceil(tile_wh.0);
+                        let new_rows = new_height.div_ceil(tile_wh.1);
+                        *grid = grid.resize(new_cols, new_rows, 0, 0);
+                    }
+                    _ => {}
                 }
             }
+        }
+        for s in &mut self.slices {
+            s.key.x = ((s.key.x as f32) * sx).round() as i32;
+            s.key.y = ((s.key.y as f32) * sy).round() as i32;
+            s.key.width = (((s.key.width as f32) * sx).round() as u32).max(1);
+            s.key.height = (((s.key.height as f32) * sy).round() as u32).max(1);
         }
         self.width = new_width;
         self.height = new_height;
@@ -1452,8 +1743,12 @@ impl Document {
         parent_id: Option<LayerId>,
         frame: usize,
         include_editor_overlays: bool,
+        depth: usize,
         dst: &mut CanvasBuffer,
     ) {
+        if depth > self.layers.len() {
+            return;
+        }
         // Collect direct children of `parent_id` in layer order, sorted stably by cel `z_index`
         let mut items: Vec<(i16, usize, &Layer)> = self
             .layers
@@ -1475,12 +1770,19 @@ impl Document {
                 }
                 LayerKind::Group => {
                     if layer.opacity == 255 && layer.blend_mode == BlendMode::Normal {
-                        self.composite_group_children(Some(layer.id), frame, include_editor_overlays, dst);
+                        self.composite_group_children(
+                            Some(layer.id),
+                            frame,
+                            include_editor_overlays,
+                            depth + 1,
+                            dst,
+                        );
                     } else if let Ok(mut group_buf) = CanvasBuffer::new(self.width, self.height) {
                         self.composite_group_children(
                             Some(layer.id),
                             frame,
                             include_editor_overlays,
+                            depth + 1,
                             &mut group_buf,
                         );
                         for y in 0..self.height as i32 {
@@ -1521,7 +1823,7 @@ impl Document {
 
     fn render_onion_ghost(&self, target_frame: usize, is_prev: bool, step: usize, max_steps: usize, dst: &mut CanvasBuffer) {
         let mut raw = CanvasBuffer::new(self.width, self.height).expect("valid document dimensions");
-        self.composite_group_children(None, target_frame, false, &mut raw);
+        self.composite_group_children(None, target_frame, false, 0, &mut raw);
 
         let falloff = (max_steps.saturating_sub(step - 1) as f32) / (max_steps.max(1) as f32);
         let alpha_scale = ((self.onion_skin.base_opacity as f32) * falloff).round().clamp(8.0, 255.0) as u8;
@@ -1587,7 +1889,7 @@ impl Document {
         if !self.onion_skin.in_front {
             draw_onions(&mut out);
         }
-        self.composite_group_children(None, clamped_frame, include_editor_overlays, &mut out);
+        self.composite_group_children(None, clamped_frame, include_editor_overlays, 0, &mut out);
         if self.onion_skin.in_front {
             draw_onions(&mut out);
         }

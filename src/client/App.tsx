@@ -1,4 +1,4 @@
-import { type FC, useCallback, useEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
+import { type FC, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
 import { TopMenuBar, type DocTabMeta } from './components/TopMenuBar';
 import { ToolRail } from './components/ToolRail';
 import { ToolOptionsBar } from './components/ToolOptionsBar';
@@ -26,6 +26,30 @@ import { WorkspaceDatabase } from './storage/workspaceDb';
 import { matchShortcut } from './shortcuts/keybindings';
 import { downloadBinaryFile, sanitizeFilename } from './utils/fileDownload';
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  'range',
+  'checkbox',
+  'radio',
+  'color',
+  'file',
+  'button',
+  'submit',
+  'reset',
+]);
+
+function isTextEditingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  if (target instanceof HTMLTextAreaElement || target.isContentEditable) {
+    return true;
+  }
+  if (target instanceof HTMLInputElement) {
+    return !NON_TEXT_INPUT_TYPES.has(target.type.toLowerCase());
+  }
+  return false;
+}
+
 type ActiveModal =
   | null
   | { kind: 'newSprite' }
@@ -43,6 +67,12 @@ interface AppProps {
 export const App: FC<AppProps> = ({ swReady = false }) => {
   const dbRef = useRef<WorkspaceDatabase | null>(null);
   const fileOpenInputRef = useRef<HTMLInputElement | null>(null);
+  const sessionsRef = useRef<SpriteTabSession[]>([]);
+  const activeDocIdRef = useRef<string>('');
+  const settingsRef = useRef<ToolSettings>(createDefaultToolSettings());
+  const checkerboardRef = useRef<'dark' | 'light'>('dark');
+  const pendingSaveTimersRef = useRef<Map<string, number>>(new Map());
+  const playStepRef = useRef<number>(0);
 
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -63,6 +93,11 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
   );
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
+  sessionsRef.current = sessions;
+  activeDocIdRef.current = activeDocId;
+  settingsRef.current = settings;
+  checkerboardRef.current = checkerboard;
+
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
     window.setTimeout(() => {
@@ -81,6 +116,31 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
     };
   }, []);
 
+  const persistPrefsOnly = useCallback(
+    async (
+      allSessions: SpriteTabSession[],
+      currentActiveId: string,
+      primary: string,
+      secondary: string,
+      board: 'dark' | 'light'
+    ) => {
+      const db = dbRef.current;
+      if (!db || allSessions.length === 0) return;
+      try {
+        await db.saveSessionPrefs({
+          openDocIds: allSessions.map((s) => s.id),
+          activeDocId: currentActiveId,
+          primaryColor: primary,
+          secondaryColor: secondary,
+          checkerboard: board,
+        });
+      } catch {
+        // Non-fatal in restricted browsing contexts
+      }
+    },
+    []
+  );
+
   const persistSessionNow = useCallback(
     async (
       tabSession: SpriteTabSession,
@@ -93,6 +153,7 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
       const db = dbRef.current;
       if (!db) return;
       try {
+        const savedRev = tabSession.contentRevision;
         await db.saveDocument({
           id: tabSession.id,
           name: tabSession.state.name,
@@ -103,6 +164,9 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
           thumbnailDataUrl: tabSession.generateThumbnailDataUrl(),
           projectBytes: tabSession.saveProjectBytes(),
         });
+        if (tabSession.contentRevision === savedRev) {
+          tabSession.markPersisted();
+        }
         await db.saveSessionPrefs({
           openDocIds: allSessions.map((s) => s.id),
           activeDocId: currentActiveId,
@@ -121,26 +185,31 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
   useEffect(() => {
     let cancelled = false;
     (async () => {
+      let openedDb: WorkspaceDatabase | null = null;
+      let restoredSessions: SpriteTabSession[] = [];
       try {
         await ensureWasmInitialized();
-        const db = new WorkspaceDatabase();
-        dbRef.current = db;
+        if (cancelled) return;
 
-        let restoredSessions: SpriteTabSession[] = [];
+        openedDb = new WorkspaceDatabase();
+        dbRef.current = openedDb;
+
         let initialActiveId = '';
 
         try {
-          const prefs = await db.loadSessionPrefs();
+          const prefs = await openedDb.loadSessionPrefs();
           if (prefs) {
-            setSettings((prev) => ({
-              ...prev,
-              primary: prefs.primaryColor || prev.primary,
-              secondary: prefs.secondaryColor || prev.secondary,
-            }));
-            setCheckerboard(prefs.checkerboard || 'dark');
+            if (!cancelled) {
+              setSettings((prev) => ({
+                ...prev,
+                primary: prefs.primaryColor || prev.primary,
+                secondary: prefs.secondaryColor || prev.secondary,
+              }));
+              setCheckerboard(prefs.checkerboard || 'dark');
+            }
 
             for (const docId of prefs.openDocIds) {
-              const record = await db.getDocument(docId);
+              const record = await openedDb.getDocument(docId);
               if (record && record.projectBytes.byteLength > 0) {
                 restoredSessions.push(
                   SpriteTabSession.fromProjectBytes(record.id, record.projectBytes)
@@ -155,7 +224,21 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
             }
           }
         } catch {
+          for (const s of restoredSessions) {
+            s.dispose();
+          }
           restoredSessions = [];
+        }
+
+        if (cancelled) {
+          for (const s of restoredSessions) {
+            s.dispose();
+          }
+          openedDb.close();
+          if (dbRef.current === openedDb) {
+            dbRef.current = null;
+          }
+          return;
         }
 
         if (restoredSessions.length === 0) {
@@ -174,19 +257,37 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
           initialActiveId = restoredSessions[0].id;
         }
 
-        if (!cancelled) {
-          setSessions(restoredSessions);
-          setActiveDocId(initialActiveId);
-          const active =
-            restoredSessions.find((s) => s.id === initialActiveId) ?? restoredSessions[0];
-          const fitZ = Math.max(
-            2,
-            Math.min(20, Math.floor(460 / Math.max(active.state.width, active.state.height)))
-          );
-          setZoom(fitZ);
-          setBooting(false);
+        if (cancelled) {
+          for (const s of restoredSessions) {
+            s.dispose();
+          }
+          openedDb.close();
+          if (dbRef.current === openedDb) {
+            dbRef.current = null;
+          }
+          return;
         }
+
+        sessionsRef.current = restoredSessions;
+        activeDocIdRef.current = initialActiveId;
+        setSessions(restoredSessions);
+        setActiveDocId(initialActiveId);
+        const active =
+          restoredSessions.find((s) => s.id === initialActiveId) ?? restoredSessions[0];
+        const fitZ = Math.max(
+          2,
+          Math.min(20, Math.floor(460 / Math.max(active.state.width, active.state.height)))
+        );
+        setZoom(fitZ);
+        setBooting(false);
       } catch (err) {
+        for (const s of restoredSessions) {
+          s.dispose();
+        }
+        openedDb?.close();
+        if (dbRef.current === openedDb) {
+          dbRef.current = null;
+        }
         if (!cancelled) {
           setBootError(err instanceof Error ? err.message : String(err));
           setBooting(false);
@@ -199,54 +300,95 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
     };
   }, [persistSessionNow]);
 
+  // Deterministic WASM & IndexedDB resource cleanup on unmount
+  useEffect(() => {
+    const timersMap = pendingSaveTimersRef.current;
+    return () => {
+      for (const timer of timersMap.values()) {
+        window.clearTimeout(timer);
+      }
+      timersMap.clear();
+      for (const s of sessionsRef.current) {
+        s.dispose();
+      }
+      sessionsRef.current = [];
+      dbRef.current?.close();
+      dbRef.current = null;
+    };
+  }, []);
+
   const activeSession = useMemo(
     () => sessions.find((s) => s.id === activeDocId) ?? sessions[0] ?? null,
     [activeDocId, sessions]
   );
 
-  // Subscribe to active WASM session mutations & debounce IndexedDB auto-save
-  useEffect(() => {
-    if (!activeSession) return;
-    let saveTimer: number | null = null;
+  // Subscribe synchronously to all open WASM sessions; debounce IndexedDB document writes per-tab
+  // only when actual content changed (prevents tab-switch data loss, rAF gaps, and playback write storms)
+  useLayoutEffect(() => {
+    if (sessions.length === 0) return;
+    const unsubs = sessions.map((tabSession) =>
+      tabSession.subscribe(() => {
+        setRevision((r) => r + 1);
+        if (!tabSession.hasUnpersistedChanges()) {
+          return;
+        }
+        const prevTimer = pendingSaveTimersRef.current.get(tabSession.id);
+        if (prevTimer !== undefined) {
+          window.clearTimeout(prevTimer);
+        }
+        const nextTimer = window.setTimeout(() => {
+          pendingSaveTimersRef.current.delete(tabSession.id);
+          if (!sessionsRef.current.some((s) => s.id === tabSession.id)) {
+            return;
+          }
+          void persistSessionNow(
+            tabSession,
+            sessionsRef.current,
+            activeDocIdRef.current || tabSession.id,
+            settingsRef.current.primary,
+            settingsRef.current.secondary,
+            checkerboardRef.current
+          );
+        }, 160);
+        pendingSaveTimersRef.current.set(tabSession.id, nextTimer);
+      })
+    );
 
-    const unsub = activeSession.subscribe(() => {
-      setRevision((r) => r + 1);
-      if (saveTimer !== null) {
-        window.clearTimeout(saveTimer);
-      }
-      saveTimer = window.setTimeout(() => {
-        void persistSessionNow(
-          activeSession,
-          sessions,
-          activeSession.id,
-          settings.primary,
-          settings.secondary,
-          checkerboard
-        );
-      }, 160);
-    });
-
-    return () => {
-      unsub();
-      if (saveTimer !== null) {
-        window.clearTimeout(saveTimer);
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== 'hidden') return;
+      for (const tabSession of sessionsRef.current) {
+        const pending = pendingSaveTimersRef.current.get(tabSession.id);
+        if (pending !== undefined) {
+          window.clearTimeout(pending);
+          pendingSaveTimersRef.current.delete(tabSession.id);
+        }
+        if (tabSession.hasUnpersistedChanges()) {
+          void persistSessionNow(
+            tabSession,
+            sessionsRef.current,
+            activeDocIdRef.current || tabSession.id,
+            settingsRef.current.primary,
+            settingsRef.current.secondary,
+            checkerboardRef.current
+          );
+        }
       }
     };
-  }, [
-    activeSession,
-    checkerboard,
-    persistSessionNow,
-    sessions,
-    settings.primary,
-    settings.secondary,
-  ]);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
-  // Persist color / checkerboard / tab switches promptly
+    return () => {
+      for (const unsub of unsubs) {
+        unsub();
+      }
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [persistSessionNow, sessions]);
+
+  // Persist lightweight session preferences (colors, checkerboard, active tab) promptly
   useEffect(() => {
     if (!activeSession || sessions.length === 0) return;
     const t = window.setTimeout(() => {
-      void persistSessionNow(
-        activeSession,
+      void persistPrefsOnly(
         sessions,
         activeSession.id,
         settings.primary,
@@ -258,22 +400,35 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
   }, [
     activeSession,
     checkerboard,
-    persistSessionNow,
+    persistPrefsOnly,
     sessions,
     settings.primary,
     settings.secondary,
   ]);
 
-  // Timeline playback loop
+  // Tag-aware timeline playback loop (supports Forward, Reverse, PingPong without dirtying doc)
   useEffect(() => {
     if (!isPlaying || !activeSession || activeSession.state.frames.length <= 1) {
       return;
     }
     const curFrame = activeSession.state.activeFrame;
+    const matchingTag = activeSession.state.tags.find(
+      (t) => curFrame >= t.from && curFrame <= t.to
+    );
+    const seq = activeSession.playbackSequence(matchingTag?.id ?? null);
+    if (seq.length <= 1) {
+      return;
+    }
+    if (seq[playStepRef.current] !== curFrame) {
+      const foundIdx = seq.indexOf(curFrame);
+      playStepRef.current = foundIdx >= 0 ? foundIdx : 0;
+    }
     const dur = Math.max(20, activeSession.state.frames[curFrame]?.durationMs ?? 100);
     const id = window.setTimeout(() => {
-      const next = (curFrame + 1) % activeSession.state.frames.length;
-      activeSession.setActiveFrame(next);
+      const nextStep = (playStepRef.current + 1) % seq.length;
+      playStepRef.current = nextStep;
+      const nextFrame = seq[nextStep] ?? 0;
+      activeSession.setActiveFrame(nextFrame);
     }, dur);
     return () => window.clearTimeout(id);
   }, [activeSession, isPlaying, revision]);
@@ -334,7 +489,7 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
   );
 
   // Native change listener on fileOpenInputRef so file selection always triggers cleanly
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = fileOpenInputRef.current;
     if (!el) return;
     const onFileChange = () => {
@@ -366,305 +521,325 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
     (commandId: string) => {
       if (!activeSession) return;
 
-      switch (commandId) {
-        case 'file.new':
-          setActiveModal({ kind: 'newSprite' });
-          break;
-        case 'file.open':
-          fileOpenInputRef.current?.click();
-          break;
-        case 'file.importSpritesheet':
-          setActiveModal({ kind: 'importSheet' });
-          break;
-        case 'file.exportCenter':
-          setActiveModal({ kind: 'export' });
-          break;
-        case 'file.exportAseprite':
-          downloadBinaryFile(
-            `${sanitizeFilename(activeSession.state.name)}.aseprite`,
-            activeSession.exportAseprite(),
-            'application/octet-stream'
-          );
-          showToast('Saved .aseprite binary');
-          break;
+      try {
+        switch (commandId) {
+          case 'file.new':
+            setActiveModal({ kind: 'newSprite' });
+            break;
+          case 'file.open':
+            fileOpenInputRef.current?.click();
+            break;
+          case 'file.importSpritesheet':
+            setActiveModal({ kind: 'importSheet' });
+            break;
+          case 'file.exportCenter':
+            setActiveModal({ kind: 'export' });
+            break;
+          case 'file.exportAseprite':
+            downloadBinaryFile(
+              `${sanitizeFilename(activeSession.state.name)}.aseprite`,
+              activeSession.exportAseprite(),
+              'application/octet-stream'
+            );
+            activeSession.markSaved();
+            showToast('Saved .aseprite binary');
+            break;
 
-        case 'edit.undo':
-          activeSession.undo();
-          break;
-        case 'edit.redo':
-          activeSession.redo();
-          break;
-        case 'edit.cut':
-          activeSession.cutSelection();
-          break;
-        case 'edit.copy':
-          activeSession.copySelection(false);
-          showToast('Copied selection');
-          break;
-        case 'edit.copyMerged':
-          activeSession.copySelection(true);
-          showToast('Copied merged selection');
-          break;
-        case 'edit.paste':
-          try {
-            activeSession.pasteClipboard();
-            selectTool('move');
-          } catch {
-            showToast('Clipboard is empty — copy a selection first');
-          }
-          break;
-        case 'edit.deletePixels':
-          activeSession.deleteSelectionPixels();
-          break;
-        case 'edit.captureBrush':
-          try {
-            activeSession.captureBrushFromSelection();
+          case 'edit.undo':
+            activeSession.undo();
+            break;
+          case 'edit.redo':
+            activeSession.redo();
+            break;
+          case 'edit.cut':
+            activeSession.cutSelection();
+            break;
+          case 'edit.copy':
+            activeSession.copySelection(false);
+            showToast('Copied selection');
+            break;
+          case 'edit.copyMerged':
+            activeSession.copySelection(true);
+            showToast('Copied merged selection');
+            break;
+          case 'edit.paste':
+            try {
+              activeSession.pasteClipboard();
+              selectTool('move');
+            } catch {
+              showToast('Clipboard is empty — copy a selection first');
+            }
+            break;
+          case 'edit.deletePixels':
+            activeSession.deleteSelectionPixels();
+            break;
+          case 'edit.captureBrush':
+            try {
+              activeSession.captureBrushFromSelection();
+              selectTool('pencil');
+              showToast('Captured custom stamp brush');
+            } catch {
+              showToast('Make a non-empty selection first');
+            }
+            break;
+
+          case 'tool.pencil':
             selectTool('pencil');
-            showToast('Captured custom stamp brush');
-          } catch {
-            showToast('Make a non-empty selection first');
+            break;
+          case 'tool.spray':
+            selectTool('spray');
+            break;
+          case 'tool.eraser':
+            selectTool('eraser');
+            break;
+          case 'tool.colorReplacer':
+            selectTool('color_replacer');
+            break;
+          case 'tool.shading':
+            selectTool('shading');
+            break;
+          case 'tool.eyedropper':
+            selectTool('eyedropper');
+            break;
+          case 'tool.bucket':
+            selectTool('bucket');
+            break;
+          case 'tool.gradient':
+            selectTool('gradient');
+            break;
+          case 'tool.line':
+            selectTool('line');
+            break;
+          case 'tool.curve':
+            selectTool('curve');
+            break;
+          case 'tool.rect':
+            selectTool('rect');
+            break;
+          case 'tool.filledRect':
+            selectTool('filled_rect');
+            break;
+          case 'tool.ellipse':
+            selectTool('ellipse');
+            break;
+          case 'tool.filledEllipse':
+            selectTool('filled_ellipse');
+            break;
+          case 'tool.contour':
+            selectTool('contour');
+            break;
+          case 'tool.jumble':
+            selectTool('jumble');
+            break;
+          case 'tool.selectRect':
+            selectTool('select_rect');
+            break;
+          case 'tool.selectEllipse':
+            selectTool('select_ellipse');
+            break;
+          case 'tool.selectLasso':
+            selectTool('select_lasso');
+            break;
+          case 'tool.magicWand':
+            selectTool('magic_wand');
+            break;
+          case 'tool.move':
+            selectTool('move');
+            break;
+          case 'tool.slice':
+            selectTool('slice');
+            break;
+          case 'tool.tilePaint':
+            selectTool('tile_paint');
+            break;
+          case 'tool.hand':
+            selectTool('hand');
+            break;
+          case 'tool.swapColors':
+            swapColors();
+            break;
+          case 'tool.brushSmaller':
+            setSettings((p) => ({ ...p, brushSize: Math.max(1, p.brushSize - 1) }));
+            break;
+          case 'tool.brushLarger':
+            setSettings((p) => ({ ...p, brushSize: Math.min(64, p.brushSize + 1) }));
+            break;
+
+          case 'select.all':
+            activeSession.selectAll();
+            break;
+          case 'select.deselect':
+            activeSession.deselect();
+            break;
+          case 'select.invert':
+            activeSession.invertSelection();
+            break;
+          case 'select.expand1':
+            activeSession.modifySelection('expand', 1);
+            break;
+          case 'select.contract1':
+            activeSession.modifySelection('contract', 1);
+            break;
+          case 'select.border1':
+            activeSession.modifySelection('border', 1);
+            break;
+
+          case 'sprite.resize':
+            setActiveModal({ kind: 'resizeSprite' });
+            break;
+          case 'sprite.trim':
+            activeSession.trimSprite();
+            fitCanvasInViewport(activeSession);
+            break;
+          case 'sprite.flipH':
+            activeSession.flip(true, 'sprite');
+            break;
+          case 'sprite.flipV':
+            activeSession.flip(false, 'sprite');
+            break;
+          case 'sprite.rotate90CW':
+            activeSession.rotate90(true, 'sprite');
+            break;
+
+          case 'layer.newImage':
+            activeSession.addImageLayer(`Layer ${activeSession.state.layers.length + 1}`);
+            break;
+          case 'layer.newTilemap':
+            activeSession.addTilemapLayer(`Tilemap ${activeSession.state.layers.length + 1}`, 8, 8);
+            selectTool('tile_paint');
+            break;
+          case 'frame.new': {
+            const idx = activeSession.addFrame(100);
+            activeSession.setActiveFrame(idx);
+            break;
           }
-          break;
-
-        case 'tool.pencil':
-          selectTool('pencil');
-          break;
-        case 'tool.spray':
-          selectTool('spray');
-          break;
-        case 'tool.eraser':
-          selectTool('eraser');
-          break;
-        case 'tool.colorReplacer':
-          selectTool('color_replacer');
-          break;
-        case 'tool.shading':
-          selectTool('shading');
-          break;
-        case 'tool.eyedropper':
-          selectTool('eyedropper');
-          break;
-        case 'tool.bucket':
-          selectTool('bucket');
-          break;
-        case 'tool.gradient':
-          selectTool('gradient');
-          break;
-        case 'tool.line':
-          selectTool('line');
-          break;
-        case 'tool.curve':
-          selectTool('curve');
-          break;
-        case 'tool.rect':
-          selectTool('rect');
-          break;
-        case 'tool.filledRect':
-          selectTool('filled_rect');
-          break;
-        case 'tool.ellipse':
-          selectTool('ellipse');
-          break;
-        case 'tool.filledEllipse':
-          selectTool('filled_ellipse');
-          break;
-        case 'tool.contour':
-          selectTool('contour');
-          break;
-        case 'tool.jumble':
-          selectTool('jumble');
-          break;
-        case 'tool.selectRect':
-          selectTool('select_rect');
-          break;
-        case 'tool.selectEllipse':
-          selectTool('select_ellipse');
-          break;
-        case 'tool.selectLasso':
-          selectTool('select_lasso');
-          break;
-        case 'tool.magicWand':
-          selectTool('magic_wand');
-          break;
-        case 'tool.move':
-          selectTool('move');
-          break;
-        case 'tool.slice':
-          selectTool('slice');
-          break;
-        case 'tool.tilePaint':
-          selectTool('tile_paint');
-          break;
-        case 'tool.hand':
-          selectTool('hand');
-          break;
-        case 'tool.swapColors':
-          swapColors();
-          break;
-        case 'tool.brushSmaller':
-          setSettings((p) => ({ ...p, brushSize: Math.max(1, p.brushSize - 1) }));
-          break;
-        case 'tool.brushLarger':
-          setSettings((p) => ({ ...p, brushSize: Math.min(64, p.brushSize + 1) }));
-          break;
-
-        case 'select.all':
-          activeSession.selectAll();
-          break;
-        case 'select.deselect':
-          activeSession.deselect();
-          break;
-        case 'select.invert':
-          activeSession.invertSelection();
-          break;
-        case 'select.expand1':
-          activeSession.modifySelection('expand', 1);
-          break;
-        case 'select.contract1':
-          activeSession.modifySelection('contract', 1);
-          break;
-        case 'select.border1':
-          activeSession.modifySelection('border', 1);
-          break;
-
-        case 'sprite.resize':
-          setActiveModal({ kind: 'resizeSprite' });
-          break;
-        case 'sprite.trim':
-          activeSession.trimSprite();
-          fitCanvasInViewport(activeSession);
-          break;
-        case 'sprite.flipH':
-          activeSession.flip(true, 'sprite');
-          break;
-        case 'sprite.flipV':
-          activeSession.flip(false, 'sprite');
-          break;
-        case 'sprite.rotate90CW':
-          activeSession.rotate90(true, 'sprite');
-          break;
-
-        case 'layer.newImage':
-          activeSession.addImageLayer(`Layer ${activeSession.state.layers.length + 1}`);
-          break;
-        case 'layer.newTilemap':
-          activeSession.addTilemapLayer(`Tilemap ${activeSession.state.layers.length + 1}`, 8, 8);
-          selectTool('tile_paint');
-          break;
-        case 'frame.new': {
-          const idx = activeSession.addFrame(100);
-          activeSession.setActiveFrame(idx);
-          break;
-        }
-        case 'frame.prev': {
-          const total = activeSession.state.frames.length;
-          activeSession.setActiveFrame((activeSession.state.activeFrame - 1 + total) % total);
-          break;
-        }
-        case 'frame.next': {
-          const total = activeSession.state.frames.length;
-          activeSession.setActiveFrame((activeSession.state.activeFrame + 1) % total);
-          break;
-        }
-        case 'frame.playToggle':
-          if (activeSession.state.floating) {
-            activeSession.commitFloating();
-          } else {
-            setIsPlaying((p) => !p);
+          case 'frame.prev': {
+            const total = activeSession.state.frames.length;
+            activeSession.setActiveFrame((activeSession.state.activeFrame - 1 + total) % total);
+            break;
           }
-          break;
-        case 'frame.onionSkin':
-          activeSession.setOnionSkin(
-            !activeSession.state.onionSkin.enabled,
-            activeSession.state.onionSkin.prevFrames,
-            activeSession.state.onionSkin.nextFrames,
-            activeSession.state.onionSkin.baseOpacity,
-            activeSession.state.onionSkin.tintMode === 'RedBlue',
-            activeSession.state.onionSkin.inFront
-          );
-          break;
+          case 'frame.next': {
+            const total = activeSession.state.frames.length;
+            activeSession.setActiveFrame((activeSession.state.activeFrame + 1) % total);
+            break;
+          }
+          case 'frame.playToggle':
+            if (activeSession.state.floating) {
+              activeSession.commitFloating();
+            } else {
+              setIsPlaying((p) => !p);
+            }
+            break;
+          case 'frame.onionSkin':
+            activeSession.setOnionSkin(
+              !activeSession.state.onionSkin.enabled,
+              activeSession.state.onionSkin.prevFrames,
+              activeSession.state.onionSkin.nextFrames,
+              activeSession.state.onionSkin.baseOpacity,
+              activeSession.state.onionSkin.tintMode === 'RedBlue',
+              activeSession.state.onionSkin.inFront
+            );
+            break;
 
-        case 'fx.outline':
-          setActiveModal({ kind: 'fx', tab: 'outline' });
-          break;
-        case 'fx.adjustments':
-          setActiveModal({ kind: 'fx', tab: 'hsv' });
-          break;
+          case 'fx.outline':
+            setActiveModal({ kind: 'fx', tab: 'outline' });
+            break;
+          case 'fx.adjustments':
+            setActiveModal({ kind: 'fx', tab: 'hsv' });
+            break;
 
-        case 'view.zoomIn':
-          setZoom((z) => Math.min(64, Math.ceil(z * 1.4)));
-          break;
-        case 'view.zoomOut':
-          setZoom((z) => Math.max(1, Math.floor(z / 1.4)));
-          break;
-        case 'view.zoomFit':
-          fitCanvasInViewport(activeSession);
-          break;
-        case 'view.pixelGrid':
-          activeSession.setGrid({
-            ...activeSession.state.grid,
-            pixelGridVisible: !activeSession.state.grid.pixelGridVisible,
-          });
-          break;
-        case 'view.tiledMode': {
-          const cycle: TiledModeId[] = ['none', 'both', 'x', 'y'];
-          const next =
-            cycle[(cycle.indexOf(activeSession.state.tiledMode) + 1) % cycle.length];
-          activeSession.setTiledMode(next);
-          break;
+          case 'view.zoomIn':
+            setZoom((z) => Math.min(64, Math.ceil(z * 1.4)));
+            break;
+          case 'view.zoomOut':
+            setZoom((z) => Math.max(1, Math.floor(z / 1.4)));
+            break;
+          case 'view.zoomFit':
+            fitCanvasInViewport(activeSession);
+            break;
+          case 'view.pixelGrid':
+            activeSession.setGrid({
+              ...activeSession.state.grid,
+              pixelGridVisible: !activeSession.state.grid.pixelGridVisible,
+            });
+            break;
+          case 'view.tiledMode': {
+            const cycle: TiledModeId[] = ['none', 'both', 'x', 'y'];
+            const next =
+              cycle[(cycle.indexOf(activeSession.state.tiledMode) + 1) % cycle.length];
+            activeSession.setTiledMode(next);
+            break;
+          }
+          case 'view.zenMode':
+            setZenMode((z) => !z);
+            break;
+          case 'view.commandPalette':
+            setActiveModal((m) =>
+              m?.kind === 'commandPalette' ? null : { kind: 'commandPalette' }
+            );
+            break;
+          case 'view.shortcuts':
+            setActiveModal((m) => (m?.kind === 'shortcuts' ? null : { kind: 'shortcuts' }));
+            break;
         }
-        case 'view.zenMode':
-          setZenMode((z) => !z);
-          break;
-        case 'view.commandPalette':
-          setActiveModal((m) =>
-            m?.kind === 'commandPalette' ? null : { kind: 'commandPalette' }
-          );
-          break;
-        case 'view.shortcuts':
-          setActiveModal((m) => (m?.kind === 'shortcuts' ? null : { kind: 'shortcuts' }));
-          break;
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
       }
     },
     [activeSession, fitCanvasInViewport, selectTool, showToast, swapColors]
   );
 
-  // Global keyboard shortcuts
-  useEffect(() => {
+  const activeModalRef = useRef<ActiveModal>(activeModal);
+  const activeSessionRef = useRef<SpriteTabSession | null>(activeSession);
+  const executeCommandRef = useRef<(commandId: string) => void>(executeCommand);
+  activeModalRef.current = activeModal;
+  activeSessionRef.current = activeSession;
+  executeCommandRef.current = executeCommand;
+
+  // Global keyboard shortcuts attached synchronously once (zero rAF listener detachment window)
+  useLayoutEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable = isTextEditingTarget(target);
+      const currentModal = activeModalRef.current;
+      const currentSession = activeSessionRef.current;
+
       if (e.key === 'Escape') {
-        if (activeModal) {
+        if (currentModal) {
           setFxPreviewRgba(null);
           setActiveModal(null);
           return;
         }
-        if (activeSession?.state.floating) {
-          activeSession.cancelFloating();
+        if (isEditable) {
+          target?.blur();
+          return;
+        }
+        if (currentSession?.state.floating) {
+          currentSession.cancelFloating();
           return;
         }
       }
 
-      const target = e.target as HTMLElement | null;
-      const isEditable =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement ||
-        Boolean(target?.isContentEditable);
-
-      if (isEditable && !(e.metaKey || e.ctrlKey)) {
+      if (isEditable) {
         return;
       }
 
       const cmd = matchShortcut(e);
-      if (cmd) {
-        e.preventDefault();
-        executeCommand(cmd);
+      if (!cmd) {
+        return;
       }
+
+      if (currentModal !== null && cmd !== 'view.commandPalette') {
+        return;
+      }
+
+      e.preventDefault();
+      executeCommandRef.current(cmd);
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeModal, activeSession, executeCommand]);
+  }, []);
 
   // Drag-and-drop file import anywhere onto workspace
   useEffect(() => {
@@ -713,15 +888,32 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
 
   const handleCloseTab = (id: string) => {
     if (sessions.length <= 1) return;
+    const pendingTimer = pendingSaveTimersRef.current.get(id);
+    if (pendingTimer !== undefined) {
+      window.clearTimeout(pendingTimer);
+      pendingSaveTimersRef.current.delete(id);
+    }
     const victim = sessions.find((s) => s.id === id);
     const remaining = sessions.filter((s) => s.id !== id);
+    const nextActiveId = activeDocId === id ? remaining[0].id : activeDocId;
+    sessionsRef.current = remaining;
+    activeDocIdRef.current = nextActiveId;
     setSessions(remaining);
     if (activeDocId === id) {
-      setActiveDocId(remaining[0].id);
+      setActiveDocId(nextActiveId);
     }
+    void persistPrefsOnly(
+      remaining,
+      nextActiveId,
+      settings.primary,
+      settings.secondary,
+      checkerboard
+    );
     if (victim) {
-      victim.dispose();
       void dbRef.current?.deleteDocument(id);
+      window.setTimeout(() => {
+        victim.dispose();
+      }, 0);
     }
   };
 
@@ -762,7 +954,13 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
           setRevision((r) => r + 1);
         }}
         onCommand={executeCommand}
-        onSetColorMode={(mode: ColorModeId) => activeSession.setColorMode(mode)}
+        onSetColorMode={(mode: ColorModeId) => {
+          try {
+            activeSession.setColorMode(mode);
+          } catch (err) {
+            showToast(err instanceof Error ? err.message : String(err));
+          }
+        }}
       />
 
       {!zenMode && (
@@ -774,15 +972,31 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
           onSetTiledMode={(m) => activeSession.setTiledMode(m)}
           onSetGrid={(g) => activeSession.setGrid(g)}
           onSelectAll={() => activeSession.selectAll()}
-          onDeselect={() => activeSession.deselect()}
+          onDeselect={() => {
+            try {
+              activeSession.deselect();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }}
           onInvertSelection={() => activeSession.invertSelection()}
           onModifySelection={(op) => activeSession.modifySelection(op, 1)}
           onCaptureBrush={() => executeCommand('edit.captureBrush')}
           onClearBrush={() => activeSession.clearCustomBrush()}
-          onUpdateFloating={(x, y, sx, sy, angle, algo) =>
-            activeSession.updateFloatingTransform(x, y, sx, sy, angle, algo)
-          }
-          onCommitFloating={() => activeSession.commitFloating()}
+          onUpdateFloating={(x, y, sx, sy, angle, algo) => {
+            try {
+              activeSession.updateFloatingTransform(x, y, sx, sy, angle, algo);
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }}
+          onCommitFloating={() => {
+            try {
+              activeSession.commitFloating();
+            } catch (err) {
+              showToast(err instanceof Error ? err.message : String(err));
+            }
+          }}
           onCancelFloating={() => activeSession.cancelFloating()}
         />
       )}
@@ -822,6 +1036,7 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
               selectTool('pencil');
             }
           }}
+          onNotify={showToast}
         />
 
         {!zenMode && (
@@ -832,12 +1047,14 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
               settings={settings}
               onUpdateSettings={updateSettings}
               onSwapColors={swapColors}
+              onNotify={showToast}
             />
             <MiniPreviewPanel
               session={activeSession}
               revision={revision}
               settings={settings}
               onUpdateSettings={updateSettings}
+              onNotify={showToast}
             />
           </aside>
         )}
@@ -849,6 +1066,7 @@ export const App: FC<AppProps> = ({ swReady = false }) => {
           revision={revision}
           isPlaying={isPlaying}
           onTogglePlay={() => setIsPlaying((p) => !p)}
+          onNotify={showToast}
         />
       )}
 

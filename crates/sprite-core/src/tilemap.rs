@@ -120,12 +120,47 @@ pub struct TileGrid {
 
 impl TileGrid {
     pub fn new(cols: u32, rows: u32) -> Self {
-        let len = (cols.max(1) as usize) * (rows.max(1) as usize);
+        let c = cols.clamp(1, 4096);
+        let r = rows.clamp(1, 4096);
+        let len = (c as usize) * (r as usize);
         Self {
-            cols: cols.max(1),
-            rows: rows.max(1),
+            cols: c,
+            rows: r,
             cells: vec![TileRef::EMPTY; len],
         }
+    }
+
+    pub fn resize(&self, new_cols: u32, new_rows: u32, offset_col: i32, offset_row: i32) -> Self {
+        let mut dst = Self::new(new_cols, new_rows);
+        for r in 0..self.rows as i32 {
+            let dr = r + offset_row;
+            if dr < 0 || dr >= dst.rows as i32 {
+                continue;
+            }
+            for c in 0..self.cols as i32 {
+                let dc = c + offset_col;
+                if dc < 0 || dc >= dst.cols as i32 {
+                    continue;
+                }
+                dst.set(dc as u32, dr as u32, self.get(c as u32, r as u32));
+            }
+        }
+        dst
+    }
+
+    pub fn rotate_90(&self, clockwise: bool) -> Self {
+        let mut dst = Self::new(self.rows, self.cols);
+        for r in 0..self.rows {
+            for c in 0..self.cols {
+                let cell = self.get(c, r);
+                if clockwise {
+                    dst.set(self.rows - 1 - r, c, cell);
+                } else {
+                    dst.set(r, self.cols - 1 - c, cell);
+                }
+            }
+        }
+        dst
     }
 
     #[inline]

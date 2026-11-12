@@ -1,7 +1,8 @@
-import { type FC, useEffect, useRef, useState } from 'hono/jsx/dom';
+import { type FC, useLayoutEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
 import {
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   Eye,
   EyeOff,
@@ -34,6 +35,7 @@ interface TimelineDockProps {
   revision: number;
   isPlaying: boolean;
   onTogglePlay: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const TimelineDock: FC<TimelineDockProps> = ({
@@ -41,10 +43,12 @@ export const TimelineDock: FC<TimelineDockProps> = ({
   revision,
   isPlaying,
   onTogglePlay,
+  onNotify,
 }) => {
   void revision;
   const { state } = session;
   const refInputRef = useRef<HTMLInputElement | null>(null);
+  const layerRenameInputRef = useRef<HTMLInputElement | null>(null);
 
   const [selectedFrameRange, setSelectedFrameRange] = useState<[number, number] | null>(null);
   const [showOnionPopover, setShowOnionPopover] = useState(false);
@@ -55,37 +59,101 @@ export const TimelineDock: FC<TimelineDockProps> = ({
   const [renamingLayerId, setRenamingLayerId] = useState<number | null>(null);
   const [layerNameDraft, setLayerNameDraft] = useState('');
 
-  const activeLayer: LayerState | undefined = state.layers.find(
-    (l) => l.id === state.activeLayerId
-  );
+  const activeLayerIndex = state.layers.findIndex((l) => l.id === state.activeLayerId);
+  const activeLayer: LayerState | undefined =
+    activeLayerIndex >= 0 ? state.layers[activeLayerIndex] : undefined;
   const activeFrameObj = state.frames[state.activeFrame];
 
-  const displayLayers = [...state.layers].reverse();
+  const { displayLayers, layerDepths } = useMemo(() => {
+    const byId = new Map<number, LayerState>();
+    for (const l of state.layers) {
+      byId.set(l.id, l);
+    }
+    const depths = new Map<number, number>();
+    const visible: LayerState[] = [];
+    const maxHops = state.layers.length + 1;
 
-  useEffect(() => {
+    for (let i = state.layers.length - 1; i >= 0; i--) {
+      const layer = state.layers[i];
+      let depth = 0;
+      let hiddenByGroup = false;
+      let cursor = layer.parentId;
+      let hops = 0;
+      while (cursor !== null && hops < maxHops) {
+        const parent = byId.get(cursor);
+        if (!parent) break;
+        depth += 1;
+        if (parent.collapsed) {
+          hiddenByGroup = true;
+        }
+        cursor = parent.parentId;
+        hops += 1;
+      }
+      depths.set(layer.id, Math.min(4, depth));
+      if (!hiddenByGroup) {
+        visible.push(layer);
+      }
+    }
+
+    return { displayLayers: visible, layerDepths: depths };
+  }, [state.layers]);
+
+  useLayoutEffect(() => {
+    if (renamingLayerId !== null && layerRenameInputRef.current) {
+      layerRenameInputRef.current.focus();
+      layerRenameInputRef.current.select();
+    }
+  }, [renamingLayerId]);
+
+  useLayoutEffect(() => {
     const el = refInputRef.current;
     if (!el) return;
     const onFileChange = async () => {
       const f = el.files?.[0];
       if (!f) return;
-      const buf = new Uint8Array(await f.arrayBuffer());
-      session.addReferencePng(f.name.replace(/\.[^.]+$/, '') || 'Reference', buf);
-      el.value = '';
+      try {
+        const buf = new Uint8Array(await f.arrayBuffer());
+        session.addReferencePng(f.name.replace(/\.[^.]+$/, '') || 'Reference', buf);
+      } catch (err) {
+        onNotify?.(`Reference import failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        el.value = '';
+      }
     };
     el.addEventListener('change', onFileChange);
     return () => el.removeEventListener('change', onFileChange);
-  }, [session]);
+  }, [onNotify, session]);
+
+  const handleAddImageLayer = () => {
+    try {
+      const parentId =
+        activeLayer?.kind === 'group' ? activeLayer.id : (activeLayer?.parentId ?? null);
+      if (parentId !== null) {
+        const parentGroup = state.layers.find((l) => l.id === parentId);
+        if (parentGroup?.collapsed) {
+          session.setLayerProps(parentId, { collapsed: false });
+        }
+      }
+      session.addImageLayer(`Layer ${state.layers.length + 1}`, parentId);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleCreateTag = () => {
-    const [from, to] = selectedFrameRange ?? [0, Math.max(0, state.frames.length - 1)];
-    session.addFrameTag(
-      tagName.trim() || 'Tag',
-      Math.min(from, to),
-      Math.max(from, to),
-      tagDir,
-      tagColor
-    );
-    setShowAddTagForm(false);
+    try {
+      const [from, to] = selectedFrameRange ?? [0, Math.max(0, state.frames.length - 1)];
+      session.addFrameTag(
+        tagName.trim() || 'Tag',
+        Math.min(from, to),
+        Math.max(from, to),
+        tagDir,
+        tagColor
+      );
+      setShowAddTagForm(false);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handleLinkSelectedCels = () => {
@@ -96,10 +164,17 @@ export const TimelineDock: FC<TimelineDockProps> = ({
     ];
     const start = Math.min(a, b);
     const end = Math.max(a, b);
-    if (end <= start) return;
+    if (end <= start) {
+      onNotify?.('Shift+click a range of 2+ frames to link cels');
+      return;
+    }
     const frames: number[] = [];
     for (let f = start; f <= end; f++) frames.push(f);
-    session.linkCels(activeLayer.id, frames);
+    try {
+      session.linkCels(activeLayer.id, frames);
+    } catch (err) {
+      onNotify?.(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -113,7 +188,7 @@ export const TimelineDock: FC<TimelineDockProps> = ({
             type="button"
             data-testid="add-layer-btn"
             title="New Image Layer (Shift+N)"
-            onClick={() => session.addImageLayer(`Layer ${state.layers.length + 1}`)}
+            onClick={handleAddImageLayer}
             className="px-1.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1 text-[11px]"
           >
             <Plus className="w-3 h-3" /> Layer
@@ -121,7 +196,12 @@ export const TimelineDock: FC<TimelineDockProps> = ({
           <button
             type="button"
             title="New Group Folder"
-            onClick={() => session.addGroupLayer(`Group ${state.layers.length + 1}`)}
+            onClick={() =>
+              session.addGroupLayer(
+                `Group ${state.layers.length + 1}`,
+                activeLayer?.kind === 'group' ? activeLayer.id : (activeLayer?.parentId ?? null)
+              )
+            }
             className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
           >
             <FolderPlus className="w-3.5 h-3.5" />
@@ -185,8 +265,44 @@ export const TimelineDock: FC<TimelineDockProps> = ({
 
               <button
                 type="button"
+                title="Move Layer Up"
+                disabled={activeLayerIndex < 0 || activeLayerIndex >= state.layers.length - 1}
+                onClick={() => {
+                  try {
+                    session.moveLayer(activeLayer.id, activeLayerIndex + 1);
+                  } catch (err) {
+                    onNotify?.(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 disabled:opacity-30"
+              >
+                <ChevronUp className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                title="Move Layer Down"
+                disabled={activeLayerIndex <= 0}
+                onClick={() => {
+                  try {
+                    session.moveLayer(activeLayer.id, activeLayerIndex - 1);
+                  } catch (err) {
+                    onNotify?.(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200 disabled:opacity-30"
+              >
+                <ChevronDown className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
                 title="Duplicate Active Layer"
-                onClick={() => session.duplicateLayer(activeLayer.id)}
+                onClick={() => {
+                  try {
+                    session.duplicateLayer(activeLayer.id);
+                  } catch (err) {
+                    onNotify?.(err instanceof Error ? err.message : String(err));
+                  }
+                }}
                 className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200"
               >
                 <Copy className="w-3 h-3" />
@@ -197,8 +313,8 @@ export const TimelineDock: FC<TimelineDockProps> = ({
                 onClick={() => {
                   try {
                     session.mergeLayerDown(activeLayer.id);
-                  } catch {
-                    // Bottom-most or incompatible layer
+                  } catch (err) {
+                    onNotify?.(err instanceof Error ? err.message : String(err));
                   }
                 }}
                 className="p-1 rounded hover:bg-zinc-800 text-zinc-400 hover:text-zinc-200"
@@ -209,7 +325,13 @@ export const TimelineDock: FC<TimelineDockProps> = ({
                 <button
                   type="button"
                   title="Delete Active Layer"
-                  onClick={() => session.deleteLayer(activeLayer.id)}
+                  onClick={() => {
+                    try {
+                      session.deleteLayer(activeLayer.id);
+                    } catch (err) {
+                      onNotify?.(err instanceof Error ? err.message : String(err));
+                    }
+                  }}
                   className="p-1 rounded hover:bg-red-950 text-zinc-400 hover:text-red-300"
                 >
                   <Trash2 className="w-3 h-3" />
@@ -321,7 +443,12 @@ export const TimelineDock: FC<TimelineDockProps> = ({
             type="button"
             title="Unlink Active Cel into Independent Copy"
             onClick={() => {
-              if (activeLayer) session.unlinkCel(activeLayer.id, state.activeFrame);
+              if (!activeLayer) return;
+              try {
+                session.unlinkCel(activeLayer.id, state.activeFrame);
+              } catch (err) {
+                onNotify?.(err instanceof Error ? err.message : String(err));
+              }
             }}
             className="p-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300"
           >
@@ -492,7 +619,13 @@ export const TimelineDock: FC<TimelineDockProps> = ({
             <span>Layers ({state.layers.length})</span>
             <button
               type="button"
-              onClick={() => session.flattenLayers()}
+              onClick={() => {
+                try {
+                  session.flattenLayers();
+                } catch (err) {
+                  onNotify?.(err instanceof Error ? err.message : String(err));
+                }
+              }}
               className="text-[10px] text-zinc-400 hover:text-zinc-200 normal-case"
             >
               Flatten
@@ -501,6 +634,7 @@ export const TimelineDock: FC<TimelineDockProps> = ({
           <div className="flex-1 overflow-y-auto">
             {displayLayers.map((layer) => {
               const isSelected = layer.id === state.activeLayerId;
+              const depth = layerDepths.get(layer.id) ?? 0;
               return (
                 <div
                   key={layer.id}
@@ -515,7 +649,7 @@ export const TimelineDock: FC<TimelineDockProps> = ({
                       ? 'bg-indigo-600/20 text-zinc-100'
                       : 'text-zinc-400 hover:bg-zinc-900/70 hover:text-zinc-200'
                   }`}
-                  style={{ paddingLeft: layer.parentId ? '1.5rem' : '0.5rem' }}
+                  style={{ paddingLeft: `${0.5 + depth * 0.85}rem` }}
                 >
                   <button
                     type="button"
@@ -567,8 +701,10 @@ export const TimelineDock: FC<TimelineDockProps> = ({
 
                   {renamingLayerId === layer.id ? (
                     <input
-                      autofocus
+                      ref={layerRenameInputRef}
                       value={layerNameDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       onChange={(e) =>
                         setLayerNameDraft((e.currentTarget as HTMLInputElement).value)
                       }
@@ -583,6 +719,9 @@ export const TimelineDock: FC<TimelineDockProps> = ({
                           if (layerNameDraft.trim()) {
                             session.setLayerProps(layer.id, { name: layerNameDraft.trim() });
                           }
+                          setRenamingLayerId(null);
+                        } else if (e.key === 'Escape') {
+                          e.stopPropagation();
                           setRenamingLayerId(null);
                         }
                       }}
@@ -701,7 +840,11 @@ export const TimelineDock: FC<TimelineDockProps> = ({
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
-                        session.clearCel(layer.id, frame.index);
+                        try {
+                          session.clearCel(layer.id, frame.index);
+                        } catch (err) {
+                          onNotify?.(err instanceof Error ? err.message : String(err));
+                        }
                       }}
                       title={`Layer "${layer.name}", Frame ${frame.index + 1} (${cel?.kind ?? 'empty'}) — Right-click to clear cel`}
                       className={`w-10 h-full border-r border-zinc-900 flex items-center justify-center relative shrink-0 transition-colors ${

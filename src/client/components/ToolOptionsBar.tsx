@@ -256,7 +256,7 @@ export const ToolOptionsBar: FC<ToolOptionsBarProps> = ({
                 <option value="AlphaCompositing">Alpha Blend</option>
                 <option value="LockAlpha">Lock Alpha</option>
                 <option value="Shading">Shading Ramp</option>
-                <option value="ColorReplacer">Replace Secondary</option>
+                <option value="ColorReplacer">Color Replacer (Pri→Sec)</option>
                 <option value="CopyColorAlpha">Copy RGBA</option>
               </select>
             </div>

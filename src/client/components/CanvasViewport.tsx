@@ -15,6 +15,7 @@ interface CanvasViewportProps {
   onFitRequest: () => void;
   onToggleCheckerboard: () => void;
   onPickColor: (hex: string, secondary: boolean) => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const CanvasViewport: FC<CanvasViewportProps> = ({
@@ -30,6 +31,7 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
   onFitRequest,
   onToggleCheckerboard,
   onPickColor,
+  onNotify,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -61,11 +63,27 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
   }, [state.selection.active]);
 
   useEffect(() => {
+    const nonTextTypes = new Set([
+      'range',
+      'checkbox',
+      'radio',
+      'color',
+      'file',
+      'button',
+      'submit',
+      'reset',
+    ]);
     const onDown = (e: KeyboardEvent) => {
-      if (
-        e.code === 'Space' &&
-        !(e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement)
-      ) {
+      const target = e.target;
+      const isTextEditable =
+        target instanceof HTMLTextAreaElement ||
+        (target instanceof HTMLElement && target.isContentEditable) ||
+        (target instanceof HTMLInputElement && !nonTextTypes.has(target.type.toLowerCase()));
+      if (e.code === 'Space' && !isTextEditable && !document.querySelector('[role="dialog"]')) {
+        if (target instanceof HTMLSelectElement) {
+          return;
+        }
+        e.preventDefault();
         setSpacePressed(true);
       }
     };
@@ -74,11 +92,16 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
         setSpacePressed(false);
       }
     };
+    const onBlur = () => {
+      setSpacePressed(false);
+    };
     window.addEventListener('keydown', onDown);
     window.addEventListener('keyup', onUp);
+    window.addEventListener('blur', onBlur);
     return () => {
       window.removeEventListener('keydown', onDown);
       window.removeEventListener('keyup', onUp);
+      window.removeEventListener('blur', onBlur);
     };
   }, []);
 
@@ -144,12 +167,18 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
       off.height = state.height;
     }
     const offCtx = off.getContext('2d');
-    if (offCtx) {
-      const rgbaBytes = fxPreviewRgba ?? session.renderViewportRgba(true);
-      const clamped = new Uint8ClampedArray(rgbaBytes.byteLength);
-      clamped.set(rgbaBytes);
-      const imgData = new ImageData(clamped, state.width, state.height);
-      offCtx.putImageData(imgData, 0, 0);
+    if (offCtx && state.width > 0 && state.height > 0) {
+      const expectedLen = state.width * state.height * 4;
+      const rgbaBytes =
+        fxPreviewRgba && fxPreviewRgba.byteLength === expectedLen
+          ? fxPreviewRgba
+          : session.renderViewportRgba(true);
+      if (rgbaBytes.byteLength === expectedLen) {
+        const clamped = new Uint8ClampedArray(expectedLen);
+        clamped.set(rgbaBytes);
+        const imgData = new ImageData(clamped, state.width, state.height);
+        offCtx.putImageData(imgData, 0, 0);
+      }
     }
 
     const checkTile = Math.max(4, Math.min(16, Math.round(zoom)));
@@ -386,7 +415,9 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
 
   const handlePointerDown = (e: PointerEvent) => {
     const target = e.currentTarget as HTMLCanvasElement;
-    target.setPointerCapture(e.pointerId);
+    if (typeof target.setPointerCapture === 'function') {
+      target.setPointerCapture(e.pointerId);
+    }
 
     if (e.button === 1 || spacePressed || settings.tool === 'hand') {
       isPanningRef.current = true;
@@ -408,8 +439,16 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
       return;
     }
 
-    isDrawingRef.current = true;
-    session.pointerDown(x, y, { ...settings, useSecondary }, e.shiftKey);
+    try {
+      isDrawingRef.current = true;
+      session.pointerDown(x, y, { ...settings, useSecondary }, e.shiftKey);
+    } catch (err) {
+      isDrawingRef.current = false;
+      if (typeof target.hasPointerCapture === 'function' && target.hasPointerCapture(e.pointerId)) {
+        target.releasePointerCapture(e.pointerId);
+      }
+      onNotify?.(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const handlePointerMove = (e: PointerEvent) => {
@@ -427,22 +466,52 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
     setHoverPixel(pt);
 
     if (isDrawingRef.current) {
-      session.pointerMove(pt.x, pt.y, e.shiftKey);
+      try {
+        session.pointerMove(pt.x, pt.y, e.shiftKey);
+      } catch (err) {
+        isDrawingRef.current = false;
+        onNotify?.(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
   const handlePointerUp = (e: PointerEvent) => {
     const target = e.currentTarget as HTMLCanvasElement;
-    if (target.hasPointerCapture(e.pointerId)) {
+    const wasPanning = isPanningRef.current;
+    const wasDrawing = isDrawingRef.current;
+    isPanningRef.current = false;
+    isDrawingRef.current = false;
+
+    if (typeof target.hasPointerCapture === 'function' && target.hasPointerCapture(e.pointerId)) {
       target.releasePointerCapture(e.pointerId);
     }
-    if (isPanningRef.current) {
-      isPanningRef.current = false;
+    if (wasPanning) {
       return;
     }
-    if (isDrawingRef.current) {
-      isDrawingRef.current = false;
-      session.pointerUp();
+    if (wasDrawing) {
+      try {
+        session.pointerUp();
+      } catch (err) {
+        onNotify?.(err instanceof Error ? err.message : String(err));
+      }
+    }
+  };
+
+  const handlePointerCancel = (e: PointerEvent) => {
+    const target = e.currentTarget as HTMLCanvasElement;
+    const wasDrawing = isDrawingRef.current;
+    isPanningRef.current = false;
+    isDrawingRef.current = false;
+
+    if (typeof target.hasPointerCapture === 'function' && target.hasPointerCapture(e.pointerId)) {
+      target.releasePointerCapture(e.pointerId);
+    }
+    if (wasDrawing) {
+      try {
+        session.pointerUp();
+      } catch (err) {
+        onNotify?.(err instanceof Error ? err.message : String(err));
+      }
     }
   };
 
@@ -486,6 +555,8 @@ export const CanvasViewport: FC<CanvasViewportProps> = ({
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onLostPointerCapture={handlePointerCancel}
         onPointerLeave={() => setHoverPixel(null)}
         onWheel={handleWheel}
         className={`w-full h-full block pixelated ${

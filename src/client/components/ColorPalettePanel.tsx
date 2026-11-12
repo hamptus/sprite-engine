@@ -27,6 +27,7 @@ interface ColorPalettePanelProps {
   settings: ToolSettings;
   onUpdateSettings: (patch: Partial<ToolSettings>) => void;
   onSwapColors: () => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const ColorPalettePanel: FC<ColorPalettePanelProps> = ({
@@ -35,6 +36,7 @@ export const ColorPalettePanel: FC<ColorPalettePanelProps> = ({
   settings,
   onUpdateSettings,
   onSwapColors,
+  onNotify,
 }) => {
   const svCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -90,11 +92,17 @@ export const ColorPalettePanel: FC<ColorPalettePanelProps> = ({
     const onFileChange = async () => {
       const file = el.files?.[0];
       if (!file) return;
-      const text = await file.text();
-      const lower = file.name.toLowerCase();
-      const fmt = lower.endsWith('.pal') ? 'pal' : lower.endsWith('.hex') ? 'hex' : 'gpl';
-      session.importPaletteText(text, fmt);
-      el.value = '';
+      try {
+        const text = await file.text();
+        const lower = file.name.toLowerCase();
+        const fmt = lower.endsWith('.pal') ? 'pal' : lower.endsWith('.hex') ? 'hex' : 'gpl';
+        session.importPaletteText(text, fmt);
+        onNotify?.(`Imported palette ${file.name}`);
+      } catch (err) {
+        onNotify?.(`Palette import failed: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        el.value = '';
+      }
     };
     el.addEventListener('change', onFileChange);
     return () => el.removeEventListener('change', onFileChange);
@@ -368,8 +376,12 @@ export const ColorPalettePanel: FC<ColorPalettePanelProps> = ({
               type="button"
               title="Remove Selected Swatch"
               onClick={() => {
-                session.removePaletteColor(selectedPaletteIdx);
-                setSelectedPaletteIdx(null);
+                try {
+                  session.removePaletteColor(selectedPaletteIdx);
+                  setSelectedPaletteIdx(null);
+                } catch (err) {
+                  onNotify?.(err instanceof Error ? err.message : String(err));
+                }
               }}
               className="p-1 rounded bg-zinc-900 hover:bg-red-950 border border-zinc-800 text-zinc-400 hover:text-red-300"
             >

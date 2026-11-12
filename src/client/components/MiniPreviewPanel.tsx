@@ -7,6 +7,7 @@ interface MiniPreviewPanelProps {
   revision: number;
   settings: ToolSettings;
   onUpdateSettings: (patch: Partial<ToolSettings>) => void;
+  onNotify?: (msg: string) => void;
 }
 
 export const MiniPreviewPanel: FC<MiniPreviewPanelProps> = ({
@@ -14,6 +15,7 @@ export const MiniPreviewPanel: FC<MiniPreviewPanelProps> = ({
   revision,
   settings,
   onUpdateSettings,
+  onNotify,
 }) => {
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [playing, setPlaying] = useState(true);
@@ -249,8 +251,14 @@ export const MiniPreviewPanel: FC<MiniPreviewPanelProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      const newIdx = session.captureSelectionToTileset(activeTileset.id);
-                      onUpdateSettings({ tool: 'tile_paint', tileIndex: newIdx });
+                      try {
+                        const newIdx = session.captureSelectionToTileset(activeTileset.id);
+                        onUpdateSettings({ tool: 'tile_paint', tileIndex: newIdx });
+                      } catch (err) {
+                        onNotify?.(
+                          err instanceof Error ? err.message : String(err)
+                        );
+                      }
                     }}
                     className="px-1.5 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-[10px] text-indigo-300"
                   >

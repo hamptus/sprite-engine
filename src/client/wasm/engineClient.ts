@@ -272,14 +272,37 @@ export interface ColorHarmonies {
 }
 
 let wasmInitPromise: Promise<void> | null = null;
+let wasmLoaded = false;
+const wasmReadyListeners = new Set<() => void>();
+
+export function onWasmReady(listener: () => void): () => void {
+  if (wasmLoaded) {
+    listener();
+    return () => {};
+  }
+  wasmReadyListeners.add(listener);
+  return () => {
+    wasmReadyListeners.delete(listener);
+  };
+}
 
 export async function ensureWasmInitialized(customInput?: InitInput): Promise<void> {
   if (!wasmInitPromise) {
     wasmInitPromise = (async () => {
-      if (customInput !== undefined) {
-        await initWasm({ module_or_path: customInput });
-      } else {
-        await initWasm();
+      try {
+        if (customInput !== undefined) {
+          await initWasm({ module_or_path: customInput });
+        } else {
+          await initWasm();
+        }
+        wasmLoaded = true;
+        for (const fn of wasmReadyListeners) {
+          fn();
+        }
+        wasmReadyListeners.clear();
+      } catch (err) {
+        wasmInitPromise = null;
+        throw err;
       }
     })();
   }
@@ -331,7 +354,10 @@ export class SpriteTabSession {
   private engine: WasmSpriteEngine;
   public state: EngineState;
   public revision = 0;
+  public contentRevision = 0;
+  public lastPersistedRevision = 0;
   public dirty = false;
+  private disposed = false;
   private listeners = new Set<() => void>();
 
   private constructor(id: string, engine: WasmSpriteEngine) {
@@ -484,11 +510,31 @@ export class SpriteTabSession {
   }
 
   private syncState(markDirty = true): void {
+    if (this.disposed) {
+      return;
+    }
     this.state = JSON.parse(this.engine.get_state_json()) as EngineState;
     if (markDirty) {
+      this.contentRevision += 1;
       this.dirty = true;
     }
     this.emit();
+  }
+
+  markSaved(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.dirty = false;
+    this.emit();
+  }
+
+  markPersisted(): void {
+    this.lastPersistedRevision = this.contentRevision;
+  }
+
+  hasUnpersistedChanges(): boolean {
+    return !this.disposed && this.contentRevision !== this.lastPersistedRevision;
   }
 
   renderViewportRgba(includeOverlays = true): Uint8Array {
@@ -632,6 +678,7 @@ export class SpriteTabSession {
 
   cancelFloating(): void {
     this.engine.cancel_floating();
+    this.contentRevision += 1;
     this.syncState(false);
   }
 
@@ -919,11 +966,17 @@ export class SpriteTabSession {
   }
 
   // FX & Sprite Geometry
-  previewFxRgba(fx: FxRequest): Uint8Array {
-    return this.engine.preview_fx_rgba(JSON.stringify(fx));
+  previewFxRgba(
+    fx: FxRequest,
+    scope: 'cel' | 'frame' | 'all_frames' | 'sprite' = 'cel'
+  ): Uint8Array {
+    return this.engine.preview_fx_rgba(JSON.stringify(fx), scope);
   }
 
-  applyFx(fx: FxRequest, scope: 'cel' | 'frame' | 'all_frames' = 'cel'): void {
+  applyFx(
+    fx: FxRequest,
+    scope: 'cel' | 'frame' | 'all_frames' | 'sprite' = 'cel'
+  ): void {
     this.engine.apply_fx(JSON.stringify(fx), scope);
     this.syncState(true);
   }
@@ -1005,6 +1058,10 @@ export class SpriteTabSession {
   }
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     this.listeners.clear();
     this.engine.free();
   }

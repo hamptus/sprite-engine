@@ -246,17 +246,23 @@ impl FloatingSelection {
     }
 
     pub fn translate(&mut self, dx: i32, dy: i32) {
-        self.x += dx;
-        self.y += dy;
+        self.x = self.x.saturating_add(dx);
+        self.y = self.y.saturating_add(dy);
     }
 
     pub fn scale(&mut self, sx: f32, sy: f32) {
-        self.scale_x = sx.clamp(0.05, 32.0);
-        self.scale_y = sy.clamp(0.05, 32.0);
+        if sx.is_finite() {
+            self.scale_x = sx.clamp(0.05, 32.0);
+        }
+        if sy.is_finite() {
+            self.scale_y = sy.clamp(0.05, 32.0);
+        }
     }
 
     pub fn rotate(&mut self, angle_deg: f32, algorithm: RotationAlgorithm) {
-        self.angle_deg = angle_deg;
+        if angle_deg.is_finite() {
+            self.angle_deg = angle_deg;
+        }
         self.algorithm = algorithm;
     }
 
@@ -307,21 +313,24 @@ impl FloatingSelection {
         let base_x = self.x - pad_offset_x;
         let base_y = self.y - pad_offset_y;
 
-        let dst = doc.ensure_editable_cel_buffer(layer_id, frame)?;
-        for ly in 0..rendered.height() as i32 {
-            for lx in 0..rendered.width() as i32 {
-                let spx = rendered.get_pixel(lx, ly);
-                if spx.a == 0 {
-                    continue;
-                }
-                let gx = base_x + lx;
-                let gy = base_y + ly;
-                if dst.in_bounds(gx, gy) {
-                    let cur = dst.get_pixel(gx, gy);
-                    dst.set_pixel(gx, gy, blend_pixel(cur, spx, BlendMode::Normal, 255));
+        {
+            let dst = doc.ensure_editable_cel_buffer(layer_id, frame)?;
+            for ly in 0..rendered.height() as i32 {
+                for lx in 0..rendered.width() as i32 {
+                    let spx = rendered.get_pixel(lx, ly);
+                    if spx.a == 0 {
+                        continue;
+                    }
+                    let gx = base_x.saturating_add(lx);
+                    let gy = base_y.saturating_add(ly);
+                    if dst.in_bounds(gx, gy) {
+                        let cur = dst.get_pixel(gx, gy);
+                        dst.set_pixel(gx, gy, blend_pixel(cur, spx, BlendMode::Normal, 255));
+                    }
                 }
             }
         }
+        doc.coerce_cel(layer_id, frame);
         Ok(())
     }
 }

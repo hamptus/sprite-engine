@@ -1,4 +1,4 @@
-import { type FC, Fragment, useEffect, useRef, useState } from 'hono/jsx/dom';
+import { type FC, Fragment, useLayoutEffect, useRef, useState } from 'hono/jsx/dom';
 import {
   Command,
   Download,
@@ -64,8 +64,16 @@ export const TopMenuBar: FC<TopMenuBarProps> = ({
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
   const barRef = useRef<HTMLElement | null>(null);
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (editingTabId !== null && renameInputRef.current) {
+      renameInputRef.current.focus();
+      renameInputRef.current.select();
+    }
+  }, [editingTabId]);
+
+  useLayoutEffect(() => {
     const handleOutside = (e: MouseEvent) => {
       if (barRef.current && !barRef.current.contains(e.target as Node)) {
         setOpenMenu(null);
@@ -323,8 +331,9 @@ export const TopMenuBar: FC<TopMenuBarProps> = ({
             >
               {editingTabId === tab.id ? (
                 <input
-                  autofocus
+                  ref={renameInputRef}
                   value={draftName}
+                  onClick={(e) => e.stopPropagation()}
                   onChange={(e) => setDraftName((e.currentTarget as HTMLInputElement).value)}
                   onBlur={() => commitRename(tab.id)}
                   onKeyDown={(e) => {
@@ -335,6 +344,13 @@ export const TopMenuBar: FC<TopMenuBarProps> = ({
                 />
               ) : (
                 <>
+                  {tab.dirty && (
+                    <span
+                      aria-label="Unsaved changes"
+                      title="Modified since last export"
+                      className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0"
+                    />
+                  )}
                   <span className="truncate font-medium">{tab.name}</span>
                   <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
                     {tab.width}×{tab.height}

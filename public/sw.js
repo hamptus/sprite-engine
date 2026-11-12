@@ -1,5 +1,6 @@
-const CACHE_NAME = 'spritestudio-shell-v1';
+const CACHE_NAME = 'spritestudio-shell-v2';
 const CORE_SHELL_URLS = ['/', '/index.html', '/manifest.webmanifest', '/icon.svg'];
+const UNHASHED_SHELL_PATHS = new Set(['/manifest.webmanifest', '/icon.svg']);
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -42,6 +43,9 @@ self.addEventListener('message', (event) => {
     (async () => {
       const cache = await caches.open(CACHE_NAME);
       const uniqueUrls = Array.from(new Set(['/', ...CORE_SHELL_URLS, ...data.urls]));
+      let cachedCount = 0;
+      let sameOriginTotal = 0;
+
       await Promise.all(
         uniqueUrls.map(async (rawUrl) => {
           try {
@@ -49,8 +53,10 @@ self.addEventListener('message', (event) => {
             if (parsed.origin !== self.location.origin) {
               return;
             }
+            sameOriginTotal += 1;
             const existing = await cache.match(parsed.href);
             if (existing) {
+              cachedCount += 1;
               return;
             }
             const res = await fetch(parsed.href, { credentials: 'same-origin' });
@@ -59,6 +65,7 @@ self.addEventListener('message', (event) => {
               if (parsed.pathname === '/') {
                 await cache.put('/index.html', res.clone());
               }
+              cachedCount += 1;
             }
           } catch {
             // Already offline or transient asset error
@@ -66,12 +73,14 @@ self.addEventListener('message', (event) => {
         })
       );
 
+      const ok = sameOriginTotal > 0 && cachedCount === sameOriginTotal;
+      const payload = { type: 'PRECACHE_COMPLETE', ok, cachedCount, total: sameOriginTotal };
       if (event.ports && event.ports[0]) {
-        event.ports[0].postMessage({ type: 'PRECACHE_COMPLETE', cachedCount: uniqueUrls.length });
+        event.ports[0].postMessage(payload);
       }
       const allClients = await self.clients.matchAll({ includeUncontrolled: true });
       for (const client of allClients) {
-        client.postMessage({ type: 'PRECACHE_COMPLETE' });
+        client.postMessage(payload);
       }
     })()
   );
@@ -121,7 +130,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // API Routes: Network-first with offline status fallback
+  // API Routes: Network-first with cached response or explicit 503 offline fallback
   if (url.pathname.startsWith('/api/')) {
     event.respondWith(
       (async () => {
@@ -140,11 +149,12 @@ self.addEventListener('fetch', (event) => {
           return new Response(
             JSON.stringify({
               status: 'offline',
+              offline: true,
               offlineCapable: true,
               engine: 'rust-wasm',
             }),
             {
-              status: 200,
+              status: 503,
               headers: { 'Content-Type': 'application/json; charset=utf-8' },
             }
           );
@@ -154,7 +164,35 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static JS, CSS, SVG, Manifest, and WASM binaries: Cache-First
+  // Unhashed metadata/icons: Stale-While-Revalidate so updates propagate without breaking offline boot
+  if (UNHASHED_SHELL_PATHS.has(url.pathname)) {
+    event.respondWith(
+      (async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const cached = await cache.match(request);
+        const fetchPromise = fetch(request)
+          .then(async (networkRes) => {
+            if (networkRes.ok) {
+              await cache.put(request, networkRes.clone());
+            }
+            return networkRes;
+          })
+          .catch(() => null);
+        if (cached) {
+          event.waitUntil(fetchPromise);
+          return cached;
+        }
+        const net = await fetchPromise;
+        if (net) {
+          return net;
+        }
+        return new Response('Asset unavailable offline.', { status: 503 });
+      })()
+    );
+    return;
+  }
+
+  // Hashed static JS, CSS, and WASM binaries: Cache-First
   event.respondWith(
     (async () => {
       const cache = await caches.open(CACHE_NAME);

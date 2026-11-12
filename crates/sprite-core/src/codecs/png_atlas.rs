@@ -339,10 +339,22 @@ pub fn export_spritesheet(
         }
     }
 
-    let scale = opts.scale.max(1);
+    let scale = opts.scale.clamp(1, 32);
+    let final_w = atlas
+        .width()
+        .checked_mul(scale)
+        .ok_or(SpriteError::InvalidDimensions {
+            width: u32::MAX,
+            height: atlas.height(),
+        })?;
+    let final_h = atlas
+        .height()
+        .checked_mul(scale)
+        .ok_or(SpriteError::InvalidDimensions {
+            width: final_w,
+            height: u32::MAX,
+        })?;
     let png_bytes = encode_png_canvas(&atlas, scale)?;
-    let final_w = atlas.width() * scale;
-    let final_h = atlas.height() * scale;
 
     let frames_val = match opts.json_format {
         AtlasJsonFormat::Hash => {
@@ -485,18 +497,41 @@ pub fn import_spritesheet_grid(
     let mut frames = Vec::new();
     let dur = opts.frame_duration_ms.max(1);
 
+    let step_x = opts
+        .tile_width
+        .checked_add(opts.spacing_x)
+        .filter(|&s| s >= 1)
+        .ok_or_else(|| png_err("Invalid horizontal tile step"))?;
+    let step_y = opts
+        .tile_height
+        .checked_add(opts.spacing_y)
+        .filter(|&s| s >= 1)
+        .ok_or_else(|| png_err("Invalid vertical tile step"))?;
+
     let mut y = opts.offset_y;
-    while y + opts.tile_height <= sheet.height() {
+    while y
+        .checked_add(opts.tile_height)
+        .is_some_and(|ey| ey <= sheet.height())
+    {
         let mut x = opts.offset_x;
-        while x + opts.tile_width <= sheet.width() {
+        while x
+            .checked_add(opts.tile_width)
+            .is_some_and(|ex| ex <= sheet.width())
+        {
             let cell = sheet.crop(x, y, opts.tile_width, opts.tile_height)?;
             if !opts.skip_empty_tiles || !cell.is_empty() {
                 cels.push(Cel::with_image(cell));
                 frames.push(Frame { duration_ms: dur });
             }
-            x += opts.tile_width + opts.spacing_x;
+            let Some(nx) = x.checked_add(step_x) else {
+                break;
+            };
+            x = nx;
         }
-        y += opts.tile_height + opts.spacing_y;
+        let Some(ny) = y.checked_add(step_y) else {
+            break;
+        };
+        y = ny;
     }
 
     if cels.is_empty() {

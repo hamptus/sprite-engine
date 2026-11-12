@@ -1,4 +1,4 @@
-import { type FC, useEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
+import { type FC, useLayoutEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
 import { Search } from '../icons';
 import { filterCommands } from '../../shortcuts/keybindings';
 
@@ -12,7 +12,7 @@ export const CommandPaletteModal: FC<CommandPaletteModalProps> = ({ onExecute, o
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     inputRef.current?.focus();
   }, []);
 

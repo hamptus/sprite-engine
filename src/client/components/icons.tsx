@@ -287,6 +287,12 @@ export const Pause: FC<IconProps> = ({ className }) => (
   </SvgBase>
 );
 
+export const ChevronUp: FC<IconProps> = ({ className }) => (
+  <SvgBase className={className}>
+    <path d="m18 15-6-6-6 6" />
+  </SvgBase>
+);
+
 export const ChevronDown: FC<IconProps> = ({ className }) => (
   <SvgBase className={className}>
     <path d="m6 9 6 6 6-6" />
