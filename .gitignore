@@ -1,0 +1,13 @@
+/target
+/node_modules
+/dist
+/.wrangler
+/.superpowers
+/src/client/wasm/pkg
+/playwright-report
+/test-results
+.DS_Store
+.env
+.env.*
+.dev.vars
+*.log
