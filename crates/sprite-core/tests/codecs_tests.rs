@@ -1,0 +1,234 @@
+use sprite_core::{
+    blend::BlendMode,
+    canvas::CanvasBuffer,
+    codecs::{
+        aseprite::{decode_aseprite, encode_aseprite},
+        gif_codec::{decode_gif, encode_gif, GifExportOptions},
+        png_atlas::{
+            decode_png_canvas, encode_png_canvas, export_spritesheet, import_spritesheet_grid,
+            AtlasJsonFormat, AtlasLayout, SpritesheetExportOptions, SpritesheetImportOptions,
+        },
+        project::{load_project_bytes, save_project_bytes},
+        svg_codec::export_svg,
+    },
+    color::Rgba,
+    document::{ColorMode, Document, PlaybackDirection, Slice, SliceKey},
+    error::SpriteError,
+    tilemap::TileRef,
+};
+
+#[test]
+fn native_spritestudio_project_roundtrip() {
+    let mut doc = Document::new("ProjectTest", 16, 16, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    doc.set_cel_pixel(lid, 0, 5, 6, Rgba::new(250, 100, 50, 255)).unwrap();
+    doc.add_frame(140).unwrap();
+
+    let bytes = save_project_bytes(&doc).expect("save project");
+    let loaded = load_project_bytes(&bytes).expect("load project");
+    assert_eq!(loaded.name, "ProjectTest");
+    assert_eq!(loaded.frame_count(), 2);
+    assert_eq!(loaded.frames()[1].duration_ms, 140);
+    assert_eq!(
+        loaded.composite_frame(0, false).get_pixel(5, 6),
+        Rgba::new(250, 100, 50, 255)
+    );
+}
+
+#[test]
+fn aseprite_binary_full_feature_roundtrip_and_corrupt_rejection() {
+    let mut doc = Document::new("Knight", 16, 16, ColorMode::Rgba).unwrap();
+    let base_layer = doc.active_layer_id;
+    doc.set_cel_pixel(base_layer, 0, 2, 3, Rgba::new(220, 40, 60, 255))
+        .unwrap();
+
+    // Add frame 1 & link base_layer frames 0 and 1
+    doc.add_frame(150).unwrap();
+    doc.link_cels(base_layer, &[0, 1]).unwrap();
+
+    // Add a group with a Multiply child layer
+    let group_id = doc.add_group_layer("FX Group", None).unwrap();
+    let glow_id = doc.add_image_layer("Shadow", Some(group_id)).unwrap();
+    doc.set_layer_blend_mode(glow_id, BlendMode::Multiply).unwrap();
+    doc.set_layer_opacity(glow_id, 200).unwrap();
+    doc.set_cel_pixel(glow_id, 1, 7, 7, Rgba::new(100, 150, 250, 255))
+        .unwrap();
+
+    // Add a tilemap layer
+    let (tm_layer, ts_id) = doc.add_tilemap_layer("Platforms", 8, 8, None).unwrap();
+    let mut tile = CanvasBuffer::new(8, 8).unwrap();
+    tile.set_pixel(0, 0, Rgba::new(40, 220, 120, 255));
+    let tid = doc.add_tile_to_tileset(ts_id, tile).unwrap();
+    doc.set_tilemap_cell(tm_layer, 0, 1, 1, TileRef::new(tid)).unwrap();
+
+    // Add Frame Tag & 9-patch Slice
+    doc.add_frame_tag(
+        "Walk",
+        0,
+        1,
+        PlaybackDirection::PingPong,
+        Rgba::new(255, 180, 0, 255),
+    )
+    .unwrap();
+    doc.add_slice(Slice {
+        id: 0,
+        name: "Hitbox".into(),
+        color: Rgba::new(0, 200, 255, 255),
+        key: SliceKey {
+            x: 2,
+            y: 2,
+            width: 12,
+            height: 12,
+            center: Some((2, 2, 8, 8)),
+            pivot: Some((6, 11)),
+        },
+    });
+
+    let ase_bytes = encode_aseprite(&doc).expect("encode .aseprite");
+    // Verify magic word 0xA5E0 at bytes 4..6!
+    assert_eq!(u16::from_le_bytes([ase_bytes[4], ase_bytes[5]]), 0xA5E0);
+
+    let parsed = decode_aseprite("Knight.aseprite", &ase_bytes).expect("decode .aseprite");
+    assert_eq!(parsed.width(), 16);
+    assert_eq!(parsed.height(), 16);
+    assert_eq!(parsed.frame_count(), 2);
+    assert_eq!(parsed.frames()[1].duration_ms, 150);
+    assert_eq!(parsed.tags().len(), 1);
+    assert_eq!(parsed.tags()[0].name, "Walk");
+    assert_eq!(parsed.tags()[0].direction, PlaybackDirection::PingPong);
+    assert_eq!(parsed.slices().len(), 1);
+    assert_eq!(parsed.slices()[0].key.center, Some((2, 2, 8, 8)));
+    assert_eq!(parsed.slices()[0].key.pivot, Some((6, 11)));
+
+    // Verify composite pixels match across frames (including linked cel & tilemap!)
+    assert_eq!(
+        parsed.composite_frame(0, false).get_pixel(2, 3),
+        Rgba::new(220, 40, 60, 255)
+    );
+    assert_eq!(
+        parsed.composite_frame(1, false).get_pixel(2, 3),
+        Rgba::new(220, 40, 60, 255)
+    );
+    assert_eq!(
+        parsed.composite_frame(0, false).get_pixel(8, 8),
+        Rgba::new(40, 220, 120, 255)
+    );
+
+    // Review Focus #3: Truncated and corrupt inputs must fail gracefully without panics
+    assert!(matches!(
+        decode_aseprite("bad.ase", &[0x00, 0x01, 0x02]),
+        Err(SpriteError::CodecError { .. })
+    ));
+    assert!(matches!(
+        decode_aseprite("truncated.ase", &ase_bytes[..64]),
+        Err(SpriteError::CodecError { .. })
+    ));
+}
+
+#[test]
+fn png_spritesheet_atlas_json_and_grid_import() {
+    let mut doc = Document::new("Coin", 8, 8, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    doc.set_cel_pixel(lid, 0, 3, 3, Rgba::new(255, 215, 0, 255)).unwrap();
+    doc.add_frame(80).unwrap();
+    doc.set_cel_pixel(lid, 1, 4, 3, Rgba::new(255, 240, 100, 255)).unwrap();
+    doc.add_frame_tag("Spin", 0, 1, PlaybackDirection::Forward, Rgba::WHITE).unwrap();
+
+    // Single PNG upscale 2x
+    let png_2x = encode_png_canvas(&doc.composite_frame(0, false), 2).unwrap();
+    let decoded_2x = decode_png_canvas(&png_2x).unwrap();
+    assert_eq!(decoded_2x.width(), 16);
+    assert_eq!(decoded_2x.height(), 16);
+    assert_eq!(decoded_2x.get_pixel(6, 6), Rgba::new(255, 215, 0, 255));
+
+    // Spritesheet HorizontalStrip + JSON Hash
+    let atlas = export_spritesheet(
+        &doc,
+        &SpritesheetExportOptions {
+            layout: AtlasLayout::HorizontalStrip,
+            json_format: AtlasJsonFormat::Hash,
+            trim: false,
+            border_padding: 0,
+            shape_padding: 0,
+            extrude: false,
+            scale: 1,
+            tag_id: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(atlas.width, 16);
+    assert_eq!(atlas.height, 8);
+    assert!(atlas.metadata_json.contains("\"Spin\""));
+
+    // Import that horizontal strip back into a 2-frame 8x8 Document!
+    let imported = import_spritesheet_grid(
+        "CoinSheet",
+        &atlas.png_bytes,
+        &SpritesheetImportOptions {
+            tile_width: 8,
+            tile_height: 8,
+            offset_x: 0,
+            offset_y: 0,
+            spacing_x: 0,
+            spacing_y: 0,
+            frame_duration_ms: 80,
+            skip_empty_tiles: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(imported.frame_count(), 2);
+    assert_eq!(
+        imported.composite_frame(0, false).get_pixel(3, 3),
+        Rgba::new(255, 215, 0, 255)
+    );
+    assert_eq!(
+        imported.composite_frame(1, false).get_pixel(4, 3),
+        Rgba::new(255, 240, 100, 255)
+    );
+
+    // Corrupt PNG rejected cleanly
+    assert!(matches!(
+        decode_png_canvas(b"not-a-png"),
+        Err(SpriteError::CodecError { .. })
+    ));
+}
+
+#[test]
+fn animated_gif_roundtrip_and_svg_export() {
+    let mut doc = Document::new("Blink", 6, 6, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    doc.set_cel_pixel(lid, 0, 1, 1, Rgba::new(255, 0, 128, 255)).unwrap();
+    doc.add_frame(200).unwrap();
+    doc.set_cel_pixel(lid, 1, 4, 4, Rgba::new(0, 255, 128, 255)).unwrap();
+
+    let gif_bytes = encode_gif(
+        &doc,
+        &GifExportOptions {
+            scale: 1,
+            repeat_infinite: true,
+            tag_id: None,
+        },
+    )
+    .unwrap();
+    assert!(gif_bytes.starts_with(b"GIF89a"));
+
+    let gif_doc = decode_gif("Blink.gif", &gif_bytes).unwrap();
+    assert_eq!(gif_doc.width(), 6);
+    assert_eq!(gif_doc.height(), 6);
+    assert_eq!(gif_doc.frame_count(), 2);
+    assert_eq!(gif_doc.frames()[1].duration_ms, 200);
+    assert!(gif_doc.composite_frame(0, false).get_pixel(1, 1).a > 0);
+    assert!(gif_doc.composite_frame(1, false).get_pixel(4, 4).a > 0);
+
+    // Corrupt GIF rejected cleanly
+    assert!(matches!(
+        decode_gif("bad.gif", b"GIF89a\x00"),
+        Err(SpriteError::CodecError { .. })
+    ));
+
+    // SVG RLE export
+    let svg = export_svg(&doc.composite_frame(0, false), 4);
+    assert!(svg.starts_with("<svg"));
+    assert!(svg.contains("shape-rendering=\"crispEdges\""));
+    assert!(svg.contains("#FF0080"));
+}

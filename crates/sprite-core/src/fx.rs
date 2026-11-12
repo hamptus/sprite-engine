@@ -239,12 +239,11 @@ pub fn apply_fx(canvas: &mut CanvasBuffer, fx: &PixelFx, selection: Option<&Sele
                     let mut g = 0.0f32;
                     let mut b = 0.0f32;
                     let mut a = 0.0f32;
-                    for ky in 0..3usize {
-                        for kx in 0..3usize {
+                    for (ky, row) in kernel.iter().enumerate() {
+                        for (kx, &weight) in row.iter().enumerate() {
                             let sx = (x + kx as i32 - 1).clamp(0, w - 1);
                             let sy = (y + ky as i32 - 1).clamp(0, h - 1);
                             let p = orig.get_pixel(sx, sy);
-                            let weight = kernel[ky][kx];
                             r += p.r as f32 * weight;
                             g += p.g as f32 * weight;
                             b += p.b as f32 * weight;

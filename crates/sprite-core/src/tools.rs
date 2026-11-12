@@ -613,6 +613,7 @@ pub fn apply_shape_points(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn apply_jumble_or_blur(
     doc: &mut Document,
     layer_id: LayerId,
@@ -648,7 +649,7 @@ pub fn apply_jumble_or_blur(
                 seed ^= seed << 17;
                 let dir = (seed % 4) as usize;
                 let (nx, ny) = [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)][dir];
-                if buf.in_bounds(nx, ny) && !sel_active.is_some_and(|m| !m.contains(nx, ny)) {
+                if buf.in_bounds(nx, ny) && sel_active.is_none_or(|m| m.contains(nx, ny)) {
                     let a = buf.get_pixel(x, y);
                     let b = buf.get_pixel(nx, ny);
                     buf.set_pixel(x, y, b);
@@ -682,12 +683,12 @@ pub fn apply_jumble_or_blur(
                         }
                     }
                 }
-                if cnt > 0 {
+                if let Some(mr) = sr.checked_div(cnt) {
                     buf.set_pixel(
                         x,
                         y,
                         Rgba::new(
-                            (sr / cnt) as u8,
+                            mr as u8,
                             (sg / cnt) as u8,
                             (sb / cnt) as u8,
                             (sa / cnt) as u8,

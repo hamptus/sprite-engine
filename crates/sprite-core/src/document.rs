@@ -335,6 +335,86 @@ impl Document {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_decoded_parts(
+        name: impl Into<String>,
+        width: u32,
+        height: u32,
+        pixel_aspect: (u8, u8),
+        color_mode: ColorMode,
+        palette: Palette,
+        layers: Vec<Layer>,
+        frames: Vec<Frame>,
+        tags: Vec<FrameTag>,
+        slices: Vec<Slice>,
+        tilesets: Vec<Tileset>,
+        grid: GridConfig,
+    ) -> Result<Self, SpriteError> {
+        validate_dimensions(width, height)?;
+        let frames = if frames.is_empty() {
+            vec![Frame { duration_ms: 100 }]
+        } else {
+            frames
+        };
+        let mut layers = layers;
+        if layers.is_empty() {
+            let mut cels = Vec::with_capacity(frames.len());
+            for _ in 0..frames.len() {
+                cels.push(Cel::with_image(CanvasBuffer::new(width, height)?));
+            }
+            layers.push(Layer {
+                id: 1,
+                name: "Layer 1".into(),
+                kind: LayerKind::Image,
+                parent_id: None,
+                visible: true,
+                locked: false,
+                continuous: false,
+                collapsed: false,
+                opacity: 255,
+                blend_mode: BlendMode::Normal,
+                cels,
+                reference: None,
+            });
+        }
+        let max_id = layers
+            .iter()
+            .map(|l| l.id)
+            .chain(tags.iter().map(|t| t.id))
+            .chain(slices.iter().map(|s| s.id))
+            .chain(tilesets.iter().map(|t| t.id))
+            .max()
+            .unwrap_or(1);
+        let active_layer_id = layers
+            .iter()
+            .rev()
+            .find(|l| matches!(l.kind, LayerKind::Image | LayerKind::Tilemap { .. }))
+            .or_else(|| layers.last())
+            .map(|l| l.id)
+            .unwrap_or(1);
+
+        Ok(Self {
+            name: name.into(),
+            width,
+            height,
+            pixel_aspect: (pixel_aspect.0.max(1), pixel_aspect.1.max(1)),
+            color_mode,
+            palette,
+            layers,
+            frames,
+            tags,
+            slices,
+            tilesets,
+            active_layer_id,
+            active_frame: 0,
+            symmetry: SymmetryConfig::for_size(width, height),
+            tiled_mode: TiledMode::None,
+            grid,
+            onion_skin: OnionSkinConfig::default(),
+            next_id: max_id + 1,
+        })
+    }
+
     fn alloc_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;

@@ -2,6 +2,7 @@
 
 pub mod blend;
 pub mod canvas;
+pub mod codecs;
 pub mod color;
 pub mod document;
 pub mod error;
