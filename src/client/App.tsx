@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type FC, useCallback, useEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
 import { TopMenuBar, type DocTabMeta } from './components/TopMenuBar';
 import { ToolRail } from './components/ToolRail';
 import { ToolOptionsBar } from './components/ToolOptionsBar';
@@ -40,9 +40,9 @@ interface AppProps {
   swReady?: boolean;
 }
 
-export const App: React.FC<AppProps> = ({ swReady = false }) => {
+export const App: FC<AppProps> = ({ swReady = false }) => {
   const dbRef = useRef<WorkspaceDatabase | null>(null);
-  const fileOpenInputRef = useRef<HTMLInputElement>(null);
+  const fileOpenInputRef = useRef<HTMLInputElement | null>(null);
 
   const [booting, setBooting] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
@@ -70,7 +70,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
     }, 2400);
   }, []);
 
-  // Online / Offline event listener
   useEffect(() => {
     const onOnline = () => setIsOnline(true);
     const onOffline = () => setIsOnline(false);
@@ -112,7 +111,7 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           checkerboard: board,
         });
       } catch {
-        // Non-fatal in private browsing contexts where IndexedDB quota is restricted
+        // Non-fatal in restricted browsing contexts
       }
     },
     []
@@ -334,6 +333,20 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
     [checkerboard, fitCanvasInViewport, persistSessionNow, settings.primary, settings.secondary, showToast]
   );
 
+  // Native change listener on fileOpenInputRef so file selection always triggers cleanly
+  useEffect(() => {
+    const el = fileOpenInputRef.current;
+    if (!el) return;
+    const onFileChange = () => {
+      if (el.files && el.files.length > 0) {
+        void openFilesIntoTabs(el.files);
+        el.value = '';
+      }
+    };
+    el.addEventListener('change', onFileChange);
+    return () => el.removeEventListener('change', onFileChange);
+  }, [booting, openFilesIntoTabs]);
+
   const selectTool = useCallback((tool: ToolId) => {
     setSettings((prev) => ({
       ...prev,
@@ -413,7 +426,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           }
           break;
 
-        // Tools
         case 'tool.pencil':
           selectTool('pencil');
           break;
@@ -496,7 +508,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           setSettings((p) => ({ ...p, brushSize: Math.min(64, p.brushSize + 1) }));
           break;
 
-        // Selection
         case 'select.all':
           activeSession.selectAll();
           break;
@@ -516,7 +527,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           activeSession.modifySelection('border', 1);
           break;
 
-        // Sprite
         case 'sprite.resize':
           setActiveModal({ kind: 'resizeSprite' });
           break;
@@ -534,7 +544,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           activeSession.rotate90(true, 'sprite');
           break;
 
-        // Layer & Frame
         case 'layer.newImage':
           activeSession.addImageLayer(`Layer ${activeSession.state.layers.length + 1}`);
           break;
@@ -575,7 +584,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           );
           break;
 
-        // FX
         case 'fx.outline':
           setActiveModal({ kind: 'fx', tab: 'outline' });
           break;
@@ -583,7 +591,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
           setActiveModal({ kind: 'fx', tab: 'hsv' });
           break;
 
-        // View
         case 'view.zoomIn':
           setZoom((z) => Math.min(64, Math.ceil(z * 1.4)));
           break;
@@ -724,19 +731,12 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
       data-sw-ready={swReady ? 'true' : 'false'}
       className="h-screen w-screen bg-zinc-950 text-zinc-100 flex flex-col overflow-hidden"
     >
-      {/* Hidden File Input for Open File (.aseprite / .png / .gif / .spritestudio) */}
       <input
         ref={fileOpenInputRef}
         type="file"
         multiple
         data-testid="open-file-input"
         accept=".ase,.aseprite,.png,.gif,.spritestudio"
-        onChange={(e) => {
-          if (e.target.files && e.target.files.length > 0) {
-            void openFilesIntoTabs(e.target.files);
-            e.target.value = '';
-          }
-        }}
         className="hidden"
       />
 
@@ -787,7 +787,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
         />
       )}
 
-      {/* Main Studio Workspace Row */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         {!zenMode && (
           <ToolRail
@@ -844,7 +843,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
         )}
       </div>
 
-      {/* Bottom Animation Timeline Dock */}
       {!zenMode && (
         <TimelineDock
           session={activeSession}
@@ -854,7 +852,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
         />
       )}
 
-      {/* Modals */}
       {activeModal?.kind === 'newSprite' && (
         <NewSpriteModal
           onClose={() => setActiveModal(null)}
@@ -957,7 +954,6 @@ export const App: React.FC<AppProps> = ({ swReady = false }) => {
         <ShortcutsModal onClose={() => setActiveModal(null)} />
       )}
 
-      {/* Subtle Toast Banner */}
       {toastMsg && (
         <div className="fixed bottom-16 left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full bg-zinc-900/95 border border-indigo-500/40 text-xs text-zinc-100 shadow-xl z-50 pointer-events-none">
           {toastMsg}

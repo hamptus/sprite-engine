@@ -1,4 +1,4 @@
-import React from 'react';
+import type { FC } from 'hono/jsx/dom';
 import {
   Check,
   FlipHorizontal2,
@@ -9,7 +9,7 @@ import {
   Sparkles,
   Stamp,
   X,
-} from 'lucide-react';
+} from './icons';
 import type {
   BrushShape,
   DitherMatrix,
@@ -46,7 +46,7 @@ interface ToolOptionsBarProps {
   onCancelFloating: () => void;
 }
 
-export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
+export const ToolOptionsBar: FC<ToolOptionsBarProps> = ({
   settings,
   state,
   onUpdateSettings,
@@ -87,7 +87,6 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
 
   return (
     <div className="h-9 bg-zinc-900/95 border-b border-zinc-800 px-3 flex items-center justify-between gap-3 overflow-x-auto text-xs shrink-0 z-20">
-      {/* Left: Contextual Tool Controls */}
       <div className="flex items-center gap-2.5 shrink-0">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-indigo-400 bg-indigo-500/10 border border-indigo-500/20 px-2 py-0.5 rounded">
           {settings.tool.replace('_', ' ')}
@@ -109,7 +108,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                     fl.y,
                     fl.scaleX,
                     fl.scaleY,
-                    Number(e.target.value) || 0,
+                    Number((e.currentTarget as HTMLInputElement).value) || 0,
                     fl.algorithm === 'Nearest' ? 'nearest' : 'rotsprite'
                   )
                 }
@@ -143,7 +142,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                   fl.scaleX,
                   fl.scaleY,
                   fl.angleDeg,
-                  e.target.value as 'rotsprite' | 'nearest'
+                  (e.currentTarget as HTMLSelectElement).value as 'rotsprite' | 'nearest'
                 )
               }
               className="bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 text-[11px] text-zinc-200"
@@ -190,7 +189,10 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                 value={settings.brushSize}
                 onChange={(e) =>
                   onUpdateSettings({
-                    brushSize: Math.max(1, Math.min(64, Number(e.target.value) || 1)),
+                    brushSize: Math.max(
+                      1,
+                      Math.min(64, Number((e.currentTarget as HTMLInputElement).value) || 1)
+                    ),
                   })
                 }
                 className="w-11 bg-zinc-950 border border-zinc-800 rounded px-1 py-0.5 text-center font-mono tabular-nums text-zinc-100"
@@ -209,7 +211,11 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
             <select
               aria-label="Brush Shape"
               value={settings.brushShape}
-              onChange={(e) => onUpdateSettings({ brushShape: e.target.value as BrushShape })}
+              onChange={(e) =>
+                onUpdateSettings({
+                  brushShape: (e.currentTarget as HTMLSelectElement).value as BrushShape,
+                })
+              }
               className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-zinc-200"
             >
               <option value="Square">Square</option>
@@ -239,7 +245,11 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
               <select
                 aria-label="Ink Mode"
                 value={settings.ink}
-                onChange={(e) => onUpdateSettings({ ink: e.target.value as InkMode })}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    ink: (e.currentTarget as HTMLSelectElement).value as InkMode,
+                  })
+                }
                 className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-zinc-200"
               >
                 <option value="Simple">Simple Ink</option>
@@ -274,7 +284,10 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
                 value={settings.tolerance}
                 onChange={(e) =>
                   onUpdateSettings({
-                    tolerance: Math.max(0, Math.min(255, Number(e.target.value) || 0)),
+                    tolerance: Math.max(
+                      0,
+                      Math.min(255, Number((e.currentTarget as HTMLInputElement).value) || 0)
+                    ),
                   })
                 }
                 className="w-12 bg-zinc-950 border border-zinc-800 rounded px-1 py-0.5 text-center font-mono"
@@ -322,7 +335,11 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
           <>
             <select
               value={settings.gradientKind}
-              onChange={(e) => onUpdateSettings({ gradientKind: e.target.value as GradientKind })}
+              onChange={(e) =>
+                onUpdateSettings({
+                  gradientKind: (e.currentTarget as HTMLSelectElement).value as GradientKind,
+                })
+              }
               className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-zinc-200"
             >
               <option value="Linear">Linear Gradient</option>
@@ -330,7 +347,11 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
             </select>
             <select
               value={settings.dither}
-              onChange={(e) => onUpdateSettings({ dither: e.target.value as DitherMatrix })}
+              onChange={(e) =>
+                onUpdateSettings({
+                  dither: (e.currentTarget as HTMLSelectElement).value as DitherMatrix,
+                })
+              }
               className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-zinc-200"
             >
               <option value="None">No Dither</option>
@@ -418,7 +439,9 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
               max={1024}
               value={settings.tileIndex}
               onChange={(e) =>
-                onUpdateSettings({ tileIndex: Math.max(0, Number(e.target.value) || 0) })
+                onUpdateSettings({
+                  tileIndex: Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0),
+                })
               }
               className="w-12 bg-zinc-950 border border-zinc-800 rounded px-1 py-0.5 text-center font-mono"
             />
@@ -448,9 +471,7 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
         )}
       </div>
 
-      {/* Right: Global Canvas Symmetry, Seamless Tiled Mode, and Grid Toggles */}
       <div className="flex items-center gap-2 shrink-0">
-        {/* Symmetry */}
         <div className="flex items-center gap-0.5 bg-zinc-950 border border-zinc-800 rounded p-0.5">
           <button
             type="button"
@@ -516,12 +537,13 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
           </button>
         </div>
 
-        {/* Seamless Tiled Mode */}
         <select
           aria-label="Tiled Mode"
           data-testid="tiled-mode-select"
           value={state.tiledMode}
-          onChange={(e) => onSetTiledMode(e.target.value as TiledModeId)}
+          onChange={(e) =>
+            onSetTiledMode((e.currentTarget as HTMLSelectElement).value as TiledModeId)
+          }
           className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-zinc-300"
         >
           <option value="none">Tiled: Off</option>
@@ -530,7 +552,6 @@ export const ToolOptionsBar: React.FC<ToolOptionsBarProps> = ({
           <option value="y">Tiled: Y Wrap</option>
         </select>
 
-        {/* Grid Controls */}
         <div className="flex items-center gap-0.5 bg-zinc-950 border border-zinc-800 rounded p-0.5">
           <button
             type="button"

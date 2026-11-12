@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X } from 'lucide-react';
+import { type FC, useState } from 'hono/jsx/dom';
+import { X } from '../icons';
 import type { ColorModeId } from '../../wasm/engineClient';
 
 interface NewSpriteModalProps {
@@ -21,15 +21,14 @@ const SIZE_PRESETS: Array<[string, number, number]> = [
   ['128×128 Scene', 128, 128],
 ];
 
-export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreate }) => {
+export const NewSpriteModal: FC<NewSpriteModalProps> = ({ onClose, onCreate }) => {
   const [name, setName] = useState('Untitled Sprite');
   const [width, setWidth] = useState(32);
   const [height, setHeight] = useState(32);
   const [colorMode, setColorMode] = useState<ColorModeId>('rgba');
   const [palettePreset, setPalettePreset] = useState('endesga-32');
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = () => {
     const w = Math.max(1, Math.min(2048, Math.round(width)));
     const h = Math.max(1, Math.min(2048, Math.round(height)));
     onCreate(name.trim() || 'Untitled Sprite', w, h, colorMode, palettePreset);
@@ -37,9 +36,18 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-      <form
-        onSubmit={handleSubmit}
+      <div
+        role="dialog"
+        aria-modal="true"
         data-testid="new-sprite-modal"
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key === 'Escape') {
+            onClose();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            handleSubmit();
+          }
+        }}
         className="w-full max-w-md rounded-xl bg-zinc-900 border border-zinc-700/90 shadow-2xl overflow-hidden"
       >
         <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
@@ -60,7 +68,7 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
               type="text"
               data-testid="new-sprite-name"
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e: Event) => setName((e.currentTarget as HTMLInputElement).value)}
               className="bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 text-zinc-100"
             />
           </label>
@@ -94,7 +102,9 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
                 max={2048}
                 data-testid="new-sprite-width"
                 value={width}
-                onChange={(e) => setWidth(Number(e.target.value) || 1)}
+                onChange={(e: Event) =>
+                  setWidth(Number((e.currentTarget as HTMLInputElement).value) || 1)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 font-mono text-zinc-100"
               />
             </label>
@@ -106,7 +116,9 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
                 max={2048}
                 data-testid="new-sprite-height"
                 value={height}
-                onChange={(e) => setHeight(Number(e.target.value) || 1)}
+                onChange={(e: Event) =>
+                  setHeight(Number((e.currentTarget as HTMLInputElement).value) || 1)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded-md px-2.5 py-1.5 font-mono text-zinc-100"
               />
             </label>
@@ -117,7 +129,9 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
               Color Mode
               <select
                 value={colorMode}
-                onChange={(e) => setColorMode(e.target.value as ColorModeId)}
+                onChange={(e: Event) =>
+                  setColorMode((e.currentTarget as HTMLSelectElement).value as ColorModeId)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded-md px-2 py-1.5 text-zinc-100"
               >
                 <option value="rgba">RGBA (32-bit)</option>
@@ -129,7 +143,9 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
               Starting Palette
               <select
                 value={palettePreset}
-                onChange={(e) => setPalettePreset(e.target.value)}
+                onChange={(e: Event) =>
+                  setPalettePreset((e.currentTarget as HTMLSelectElement).value)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded-md px-2 py-1.5 text-zinc-100"
               >
                 <option value="endesga-32">ENDESGA 32</option>
@@ -153,14 +169,15 @@ export const NewSpriteModal: React.FC<NewSpriteModalProps> = ({ onClose, onCreat
             Cancel
           </button>
           <button
-            type="submit"
+            type="button"
             data-testid="confirm-new-sprite"
+            onClick={handleSubmit}
             className="px-3.5 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
           >
             Create Sprite
           </button>
         </div>
-      </form>
+      </div>
     </div>
   );
 };

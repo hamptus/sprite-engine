@@ -1,4 +1,4 @@
-import React from 'react';
+import { type FC, Fragment } from 'hono/jsx/dom';
 import {
   ArrowLeftRight,
   Blend,
@@ -9,6 +9,7 @@ import {
   Eraser,
   Grid,
   Hand,
+  type IconProps,
   Lasso,
   Minus,
   Move,
@@ -23,7 +24,7 @@ import {
   Square,
   SunMedium,
   Wand2,
-} from 'lucide-react';
+} from './icons';
 import type { ToolId } from '../wasm/engineClient';
 import { hexToCssRgba } from '../utils/colorUtils';
 
@@ -31,7 +32,7 @@ interface ToolButtonDef {
   id: ToolId;
   label: string;
   shortcut: string;
-  icon: React.ComponentType<{ className?: string }>;
+  icon: FC<IconProps>;
   filledBadge?: boolean;
 }
 
@@ -93,7 +94,7 @@ interface ToolRailProps {
   onSwapColors: () => void;
 }
 
-export const ToolRail: React.FC<ToolRailProps> = ({
+export const ToolRail: FC<ToolRailProps> = ({
   activeTool,
   primaryColor,
   secondaryColor,
@@ -103,7 +104,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
   return (
     <aside className="w-12 bg-zinc-950 border-r border-zinc-800/90 flex flex-col items-center py-2 gap-1.5 overflow-y-auto shrink-0 z-20">
       {TOOL_GROUPS.map((group, gIdx) => (
-        <React.Fragment key={gIdx}>
+        <Fragment key={gIdx}>
           <div className="flex flex-col items-center gap-0.5 w-full px-1.5">
             {group.map((tool) => {
               const Icon = tool.icon;
@@ -114,9 +115,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
                   type="button"
                   data-testid={`tool-${tool.id}`}
                   aria-label={tool.label}
-                  title={
-                    tool.shortcut ? `${tool.label} (${tool.shortcut})` : tool.label
-                  }
+                  title={tool.shortcut ? `${tool.label} (${tool.shortcut})` : tool.label}
                   onClick={() => onSelectTool(tool.id)}
                   className={`relative w-8 h-8 rounded-md flex items-center justify-center transition-colors ${
                     active
@@ -135,7 +134,7 @@ export const ToolRail: React.FC<ToolRailProps> = ({
           {gIdx < TOOL_GROUPS.length - 1 && (
             <div className="w-6 border-t border-zinc-800/80 my-0.5" />
           )}
-        </React.Fragment>
+        </Fragment>
       ))}
 
       <div className="mt-auto pt-2 flex flex-col items-center gap-1">

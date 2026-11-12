@@ -1,12 +1,12 @@
-import React from 'react';
-import { X } from 'lucide-react';
+import type { FC } from 'hono/jsx/dom';
+import { X } from '../icons';
 import { COMMAND_REGISTRY } from '../../shortcuts/keybindings';
 
 interface ShortcutsModalProps {
   onClose: () => void;
 }
 
-export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
+export const ShortcutsModal: FC<ShortcutsModalProps> = ({ onClose }) => {
   const withShortcuts = COMMAND_REGISTRY.filter((c) => Boolean(c.shortcutLabel));
 
   return (
@@ -15,7 +15,7 @@ export const ShortcutsModal: React.FC<ShortcutsModalProps> = ({ onClose }) => {
       className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e: MouseEvent) => e.stopPropagation()}
         className="w-full max-w-2xl rounded-xl bg-zinc-900 border border-zinc-700 shadow-2xl overflow-hidden flex flex-col max-h-[82vh] text-xs"
       >
         <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">

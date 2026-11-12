@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { Search } from 'lucide-react';
+import { type FC, useEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
+import { Search } from '../icons';
 import { filterCommands } from '../../shortcuts/keybindings';
 
 interface CommandPaletteModalProps {
@@ -7,12 +7,14 @@ interface CommandPaletteModalProps {
   onClose: () => void;
 }
 
-export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
-  onExecute,
-  onClose,
-}) => {
+export const CommandPaletteModal: FC<CommandPaletteModalProps> = ({ onExecute, onClose }) => {
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    inputRef.current?.focus();
+  }, []);
 
   const matches = useMemo(() => filterCommands(query), [query]);
 
@@ -22,22 +24,22 @@ export const CommandPaletteModal: React.FC<CommandPaletteModalProps> = ({
       className="fixed inset-0 bg-black/65 backdrop-blur-xs flex items-start justify-center pt-20 z-50 p-4"
     >
       <div
-        onClick={(e) => e.stopPropagation()}
+        onClick={(e: MouseEvent) => e.stopPropagation()}
         data-testid="command-palette-modal"
         className="w-full max-w-lg rounded-xl bg-zinc-900 border border-zinc-700 shadow-2xl overflow-hidden text-xs"
       >
         <div className="flex items-center gap-2.5 px-3.5 py-2.5 border-b border-zinc-800">
           <Search className="w-4 h-4 text-zinc-400 shrink-0" />
           <input
-            autoFocus
+            ref={inputRef}
             type="text"
             placeholder="Type a command, tool, or shortcut..."
             value={query}
-            onChange={(e) => {
-              setQuery(e.target.value);
+            onChange={(e: Event) => {
+              setQuery((e.currentTarget as HTMLInputElement).value);
               setSelectedIndex(0);
             }}
-            onKeyDown={(e) => {
+            onKeyDown={(e: KeyboardEvent) => {
               if (e.key === 'Escape') {
                 onClose();
               } else if (e.key === 'ArrowDown') {

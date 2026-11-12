@@ -2,11 +2,11 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:executing-plans or superpowers:subagent-driven-development to implement this plan task-by-task with strict TDD. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build SpriteStudio, a feature-complete Rust + WebAssembly pixel art and 2D sprite animation editor running 100% offline in the browser with a modern React + TailwindCSS UI and hosted via Hono on Cloudflare Workers.
+**Goal:** Build SpriteStudio, a feature-complete Rust + WebAssembly pixel art and 2D sprite animation editor running 100% offline in the browser with a modern Hono JSX DOM (`hono/jsx/dom`) + TailwindCSS UI and hosted via Hono on Cloudflare Workers.
 
-**Architecture:** Pure-Rust engine (`crates/sprite-core`) implementing canvas buffers, color modes, palettes, layer groups/tilemaps, 19 blend modes, cels/linked cels, animation tags, drawing tools, shading ink, symmetry, tiled mode, selections, RotSprite transforms, PixelFX, undo/redo history, and `.aseprite`/PNG/Atlas/GIF/SVG codecs; compiled to WebAssembly (`crates/sprite-wasm`); rendered through an imperative 60fps HTML5 `<canvas>` viewport paired with a React 19 + TailwindCSS v4 studio UI, IndexedDB offline workspace + Service Worker PWA, and served via a Hono Cloudflare Worker (`wrangler.jsonc`).
+**Architecture:** Pure-Rust engine (`crates/sprite-core`) implementing canvas buffers, color modes, palettes, layer groups/tilemaps, 19 blend modes, cels/linked cels, animation tags, drawing tools, shading ink, symmetry, tiled mode, selections, RotSprite transforms, PixelFX, undo/redo history, and `.aseprite`/PNG/Atlas/GIF/SVG codecs; compiled to WebAssembly (`crates/sprite-wasm`); rendered through an imperative 60fps HTML5 `<canvas>` viewport paired with a Hono JSX DOM (`hono/jsx/dom`) + TailwindCSS v4 studio UI, IndexedDB offline workspace + Service Worker PWA, and served via a Hono Cloudflare Worker (`wrangler.jsonc`).
 
-**Tech Stack:** Rust 2024/2021 (`serde`, `flate2`, `png`, `gif`, `thiserror`, `wasm-bindgen`), TypeScript, Vite, React 19, TailwindCSS v4, Hono, Cloudflare Workers (`wrangler.jsonc`), Vitest, Playwright.
+**Tech Stack:** Rust 2024/2021 (`serde`, `flate2`, `png`, `gif`, `thiserror`, `wasm-bindgen`), TypeScript, Vite, Hono (`hono` + `hono/jsx/dom`), TailwindCSS v4, Cloudflare Workers (`wrangler.jsonc`), Vitest, Playwright.
 
 **Spec:** `docs/specs/2026-11-12-spritestudio-design.md`
 
@@ -79,7 +79,7 @@
 
 ### Task 1: Workspace Scaffolding (`Cargo.toml`, `package.json`, `wrangler.jsonc`)
 
-- [ ] **Step 1:** Initialize Cargo workspace (`crates/sprite-core`, `crates/sprite-wasm`) and Node/TypeScript toolchain (`hono`, `react`, `react-dom`, `lucide-react`, `tailwindcss`, `@tailwindcss/vite`, `vite`, `wrangler`, `vitest`, `@playwright/test`).
+- [ ] **Step 1:** Initialize Cargo workspace (`crates/sprite-core`, `crates/sprite-wasm`) and Node/TypeScript toolchain (`hono`, `tailwindcss`, `@tailwindcss/vite`, `vite`, `wrangler`, `vitest`, `@playwright/test`).
 - [ ] **Step 2:** Verify `cargo test --workspace` and `npm run typecheck` execute cleanly.
 - [ ] **Step 3:** Commit initial scaffold.
 

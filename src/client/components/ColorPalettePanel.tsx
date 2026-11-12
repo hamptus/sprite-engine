@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { type FC, useEffect, useMemo, useRef, useState } from 'hono/jsx/dom';
 import {
   ArrowLeftRight,
   Download,
@@ -6,7 +6,7 @@ import {
   Sparkles,
   Trash2,
   Upload,
-} from 'lucide-react';
+} from './icons';
 import {
   getColorHarmonies,
   getShadingRamp,
@@ -29,15 +29,15 @@ interface ColorPalettePanelProps {
   onSwapColors: () => void;
 }
 
-export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
+export const ColorPalettePanel: FC<ColorPalettePanelProps> = ({
   session,
   revision,
   settings,
   onUpdateSettings,
   onSwapColors,
 }) => {
-  const svCanvasRef = useRef<HTMLCanvasElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const svCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const hsva = useMemo(() => hexToHsva(settings.primary), [settings.primary]);
   const [hueDraft, setHueDraft] = useState(hsva.h);
@@ -51,7 +51,6 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
     }
   }, [settings.primary, hsva.h, hsva.s]);
 
-  // Draw Saturation-Value 2D picker square
   useEffect(() => {
     const canvas = svCanvasRef.current;
     if (!canvas) return;
@@ -85,8 +84,25 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
     ctx.stroke();
   }, [hueDraft, hsva.s, hsva.v]);
 
-  const pickSvFromEvent = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect();
+  useEffect(() => {
+    const el = fileInputRef.current;
+    if (!el) return;
+    const onFileChange = async () => {
+      const file = el.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const lower = file.name.toLowerCase();
+      const fmt = lower.endsWith('.pal') ? 'pal' : lower.endsWith('.hex') ? 'hex' : 'gpl';
+      session.importPaletteText(text, fmt);
+      el.value = '';
+    };
+    el.addEventListener('change', onFileChange);
+    return () => el.removeEventListener('change', onFileChange);
+  }, [session]);
+
+  const pickSvFromEvent = (e: PointerEvent) => {
+    const target = e.currentTarget as HTMLCanvasElement;
+    const rect = target.getBoundingClientRect();
     const s = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
     const v = Math.max(0, Math.min(1, 1 - (e.clientY - rect.top) / rect.height));
     const nextHex = hsvaToHex(hueDraft, s, v, hsva.a);
@@ -112,33 +128,24 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
   const paletteColors = session.state.palette.colors;
   void revision;
 
-  const handleImportPaletteFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    const text = await file.text();
-    const lower = file.name.toLowerCase();
-    const fmt = lower.endsWith('.pal') ? 'pal' : lower.endsWith('.hex') ? 'hex' : 'gpl';
-    session.importPaletteText(text, fmt);
-    e.target.value = '';
-  };
-
   return (
     <section className="flex flex-col border-b border-zinc-800 p-2.5 gap-2.5 shrink-0">
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
           Color Studio
         </span>
-        <span className="text-[10px] font-mono text-zinc-500">{session.state.colorMode.toUpperCase()}</span>
+        <span className="text-[10px] font-mono text-zinc-500">
+          {session.state.colorMode.toUpperCase()}
+        </span>
       </div>
 
-      {/* 2D Saturation / Value Square */}
       <canvas
         ref={svCanvasRef}
         width={232}
         height={112}
         data-testid="sv-color-picker"
         onPointerDown={(e) => {
-          e.currentTarget.setPointerCapture(e.pointerId);
+          (e.currentTarget as HTMLCanvasElement).setPointerCapture(e.pointerId);
           pickSvFromEvent(e);
         }}
         onPointerMove={(e) => {
@@ -147,7 +154,6 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
         className="w-full h-28 rounded-md border border-zinc-700/80 cursor-crosshair block"
       />
 
-      {/* Hue + Alpha Sliders */}
       <div className="flex flex-col gap-1.5">
         <input
           type="range"
@@ -156,21 +162,20 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
           max={360}
           value={Math.round(hueDraft)}
           onChange={(e) => {
-            const h = Number(e.target.value);
+            const h = Number((e.currentTarget as HTMLInputElement).value);
             setHueDraft(h);
             onUpdateSettings({
               primary: hsvaToHex(h, Math.max(0.05, hsva.s), Math.max(0.05, hsva.v), hsva.a),
             });
           }}
           className="w-full h-2.5 rounded-lg appearance-none cursor-pointer"
-          style={{
-            background:
-              'linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)',
-          }}
+          style="background: linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)"
         />
 
         <div className="flex items-center gap-2">
-          <span className="text-[10px] font-mono text-zinc-500 w-7">A:{Math.round(hsva.a * 255)}</span>
+          <span className="text-[10px] font-mono text-zinc-500 w-7">
+            A:{Math.round(hsva.a * 255)}
+          </span>
           <input
             type="range"
             aria-label="Alpha"
@@ -178,7 +183,7 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
             max={255}
             value={Math.round(hsva.a * 255)}
             onChange={(e) => {
-              const a = Number(e.target.value) / 255;
+              const a = Number((e.currentTarget as HTMLInputElement).value) / 255;
               onUpdateSettings({ primary: hsvaToHex(hueDraft, hsva.s, hsva.v, a) });
             }}
             className="flex-1 h-2 accent-indigo-500 cursor-pointer"
@@ -186,7 +191,6 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
         </div>
       </div>
 
-      {/* Primary / Secondary Swatches + Hex Input */}
       <div className="flex items-center gap-1.5">
         <button
           type="button"
@@ -213,7 +217,7 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
           type="text"
           data-testid="primary-hex-input"
           value={hexInput}
-          onChange={(e) => setHexInput(e.target.value)}
+          onChange={(e) => setHexInput((e.currentTarget as HTMLInputElement).value)}
           onBlur={() => {
             const norm = normalizeHex8(hexInput, settings.primary);
             setHexInput(norm);
@@ -221,7 +225,8 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
-              const norm = normalizeHex8(hexInput, settings.primary);
+              const currentVal = (e.currentTarget as HTMLInputElement).value;
+              const norm = normalizeHex8(currentVal, settings.primary);
               setHexInput(norm);
               onUpdateSettings({ primary: norm });
             }
@@ -239,7 +244,6 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
         </button>
       </div>
 
-      {/* Automatic Pixel-Art Shading Ramp + Harmonies */}
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between">
           <span className="text-[10px] text-zinc-400">Hue-Shifted Shading Ramp</span>
@@ -295,17 +299,17 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
         </div>
       </div>
 
-      {/* Palette Preset & Toolbar */}
       <div className="flex flex-col gap-1.5 pt-1 border-t border-zinc-800/80">
         <div className="flex items-center justify-between gap-1">
           <select
             aria-label="Palette Preset"
             data-testid="palette-preset-select"
-            defaultValue=""
+            value=""
             onChange={(e) => {
-              if (e.target.value) {
-                session.loadPalettePreset(e.target.value);
-                e.target.value = '';
+              const sel = e.currentTarget as HTMLSelectElement;
+              if (sel.value) {
+                session.loadPalettePreset(sel.value);
+                sel.value = '';
               }
             }}
             className="flex-1 min-w-0 bg-zinc-950 border border-zinc-800 rounded px-1.5 py-1 text-[11px] text-zinc-200"
@@ -376,12 +380,10 @@ export const ColorPalettePanel: React.FC<ColorPalettePanelProps> = ({
             ref={fileInputRef}
             type="file"
             accept=".gpl,.pal,.hex,.txt"
-            onChange={handleImportPaletteFile}
             className="hidden"
           />
         </div>
 
-        {/* Swatch Grid (Left=Primary, Right=Secondary, Shift+Click=Generate Gradient Ramp) */}
         <div className="grid grid-cols-8 gap-1 max-h-32 overflow-y-auto pr-0.5">
           {paletteColors.map((hex, idx) => {
             const isPrimary = hex.toUpperCase() === settings.primary.toUpperCase();

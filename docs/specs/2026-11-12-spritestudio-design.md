@@ -2,7 +2,7 @@
 
 ## 1. Intent & Goals
 
-**SpriteStudio** is a production-grade, browser-native pixel art and 2D sprite animation IDE built in **Rust** and **WebAssembly**, styled with a modern high-DPI dark studio interface (**React 19 + TailwindCSS v4**), capable of running **100% offline** in the browser via Service Worker + IndexedDB, and hosted on **Cloudflare Workers** powered by **Hono**.
+**SpriteStudio** is a production-grade, browser-native pixel art and 2D sprite animation IDE built in **Rust** and **WebAssembly**, styled with a modern high-DPI dark studio interface (**Hono JSX DOM (`hono/jsx/dom`) + TailwindCSS v4**), capable of running **100% offline** in the browser via Service Worker + IndexedDB, and hosted on **Cloudflare Workers** powered by **Hono**.
 
 ### Primary Goals
 1. **Aseprite Feature Parity in Rust + WASM**: Implement all core pixel-art workflows in pure Rust compiled to WebAssembly (`wasm32-unknown-unknown`), including layers/groups/tilemaps, 19 blend modes, linked cels, animation timeline & frame tags, onion skinning, pixel-perfect freehand drawing, shading ink, Bayer dithering gradients, symmetry & 3x3 tiled mode, marquee/lasso/wand selections, RotSprite pixel-art rotation, color adjustments & pixel outline FX, unlimited undo/redo, sprite sheet packing + JSON metadata, animated GIF/PNG/SVG codecs, and native `.ase`/`.aseprite` binary file import & export.
@@ -24,7 +24,7 @@
 │                        Browser Client (Offline PWA)                     │
 │                                                                         │
 │  ┌───────────────────────────┐    ┌──────────────────────────────────┐  │
-│  │ React 19 + TailwindCSS v4 │    │ High-FPS HTML5 <canvas> Viewport │  │
+│  │ Hono JSX DOM + Tailwind v4│    │ High-FPS HTML5 <canvas> Viewport │  │
 │  │  • Studio Chrome & Menus  │    │  • Coalesced Pointer Input       │  │
 │  │  • Timeline & Cel Matrix  │    │  • Checkerboard, Grids, Guides   │  │
 │  │  • Color Wheel & Palettes │    │  • Marching Ants & Gizmos        │  │
@@ -129,9 +129,9 @@
 ## 4. Web UI, Offline PWA & Cloudflare Worker
 
 ### 4.1 Modern Studio UI (`src/client/`)
-- **Framework**: React 19 + TypeScript + TailwindCSS v4 + Lucide icons.
+- **Framework**: Hono JSX DOM (`hono/jsx/dom`) + TypeScript + TailwindCSS v4 + custom zero-dependency SVG icons (`src/client/components/icons.tsx`).
 - **State & Rendering Split**:
-  - `EngineController` wraps `WasmSpriteEngine`, maintaining an event emitter for UI metadata (layers, frames, tags, active tool, undo history, palette) while exposing direct `Uint8ClampedArray` frame composites to `<canvas>` elements with zero React state serialization of pixel buffers.
+  - `SpriteTabSession` wraps `WasmSpriteEngine`, maintaining a subscriber emitter for UI metadata (layers, frames, tags, active tool, undo history, palette) while exposing direct `Uint8ClampedArray` frame composites to `<canvas>` elements with zero UI state serialization of pixel buffers.
   - **Keyboard Shortcuts**: Full Aseprite muscle-memory bindings (`B` Pencil, `E` Eraser, `G` Bucket, `I`/`Alt` Eyedropper, `M` Marquee, `W` Wand, `Q` Lasso, `L` Line, `U` Rect, `C` Ellipse, `V` Move, `H`/`Space` Hand, `Z` Zoom, `X` Swap Colors, `[`/`]` Brush Size, `1`..`9` Palette Slots, `,`/`.` Prev/Next Frame, `Alt+N` New Frame, `Enter` Play/Pause, `F` Onion Skin, `Shift+O` Outline FX, `Cmd/Ctrl+Z` Undo, `Cmd/Ctrl+Shift+Z` Redo, `Cmd/Ctrl+K` Command Palette, `Tab` Zen Mode, `?` Shortcuts).
 
 ### 4.2 Offline Persistence & PWA

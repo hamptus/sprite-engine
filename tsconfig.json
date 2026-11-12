@@ -5,6 +5,7 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
+    "jsxImportSource": "hono/jsx/dom",
     "strict": true,
     "noUnusedLocals": true,
     "noUnusedParameters": true,

@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Maximize2, Minus, Plus, SunMoon } from 'lucide-react';
+import { type FC, useCallback, useEffect, useRef, useState } from 'hono/jsx/dom';
+import { Maximize2, Minus, Plus, SunMoon } from './icons';
 import type { SpriteTabSession, ToolSettings } from '../wasm/engineClient';
 
 interface CanvasViewportProps {
@@ -17,7 +17,7 @@ interface CanvasViewportProps {
   onPickColor: (hex: string, secondary: boolean) => void;
 }
 
-export const CanvasViewport: React.FC<CanvasViewportProps> = ({
+export const CanvasViewport: FC<CanvasViewportProps> = ({
   session,
   revision,
   settings,
@@ -31,8 +31,8 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
   onToggleCheckerboard,
   onPickColor,
 }) => {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const offscreenCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
   const [hoverPixel, setHoverPixel] = useState<{ x: number; y: number } | null>(null);
@@ -50,7 +50,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
 
   const { state } = session;
 
-  // Marching ants animation ticker (only runs while selection is active)
   useEffect(() => {
     if (!state.selection.active) {
       return;
@@ -61,7 +60,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     return () => window.clearInterval(id);
   }, [state.selection.active]);
 
-  // Spacebar hold for temporary Hand pan
   useEffect(() => {
     const onDown = (e: KeyboardEvent) => {
       if (
@@ -106,7 +104,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     [getSpriteOriginCss, zoom]
   );
 
-  // Render canvas at crisp devicePixelRatio
   const drawViewport = useCallback(() => {
     const canvas = canvasRef.current;
     const container = containerRef.current;
@@ -131,7 +128,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     ctx.scale(dpr, dpr);
     ctx.imageSmoothingEnabled = false;
 
-    // Studio backdrop
     ctx.fillStyle = '#0c0c0f';
     ctx.fillRect(0, 0, cssW, cssH);
 
@@ -139,7 +135,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const spriteCssW = state.width * zoom;
     const spriteCssH = state.height * zoom;
 
-    // Prepare offscreen sprite bitmap
     if (!offscreenCanvasRef.current) {
       offscreenCanvasRef.current = document.createElement('canvas');
     }
@@ -157,7 +152,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       offCtx.putImageData(imgData, 0, 0);
     }
 
-    // Checkerboard background inside primary sprite bounds
     const checkTile = Math.max(4, Math.min(16, Math.round(zoom)));
     const c1 = checkerboard === 'dark' ? '#18181b' : '#e4e4e7';
     const c2 = checkerboard === 'dark' ? '#27272a' : '#cbd5e1';
@@ -177,7 +171,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
     ctx.restore();
 
-    // Seamless Tiled Mode 3x3 surrounding ghost copies
     if (state.tiledMode !== 'none') {
       const txList =
         state.tiledMode === 'x' || state.tiledMode === 'both' ? [-1, 0, 1] : [0];
@@ -200,11 +193,9 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Blit crisp active sprite
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(off, originX, originY, spriteCssW, spriteCssH);
 
-    // Pixel Grid (at zoom >= 8)
     if (state.grid.pixelGridVisible && zoom >= 8) {
       ctx.save();
       ctx.strokeStyle =
@@ -225,7 +216,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Tile Grid
     if (state.grid.tileGridVisible) {
       const gw = Math.max(1, state.grid.gridWidth);
       const gh = Math.max(1, state.grid.gridHeight);
@@ -249,7 +239,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Symmetry Axes
     if (state.symmetry.horizontal || state.symmetry.vertical || state.symmetry.diagonal) {
       ctx.save();
       ctx.strokeStyle = '#22d3ee';
@@ -278,7 +267,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Slices & 9-Slice Guides
     for (const slice of state.slices) {
       const sx = originX + slice.x * zoom;
       const sy = originY + slice.y * zoom;
@@ -303,7 +291,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Selection Marching Ants
     if (state.selection.active && state.selection.segments.length > 0) {
       ctx.save();
       ctx.lineWidth = 1.25;
@@ -322,7 +309,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Floating Selection Gizmo Box
     if (state.floating) {
       const fl = state.floating;
       const fx = originX + fl.x * zoom;
@@ -337,12 +323,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
       ctx.restore();
     }
 
-    // Outer Canvas Frame Border
     ctx.strokeStyle = '#3f3f46';
     ctx.lineWidth = 1;
     ctx.strokeRect(originX - 0.5, originY - 0.5, spriteCssW + 1, spriteCssH + 1);
 
-    // Brush Hover Footprint Preview
     if (
       hoverPixel &&
       hoverPixel.x >= 0 &&
@@ -400,10 +384,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     return () => ro.disconnect();
   }, [drawViewport]);
 
-  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
+  const handlePointerDown = (e: PointerEvent) => {
+    const target = e.currentTarget as HTMLCanvasElement;
+    target.setPointerCapture(e.pointerId);
 
-    // Middle mouse, Spacebar, or Hand tool => Pan
     if (e.button === 1 || spacePressed || settings.tool === 'hand') {
       isPanningRef.current = true;
       panOriginRef.current = {
@@ -418,7 +402,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     const { x, y } = clientToSpriteCoords(e.clientX, e.clientY);
     const useSecondary = e.button === 2;
 
-    // Alt+Click or Eyedropper => Quick Color Sample
     if (e.altKey || settings.tool === 'eyedropper') {
       const hex = session.sampleColor(x, y, settings.eyedropperMerged);
       onPickColor(hex, useSecondary);
@@ -429,7 +412,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     session.pointerDown(x, y, { ...settings, useSecondary }, e.shiftKey);
   };
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerMove = (e: PointerEvent) => {
     if (isPanningRef.current) {
       const dx = e.clientX - panOriginRef.current.clientX;
       const dy = e.clientY - panOriginRef.current.clientY;
@@ -448,9 +431,10 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
   };
 
-  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+  const handlePointerUp = (e: PointerEvent) => {
+    const target = e.currentTarget as HTMLCanvasElement;
+    if (target.hasPointerCapture(e.pointerId)) {
+      target.releasePointerCapture(e.pointerId);
     }
     if (isPanningRef.current) {
       isPanningRef.current = false;
@@ -462,7 +446,7 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
     }
   };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+  const handleWheel = (e: WheelEvent) => {
     e.preventDefault();
     const el = canvasRef.current;
     if (!el) return;
@@ -509,7 +493,6 @@ export const CanvasViewport: React.FC<CanvasViewportProps> = ({
         }`}
       />
 
-      {/* Bottom Floating Viewport HUD */}
       <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between pointer-events-none">
         <div className="pointer-events-auto flex items-center gap-2.5 px-2.5 py-1 rounded-full bg-zinc-900/90 backdrop-blur-md border border-zinc-800 text-[11px] font-mono text-zinc-300 shadow-lg">
           <span data-testid="canvas-dimensions-readout" className="text-zinc-200 font-semibold">

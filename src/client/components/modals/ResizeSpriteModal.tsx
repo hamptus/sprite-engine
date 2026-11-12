@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X } from 'lucide-react';
+import { type FC, useState } from 'hono/jsx/dom';
+import { X } from '../icons';
 import type { SpriteTabSession } from '../../wasm/engineClient';
 
 interface ResizeSpriteModalProps {
@@ -7,15 +7,14 @@ interface ResizeSpriteModalProps {
   onClose: () => void;
 }
 
-export const ResizeSpriteModal: React.FC<ResizeSpriteModalProps> = ({ session, onClose }) => {
+export const ResizeSpriteModal: FC<ResizeSpriteModalProps> = ({ session, onClose }) => {
   const [mode, setMode] = useState<'sprite' | 'canvas'>('sprite');
   const [width, setWidth] = useState(session.state.width);
   const [height, setHeight] = useState(session.state.height);
   const [anchorX, setAnchorX] = useState<-1 | 0 | 1>(0);
   const [anchorY, setAnchorY] = useState<-1 | 0 | 1>(0);
 
-  const handleApply = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleApply = () => {
     const w = Math.max(1, Math.min(2048, Math.round(width)));
     const h = Math.max(1, Math.min(2048, Math.round(height)));
 
@@ -33,8 +32,17 @@ export const ResizeSpriteModal: React.FC<ResizeSpriteModalProps> = ({ session, o
 
   return (
     <div className="fixed inset-0 bg-black/70 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-      <form
-        onSubmit={handleApply}
+      <div
+        role="dialog"
+        aria-modal="true"
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key === 'Escape') {
+            onClose();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            handleApply();
+          }
+        }}
         className="w-full max-w-sm rounded-xl bg-zinc-900 border border-zinc-700 shadow-2xl overflow-hidden text-xs"
       >
         <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
@@ -98,7 +106,9 @@ export const ResizeSpriteModal: React.FC<ResizeSpriteModalProps> = ({ session, o
                 min={1}
                 max={2048}
                 value={width}
-                onChange={(e) => setWidth(Number(e.target.value) || 1)}
+                onChange={(e: Event) =>
+                  setWidth(Number((e.currentTarget as HTMLInputElement).value) || 1)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 font-mono text-zinc-100"
               />
             </label>
@@ -109,7 +119,9 @@ export const ResizeSpriteModal: React.FC<ResizeSpriteModalProps> = ({ session, o
                 min={1}
                 max={2048}
                 value={height}
-                onChange={(e) => setHeight(Number(e.target.value) || 1)}
+                onChange={(e: Event) =>
+                  setHeight(Number((e.currentTarget as HTMLInputElement).value) || 1)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 font-mono text-zinc-100"
               />
             </label>
@@ -150,13 +162,14 @@ export const ResizeSpriteModal: React.FC<ResizeSpriteModalProps> = ({ session, o
             Cancel
           </button>
           <button
-            type="submit"
+            type="button"
+            onClick={handleApply}
             className="px-3.5 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
           >
             Apply Resize
           </button>
         </div>
-      </form>
+      </div>
     </div>
   );
 };

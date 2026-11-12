@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { X } from 'lucide-react';
+import { type FC, useEffect, useMemo, useState } from 'hono/jsx/dom';
+import { X } from '../icons';
 import type { FxRequest, SpriteTabSession } from '../../wasm/engineClient';
 import { hexToRgbHex6, normalizeHex8 } from '../../utils/colorUtils';
 
@@ -22,7 +22,7 @@ interface AdjustmentsModalProps {
   onClose: () => void;
 }
 
-export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
+export const AdjustmentsModal: FC<AdjustmentsModalProps> = ({
   session,
   initialTab,
   primaryColor,
@@ -183,7 +183,11 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 <input
                   type="color"
                   value={hexToRgbHex6(outlineColor)}
-                  onChange={(e) => setOutlineColor(`${e.target.value.toUpperCase()}FF`)}
+                  onChange={(e: Event) =>
+                    setOutlineColor(
+                      `${(e.currentTarget as HTMLInputElement).value.toUpperCase()}FF`
+                    )
+                  }
                   className="w-8 h-7 rounded bg-zinc-950 border border-zinc-700 cursor-pointer"
                 />
                 <span className="font-mono text-zinc-300">{normalizeHex8(outlineColor)}</span>
@@ -193,9 +197,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
               Neighborhood Matrix
               <select
                 value={outlineMatrix}
-                onChange={(e) =>
+                onChange={(e: Event) =>
                   setOutlineMatrix(
-                    e.target.value as
+                    (e.currentTarget as HTMLSelectElement).value as
                       | 'Cross4'
                       | 'Square8'
                       | 'Horizontal'
@@ -227,7 +231,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 min={-100}
                 max={100}
                 value={brightness}
-                onChange={(e) => setBrightness(Number(e.target.value))}
+                onChange={(e: Event) =>
+                  setBrightness(Number((e.currentTarget as HTMLInputElement).value))
+                }
                 className="accent-indigo-500"
               />
             </label>
@@ -241,7 +247,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 min={-100}
                 max={100}
                 value={contrast}
-                onChange={(e) => setContrast(Number(e.target.value))}
+                onChange={(e: Event) =>
+                  setContrast(Number((e.currentTarget as HTMLInputElement).value))
+                }
                 className="accent-indigo-500"
               />
             </label>
@@ -260,7 +268,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 min={-180}
                 max={180}
                 value={hueDelta}
-                onChange={(e) => setHueDelta(Number(e.target.value))}
+                onChange={(e: Event) =>
+                  setHueDelta(Number((e.currentTarget as HTMLInputElement).value))
+                }
                 className="accent-indigo-500"
               />
             </label>
@@ -274,7 +284,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 min={-100}
                 max={100}
                 value={satDelta}
-                onChange={(e) => setSatDelta(Number(e.target.value))}
+                onChange={(e: Event) =>
+                  setSatDelta(Number((e.currentTarget as HTMLInputElement).value))
+                }
                 className="accent-indigo-500"
               />
             </label>
@@ -288,7 +300,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 min={-100}
                 max={100}
                 value={valDelta}
-                onChange={(e) => setValDelta(Number(e.target.value))}
+                onChange={(e: Event) =>
+                  setValDelta(Number((e.currentTarget as HTMLInputElement).value))
+                }
                 className="accent-indigo-500"
               />
             </label>
@@ -307,7 +321,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
               max={3.5}
               step={0.05}
               value={gamma}
-              onChange={(e) => setGamma(Number(e.target.value))}
+              onChange={(e: Event) =>
+                setGamma(Number((e.currentTarget as HTMLInputElement).value))
+              }
               className="accent-indigo-500"
             />
           </label>
@@ -321,7 +337,11 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 <input
                   type="color"
                   value={hexToRgbHex6(replaceFrom)}
-                  onChange={(e) => setReplaceFrom(`${e.target.value.toUpperCase()}FF`)}
+                  onChange={(e: Event) =>
+                    setReplaceFrom(
+                      `${(e.currentTarget as HTMLInputElement).value.toUpperCase()}FF`
+                    )
+                  }
                   className="w-full h-8 rounded bg-zinc-950 border border-zinc-700"
                 />
               </label>
@@ -330,7 +350,11 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 <input
                   type="color"
                   value={hexToRgbHex6(replaceTo)}
-                  onChange={(e) => setReplaceTo(`${e.target.value.toUpperCase()}FF`)}
+                  onChange={(e: Event) =>
+                    setReplaceTo(
+                      `${(e.currentTarget as HTMLInputElement).value.toUpperCase()}FF`
+                    )
+                  }
                   className="w-full h-8 rounded bg-zinc-950 border border-zinc-700"
                 />
               </label>
@@ -345,7 +369,9 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
                 min={0}
                 max={255}
                 value={replaceTol}
-                onChange={(e) => setReplaceTol(Number(e.target.value))}
+                onChange={(e: Event) =>
+                  setReplaceTol(Number((e.currentTarget as HTMLInputElement).value))
+                }
                 className="accent-indigo-500"
               />
             </label>
@@ -357,8 +383,14 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
             3×3 Convolution Kernel
             <select
               value={convPreset}
-              onChange={(e) =>
-                setConvPreset(e.target.value as 'Blur' | 'Sharpen' | 'Emboss' | 'EdgeDetect')
+              onChange={(e: Event) =>
+                setConvPreset(
+                  (e.currentTarget as HTMLSelectElement).value as
+                    | 'Blur'
+                    | 'Sharpen'
+                    | 'Emboss'
+                    | 'EdgeDetect'
+                )
               }
               className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100"
             >
@@ -380,7 +412,11 @@ export const AdjustmentsModal: React.FC<AdjustmentsModalProps> = ({
           <span>Apply Scope</span>
           <select
             value={scope}
-            onChange={(e) => setScope(e.target.value as 'cel' | 'frame' | 'all_frames')}
+            onChange={(e: Event) =>
+              setScope(
+                (e.currentTarget as HTMLSelectElement).value as 'cel' | 'frame' | 'all_frames'
+              )
+            }
             className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-zinc-100"
           >
             <option value="cel">Active Cel Only</option>

@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Check, Copy, Download, X } from 'lucide-react';
+import { type FC, useEffect, useMemo, useState } from 'hono/jsx/dom';
+import { Check, Copy, Download, X } from '../icons';
 import type { SpriteTabSession, SpritesheetExportRequest } from '../../wasm/engineClient';
 import {
   bytesToObjectUrl,
@@ -15,7 +15,7 @@ interface ExportModalProps {
 
 type ExportTab = 'spritesheet' | 'aseprite' | 'gif' | 'png' | 'svg';
 
-export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) => {
+export const ExportModal: FC<ExportModalProps> = ({ session, onClose }) => {
   const [tab, setTab] = useState<ExportTab>('spritesheet');
   const [scale, setScale] = useState(2);
   const [copiedJson, setCopiedJson] = useState(false);
@@ -145,7 +145,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                 Pixel Scale Factor
                 <select
                   value={scale}
-                  onChange={(e) => setScale(Number(e.target.value))}
+                  onChange={(e: Event) =>
+                    setScale(Number((e.currentTarget as HTMLSelectElement).value))
+                  }
                   className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100"
                 >
                   {[1, 2, 4, 8, 16].map((s) => (
@@ -162,7 +164,10 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                 Animation Tag Filter
                 <select
                   value={tagId ?? ''}
-                  onChange={(e) => setTagId(e.target.value ? Number(e.target.value) : null)}
+                  onChange={(e: Event) => {
+                    const val = (e.currentTarget as HTMLSelectElement).value;
+                    setTagId(val ? Number(val) : null);
+                  }}
                   className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100"
                 >
                   <option value="">All Frames ({session.state.frames.length})</option>
@@ -182,8 +187,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                     Sheet Layout
                     <select
                       value={layout}
-                      onChange={(e) =>
-                        setLayout(e.target.value as SpritesheetExportRequest['layout'])
+                      onChange={(e: Event) =>
+                        setLayout(
+                          (e.currentTarget as HTMLSelectElement)
+                            .value as SpritesheetExportRequest['layout']
+                        )
                       }
                       className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100"
                     >
@@ -198,7 +206,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                     JSON Schema
                     <select
                       value={jsonFormat}
-                      onChange={(e) => setJsonFormat(e.target.value as 'Hash' | 'Array')}
+                      onChange={(e: Event) =>
+                        setJsonFormat(
+                          (e.currentTarget as HTMLSelectElement).value as 'Hash' | 'Array'
+                        )
+                      }
                       className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100"
                     >
                       <option value="Hash">Aseprite JSON Hash</option>
@@ -215,7 +227,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                       min={1}
                       max={64}
                       value={columnsOrRows}
-                      onChange={(e) => setColumnsOrRows(Math.max(1, Number(e.target.value) || 1))}
+                      onChange={(e: Event) =>
+                        setColumnsOrRows(
+                          Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 1)
+                        )
+                      }
                       className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
                     />
                   </label>
@@ -229,7 +245,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                       min={0}
                       max={32}
                       value={borderPadding}
-                      onChange={(e) => setBorderPadding(Math.max(0, Number(e.target.value) || 0))}
+                      onChange={(e: Event) =>
+                        setBorderPadding(
+                          Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
+                        )
+                      }
                       className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
                     />
                   </label>
@@ -240,7 +260,11 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                       min={0}
                       max={32}
                       value={shapePadding}
-                      onChange={(e) => setShapePadding(Math.max(0, Number(e.target.value) || 0))}
+                      onChange={(e: Event) =>
+                        setShapePadding(
+                          Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)
+                        )
+                      }
                       className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
                     />
                   </label>
@@ -251,7 +275,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                     <input
                       type="checkbox"
                       checked={trim}
-                      onChange={(e) => setTrim(e.target.checked)}
+                      onChange={(e: Event) =>
+                        setTrim((e.currentTarget as HTMLInputElement).checked)
+                      }
                     />
                     Trim Transparent Cels
                   </label>
@@ -259,7 +285,9 @@ export const ExportModal: React.FC<ExportModalProps> = ({ session, onClose }) =>
                     <input
                       type="checkbox"
                       checked={extrude}
-                      onChange={(e) => setExtrude(e.target.checked)}
+                      onChange={(e: Event) =>
+                        setExtrude((e.currentTarget as HTMLInputElement).checked)
+                      }
                     />
                     Extrude Edges (1px)
                   </label>

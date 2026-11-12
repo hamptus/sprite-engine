@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import { type FC, useEffect, useRef, useState } from 'hono/jsx/dom';
 import {
   ChevronDown,
   ChevronRight,
@@ -21,7 +21,7 @@ import {
   Trash2,
   Unlink,
   Unlock,
-} from 'lucide-react';
+} from './icons';
 import {
   ALL_BLEND_MODES,
   type BlendModeName,
@@ -36,7 +36,7 @@ interface TimelineDockProps {
   onTogglePlay: () => void;
 }
 
-export const TimelineDock: React.FC<TimelineDockProps> = ({
+export const TimelineDock: FC<TimelineDockProps> = ({
   session,
   revision,
   isPlaying,
@@ -44,7 +44,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
 }) => {
   void revision;
   const { state } = session;
-  const refInputRef = useRef<HTMLInputElement>(null);
+  const refInputRef = useRef<HTMLInputElement | null>(null);
 
   const [selectedFrameRange, setSelectedFrameRange] = useState<[number, number] | null>(null);
   const [showOnionPopover, setShowOnionPopover] = useState(false);
@@ -60,16 +60,21 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
   );
   const activeFrameObj = state.frames[state.activeFrame];
 
-  // Display layers top-to-bottom (highest stack index at top, like Aseprite/Photoshop)
   const displayLayers = [...state.layers].reverse();
 
-  const handleAddReferenceFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    const buf = new Uint8Array(await f.arrayBuffer());
-    session.addReferencePng(f.name.replace(/\.[^.]+$/, '') || 'Reference', buf);
-    e.target.value = '';
-  };
+  useEffect(() => {
+    const el = refInputRef.current;
+    if (!el) return;
+    const onFileChange = async () => {
+      const f = el.files?.[0];
+      if (!f) return;
+      const buf = new Uint8Array(await f.arrayBuffer());
+      session.addReferencePng(f.name.replace(/\.[^.]+$/, '') || 'Reference', buf);
+      el.value = '';
+    };
+    el.addEventListener('change', onFileChange);
+    return () => el.removeEventListener('change', onFileChange);
+  }, [session]);
 
   const handleCreateTag = () => {
     const [from, to] = selectedFrameRange ?? [0, Math.max(0, state.frames.length - 1)];
@@ -102,9 +107,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
       data-testid="timeline-dock"
       className="h-56 bg-zinc-950 border-t border-zinc-800/90 flex flex-col shrink-0 z-20 select-none"
     >
-      {/* Timeline Transport & Controls Header */}
       <div className="h-9 bg-zinc-900/95 border-b border-zinc-800 px-2.5 flex items-center justify-between gap-2 text-xs shrink-0">
-        {/* Left: Layer Actions + Active Layer Blend/Opacity */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
@@ -139,13 +142,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
           >
             <ImagePlus className="w-3.5 h-3.5" />
           </button>
-          <input
-            ref={refInputRef}
-            type="file"
-            accept="image/png"
-            onChange={handleAddReferenceFile}
-            className="hidden"
-          />
+          <input ref={refInputRef} type="file" accept="image/png" className="hidden" />
 
           {activeLayer && (
             <>
@@ -156,7 +153,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                 value={activeLayer.blendMode}
                 onChange={(e) =>
                   session.setLayerProps(activeLayer.id, {
-                    blendMode: e.target.value as BlendModeName,
+                    blendMode: (e.currentTarget as HTMLSelectElement).value as BlendModeName,
                   })
                 }
                 className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-[11px] text-zinc-200"
@@ -175,7 +172,9 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                   max={255}
                   value={activeLayer.opacity}
                   onChange={(e) =>
-                    session.setLayerProps(activeLayer.id, { opacity: Number(e.target.value) })
+                    session.setLayerProps(activeLayer.id, {
+                      opacity: Number((e.currentTarget as HTMLInputElement).value),
+                    })
                   }
                   className="w-14 accent-indigo-500"
                 />
@@ -220,7 +219,6 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
           )}
         </div>
 
-        {/* Center: Playback Transport & Frame Actions */}
         <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
@@ -300,7 +298,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                 onChange={(e) =>
                   session.setFrameDuration(
                     state.activeFrame,
-                    Math.max(10, Number(e.target.value) || 100)
+                    Math.max(10, Number((e.currentTarget as HTMLInputElement).value) || 100)
                   )
                 }
                 className="w-14 bg-zinc-950 border border-zinc-800 rounded px-1 py-0.5 text-right font-mono text-zinc-200"
@@ -310,7 +308,6 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
           )}
         </div>
 
-        {/* Right: Linked Cels, Tags & Onion Skinning */}
         <div className="flex items-center gap-1.5 shrink-0 relative">
           <button
             type="button"
@@ -374,7 +371,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                 type="text"
                 data-testid="new-tag-name-input"
                 value={tagName}
-                onChange={(e) => setTagName(e.target.value)}
+                onChange={(e) => setTagName((e.currentTarget as HTMLInputElement).value)}
                 placeholder="Tag name (e.g. Run)"
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 text-xs text-zinc-100"
               />
@@ -382,7 +379,12 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                 <select
                   value={tagDir}
                   onChange={(e) =>
-                    setTagDir(e.target.value as 'Forward' | 'Reverse' | 'PingPong')
+                    setTagDir(
+                      (e.currentTarget as HTMLSelectElement).value as
+                        | 'Forward'
+                        | 'Reverse'
+                        | 'PingPong'
+                    )
                   }
                   className="flex-1 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-1 text-xs text-zinc-200"
                 >
@@ -393,7 +395,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                 <input
                   type="color"
                   value={tagColor}
-                  onChange={(e) => setTagColor(e.target.value)}
+                  onChange={(e) => setTagColor((e.currentTarget as HTMLInputElement).value)}
                   className="w-8 h-7 rounded bg-zinc-950 border border-zinc-700 cursor-pointer"
                 />
               </div>
@@ -431,7 +433,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                     onChange={(e) =>
                       session.setOnionSkin(
                         state.onionSkin.enabled,
-                        Number(e.target.value) || 0,
+                        Number((e.currentTarget as HTMLInputElement).value) || 0,
                         state.onionSkin.nextFrames,
                         state.onionSkin.baseOpacity,
                         state.onionSkin.tintMode === 'RedBlue',
@@ -452,7 +454,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                       session.setOnionSkin(
                         state.onionSkin.enabled,
                         state.onionSkin.prevFrames,
-                        Number(e.target.value) || 0,
+                        Number((e.currentTarget as HTMLInputElement).value) || 0,
                         state.onionSkin.baseOpacity,
                         state.onionSkin.tintMode === 'RedBlue',
                         state.onionSkin.inFront
@@ -472,7 +474,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                       state.onionSkin.prevFrames,
                       state.onionSkin.nextFrames,
                       state.onionSkin.baseOpacity,
-                      e.target.checked,
+                      (e.currentTarget as HTMLInputElement).checked,
                       state.onionSkin.inFront
                     )
                   }
@@ -484,9 +486,7 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
         </div>
       </div>
 
-      {/* 2D Layer Tree × Frame Cel Matrix */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Left Layer Headers Column */}
         <div className="w-60 border-r border-zinc-800 flex flex-col shrink-0 bg-zinc-950">
           <div className="h-7 border-b border-zinc-800/80 px-2.5 flex items-center justify-between text-[10px] uppercase tracking-wider text-zinc-500 font-semibold shrink-0">
             <span>Layers ({state.layers.length})</span>
@@ -567,9 +567,11 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
 
                   {renamingLayerId === layer.id ? (
                     <input
-                      autoFocus
+                      autofocus
                       value={layerNameDraft}
-                      onChange={(e) => setLayerNameDraft(e.target.value)}
+                      onChange={(e) =>
+                        setLayerNameDraft((e.currentTarget as HTMLInputElement).value)
+                      }
                       onBlur={() => {
                         if (layerNameDraft.trim()) {
                           session.setLayerProps(layer.id, { name: layerNameDraft.trim() });
@@ -601,10 +603,8 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
           </div>
         </div>
 
-        {/* Right Frame Columns & Cel Matrix */}
         <div className="flex-1 min-w-0 overflow-auto bg-zinc-950">
           <div className="inline-block min-w-full">
-            {/* Frame Header + Tag Banners */}
             <div className="h-7 border-b border-zinc-800/80 flex items-center sticky top-0 bg-zinc-950 z-10">
               {state.frames.map((frame) => {
                 const isActive = frame.index === state.activeFrame;
@@ -654,7 +654,6 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
                 );
               })}
 
-              {/* Tag Legend Pills */}
               <div className="flex items-center gap-1 px-2">
                 {state.tags.map((tag) => (
                   <span
@@ -677,7 +676,6 @@ export const TimelineDock: React.FC<TimelineDockProps> = ({
               </div>
             </div>
 
-            {/* Cel Rows */}
             {displayLayers.map((layer) => (
               <div key={layer.id} className="h-7 border-b border-zinc-900 flex items-center">
                 {state.frames.map((frame) => {

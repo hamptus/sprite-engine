@@ -1,5 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Crop, Grid, History, Pause, Play, Plus, Trash2 } from 'lucide-react';
+import { type FC, useEffect, useRef, useState } from 'hono/jsx/dom';
+import { Crop, Grid, History, Pause, Play, Plus, Trash2 } from './icons';
 import type { SpriteTabSession, ToolSettings } from '../wasm/engineClient';
 
 interface MiniPreviewPanelProps {
@@ -9,13 +9,13 @@ interface MiniPreviewPanelProps {
   onUpdateSettings: (patch: Partial<ToolSettings>) => void;
 }
 
-export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
+export const MiniPreviewPanel: FC<MiniPreviewPanelProps> = ({
   session,
   revision,
   settings,
   onUpdateSettings,
 }) => {
-  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [playing, setPlaying] = useState(true);
   const [selectedTagId, setSelectedTagId] = useState<number | null>(null);
   const [previewSeqIdx, setPreviewSeqIdx] = useState(0);
@@ -38,7 +38,6 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
     return () => window.clearTimeout(timer);
   }, [playing, previewSeqIdx, sequence, state.frames]);
 
-  // Draw live preview frame
   useEffect(() => {
     const canvas = previewCanvasRef.current;
     if (!canvas) return;
@@ -56,7 +55,6 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-      {/* Live Mini Animation Preview */}
       <section className="p-2.5 border-b border-zinc-800 flex flex-col gap-2 shrink-0">
         <div className="flex items-center justify-between">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
@@ -67,7 +65,8 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
               aria-label="Preview Tag"
               value={selectedTagId ?? ''}
               onChange={(e) => {
-                setSelectedTagId(e.target.value ? Number(e.target.value) : null);
+                const val = (e.currentTarget as HTMLSelectElement).value;
+                setSelectedTagId(val ? Number(val) : null);
                 setPreviewSeqIdx(0);
               }}
               className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-[10px] text-zinc-300 max-w-28"
@@ -102,7 +101,6 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
         </div>
       </section>
 
-      {/* Inspector Tabs: History / Slices / Tileset */}
       <div className="flex border-b border-zinc-800 bg-zinc-950 text-[11px] shrink-0">
         <button
           type="button"
@@ -139,7 +137,6 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
         </button>
       </div>
 
-      {/* Tab Content */}
       <div className="flex-1 min-h-0 overflow-y-auto p-2 text-xs">
         {inspectorTab === 'history' && (
           <div className="flex flex-col gap-0.5">
@@ -180,7 +177,12 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
                     <input
                       type="text"
                       value={s.name}
-                      onChange={(e) => session.updateSlice({ ...s, name: e.target.value })}
+                      onChange={(e) =>
+                        session.updateSlice({
+                          ...s,
+                          name: (e.currentTarget as HTMLInputElement).value,
+                        })
+                      }
                       className="bg-zinc-950 border border-zinc-800 rounded px-1.5 py-0.5 text-[11px] text-zinc-100 flex-1 min-w-0"
                     />
                     <button
@@ -201,7 +203,7 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
                       onChange={(e) =>
                         session.updateSlice({
                           ...s,
-                          center: e.target.checked
+                          center: (e.currentTarget as HTMLInputElement).checked
                             ? [
                                 2,
                                 2,
@@ -265,9 +267,7 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
                       tileW={activeTileset.tileWidth}
                       tileH={activeTileset.tileHeight}
                       selected={settings.tileIndex === idx}
-                      onSelect={() =>
-                        onUpdateSettings({ tool: 'tile_paint', tileIndex: idx })
-                      }
+                      onSelect={() => onUpdateSettings({ tool: 'tile_paint', tileIndex: idx })}
                     />
                   ))}
                 </div>
@@ -280,7 +280,7 @@ export const MiniPreviewPanel: React.FC<MiniPreviewPanelProps> = ({
   );
 };
 
-const TileSwatch: React.FC<{
+const TileSwatch: FC<{
   session: SpriteTabSession;
   tilesetId: number;
   tileIndex: number;
@@ -289,7 +289,7 @@ const TileSwatch: React.FC<{
   selected: boolean;
   onSelect: () => void;
 }> = ({ session, tilesetId, tileIndex, tileW, tileH, selected, onSelect }) => {
-  const ref = useRef<HTMLCanvasElement>(null);
+  const ref = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
     const c = ref.current;
@@ -304,7 +304,7 @@ const TileSwatch: React.FC<{
       clamped.set(rgba);
       ctx.putImageData(new ImageData(clamped, tileW, tileH), 0, 0);
     } catch {
-      // Ignore empty tile 0 errors if any
+      // Ignore empty tile errors
     }
   }, [session, tileH, tileIndex, tileW, tilesetId]);
 
@@ -314,7 +314,9 @@ const TileSwatch: React.FC<{
       title={tileIndex === 0 ? 'Tile #0 (Empty Eraser)' : `Tile #${tileIndex}`}
       onClick={onSelect}
       className={`h-9 rounded border checkerboard-dark flex items-center justify-center p-1 relative ${
-        selected ? 'border-indigo-400 ring-1 ring-indigo-400' : 'border-zinc-800 hover:border-zinc-600'
+        selected
+          ? 'border-indigo-400 ring-1 ring-indigo-400'
+          : 'border-zinc-800 hover:border-zinc-600'
       }`}
     >
       <canvas ref={ref} className="w-full h-full object-contain pixelated" />

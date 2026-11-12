@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { type FC, Fragment, useEffect, useRef, useState } from 'hono/jsx/dom';
 import {
   Command,
   Download,
@@ -8,7 +8,7 @@ import {
   Wifi,
   WifiOff,
   X,
-} from 'lucide-react';
+} from './icons';
 import type { ColorModeId } from '../wasm/engineClient';
 
 export interface DocTabMeta {
@@ -44,7 +44,7 @@ interface TopMenuBarProps {
   onSetColorMode: (mode: ColorModeId) => void;
 }
 
-export const TopMenuBar: React.FC<TopMenuBarProps> = ({
+export const TopMenuBar: FC<TopMenuBarProps> = ({
   tabs,
   activeTabId,
   colorMode,
@@ -63,7 +63,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
   const [openMenu, setOpenMenu] = useState<string | null>(null);
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
   const [draftName, setDraftName] = useState('');
-  const barRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -247,7 +247,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
       ref={barRef}
       className="h-10 bg-zinc-950 border-b border-zinc-800/90 flex items-center justify-between px-2.5 gap-2 shrink-0 z-30"
     >
-      {/* Left: Brand + Native-feeling Menu Bar */}
       <div className="flex items-center gap-1 shrink-0">
         <div className="flex items-center gap-1.5 px-2 py-1 rounded-md bg-indigo-500/10 border border-indigo-500/25 mr-1">
           <Sparkles className="w-3.5 h-3.5 text-indigo-400" />
@@ -278,7 +277,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
             {openMenu === menuName && (
               <div className="absolute left-0 top-full mt-1 w-64 rounded-lg bg-zinc-900 border border-zinc-700/90 shadow-2xl py-1 z-50">
                 {items.map((item) => (
-                  <React.Fragment key={item.label}>
+                  <Fragment key={item.label}>
                     <button
                       type="button"
                       disabled={item.disabled}
@@ -296,7 +295,7 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
                       )}
                     </button>
                     {item.dividerAfter && <div className="my-1 border-t border-zinc-800" />}
-                  </React.Fragment>
+                  </Fragment>
                 ))}
               </div>
             )}
@@ -304,7 +303,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
         ))}
       </div>
 
-      {/* Center: Multi-Document Tab Strip */}
       <div className="flex items-center gap-1 overflow-x-auto min-w-0 flex-1 px-1">
         {tabs.map((tab) => {
           const active = tab.id === activeTabId;
@@ -325,9 +323,9 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
             >
               {editingTabId === tab.id ? (
                 <input
-                  autoFocus
+                  autofocus
                   value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
+                  onChange={(e) => setDraftName((e.currentTarget as HTMLInputElement).value)}
                   onBlur={() => commitRename(tab.id)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') commitRename(tab.id);
@@ -371,7 +369,6 @@ export const TopMenuBar: React.FC<TopMenuBarProps> = ({
         </button>
       </div>
 
-      {/* Right: Offline Status + Command Palette + Export */}
       <div className="flex items-center gap-1.5 shrink-0">
         <div
           data-testid="offline-status-badge"

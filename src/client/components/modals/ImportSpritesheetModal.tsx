@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { Upload, X } from 'lucide-react';
+import { type FC, useEffect, useRef, useState } from 'hono/jsx/dom';
+import { Upload, X } from '../icons';
 
 interface ImportSpritesheetModalProps {
   onClose: () => void;
@@ -17,7 +17,7 @@ interface ImportSpritesheetModalProps {
   }) => void;
 }
 
-export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
+export const ImportSpritesheetModal: FC<ImportSpritesheetModalProps> = ({
   onClose,
   onImport,
 }) => {
@@ -32,17 +32,27 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
   const [durationMs, setDurationMs] = useState(100);
   const [skipEmpty, setSkipEmpty] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const handleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0];
-    if (!f) return;
-    setName(f.name.replace(/\.[^.]+$/, '') || 'Imported Sheet');
-    setPngBytes(new Uint8Array(await f.arrayBuffer()));
-    setErrorMsg(null);
-  };
+  useEffect(() => {
+    const el = fileInputRef.current;
+    if (!el) return;
+    const onFileChange = async () => {
+      const f = el.files?.[0];
+      if (!f) return;
+      try {
+        setName(f.name.replace(/\.[^.]+$/, '') || 'Imported Sheet');
+        setPngBytes(new Uint8Array(await f.arrayBuffer()));
+        setErrorMsg(null);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err));
+      }
+    };
+    el.addEventListener('change', onFileChange);
+    return () => el.removeEventListener('change', onFileChange);
+  }, []);
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSubmit = () => {
     if (!pngBytes) {
       setErrorMsg('Please choose a PNG sprite sheet file first.');
       return;
@@ -67,8 +77,17 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
 
   return (
     <div className="fixed inset-0 bg-black/75 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-      <form
-        onSubmit={handleSubmit}
+      <div
+        role="dialog"
+        aria-modal="true"
+        onKeyDown={(e: KeyboardEvent) => {
+          if (e.key === 'Escape') {
+            onClose();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            handleSubmit();
+          }
+        }}
         className="w-full max-w-md rounded-xl bg-zinc-900 border border-zinc-700 shadow-2xl overflow-hidden text-xs"
       >
         <div className="px-4 py-3 border-b border-zinc-800 flex items-center justify-between">
@@ -85,8 +104,12 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
         <div className="p-4 flex flex-col gap-3">
           <label className="flex items-center justify-center gap-2 px-3 py-3 rounded-lg border border-dashed border-zinc-700 hover:border-indigo-500 bg-zinc-950 cursor-pointer text-zinc-300">
             <Upload className="w-4 h-4 text-indigo-400" />
-            <span>{pngBytes ? `${name}.png (${pngBytes.byteLength} bytes)` : 'Select PNG Sprite Sheet...'}</span>
-            <input type="file" accept="image/png" onChange={handleFile} className="hidden" />
+            <span>
+              {pngBytes
+                ? `${name}.png (${pngBytes.byteLength} bytes)`
+                : 'Select PNG Sprite Sheet...'}
+            </span>
+            <input ref={fileInputRef} type="file" accept="image/png" className="hidden" />
           </label>
 
           <div className="grid grid-cols-2 gap-2.5">
@@ -96,7 +119,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={1}
                 value={tileW}
-                onChange={(e) => setTileW(Number(e.target.value) || 1)}
+                onChange={(e: Event) =>
+                  setTileW(Number((e.currentTarget as HTMLInputElement).value) || 1)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
               />
             </label>
@@ -106,7 +131,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={1}
                 value={tileH}
-                onChange={(e) => setTileH(Number(e.target.value) || 1)}
+                onChange={(e: Event) =>
+                  setTileH(Number((e.currentTarget as HTMLInputElement).value) || 1)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
               />
             </label>
@@ -116,7 +143,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={0}
                 value={offsetX}
-                onChange={(e) => setOffsetX(Number(e.target.value) || 0)}
+                onChange={(e: Event) =>
+                  setOffsetX(Number((e.currentTarget as HTMLInputElement).value) || 0)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
               />
             </label>
@@ -126,7 +155,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={0}
                 value={offsetY}
-                onChange={(e) => setOffsetY(Number(e.target.value) || 0)}
+                onChange={(e: Event) =>
+                  setOffsetY(Number((e.currentTarget as HTMLInputElement).value) || 0)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
               />
             </label>
@@ -136,7 +167,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={0}
                 value={spacingX}
-                onChange={(e) => setSpacingX(Number(e.target.value) || 0)}
+                onChange={(e: Event) =>
+                  setSpacingX(Number((e.currentTarget as HTMLInputElement).value) || 0)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
               />
             </label>
@@ -146,7 +179,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={0}
                 value={spacingY}
-                onChange={(e) => setSpacingY(Number(e.target.value) || 0)}
+                onChange={(e: Event) =>
+                  setSpacingY(Number((e.currentTarget as HTMLInputElement).value) || 0)
+                }
                 className="bg-zinc-950 border border-zinc-700 rounded px-2 py-1 font-mono text-zinc-100"
               />
             </label>
@@ -157,7 +192,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
               <input
                 type="checkbox"
                 checked={skipEmpty}
-                onChange={(e) => setSkipEmpty(e.target.checked)}
+                onChange={(e: Event) =>
+                  setSkipEmpty((e.currentTarget as HTMLInputElement).checked)
+                }
               />
               Skip Transparent Cells
             </label>
@@ -167,7 +204,9 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
                 type="number"
                 min={10}
                 value={durationMs}
-                onChange={(e) => setDurationMs(Number(e.target.value) || 100)}
+                onChange={(e: Event) =>
+                  setDurationMs(Number((e.currentTarget as HTMLInputElement).value) || 100)
+                }
                 className="w-16 bg-zinc-950 border border-zinc-700 rounded px-1.5 py-0.5 font-mono text-zinc-100"
               />
             </label>
@@ -189,13 +228,14 @@ export const ImportSpritesheetModal: React.FC<ImportSpritesheetModalProps> = ({
             Cancel
           </button>
           <button
-            type="submit"
+            type="button"
+            onClick={handleSubmit}
             className="px-3.5 py-1.5 rounded bg-indigo-600 hover:bg-indigo-500 text-white font-medium"
           >
             Slice into Frames
           </button>
         </div>
-      </form>
+      </div>
     </div>
   );
 };

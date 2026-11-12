@@ -17,18 +17,12 @@
     "test:e2e": "playwright test"
   },
   "dependencies": {
-    "hono": "^4.7.0",
-    "lucide-react": "^0.475.0",
-    "react": "^19.0.0",
-    "react-dom": "^19.0.0"
+    "hono": "^4.7.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.51.0",
     "@tailwindcss/vite": "^4.0.0",
     "@types/node": "^26.6.6",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.3.4",
     "fake-indexeddb": "^6.0.0",
     "jsdom": "^26.0.0",
     "tailwindcss": "^4.0.0",

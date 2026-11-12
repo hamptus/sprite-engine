@@ -1,5 +1,4 @@
-import React, { useEffect, useState } from 'react';
-import { createRoot } from 'react-dom/client';
+import { type FC, render, useEffect, useState } from 'hono/jsx/dom';
 import { App } from './App';
 import './styles.css';
 
@@ -25,7 +24,7 @@ function collectLoadedBundleUrls(): string[] {
   return Array.from(urls);
 }
 
-const RootBootstrap: React.FC = () => {
+const RootBootstrap: FC = () => {
   const [swReady, setSwReady] = useState(false);
 
   useEffect(() => {
@@ -48,7 +47,6 @@ const RootBootstrap: React.FC = () => {
         const reg = await navigator.serviceWorker.ready;
         const activeWorker = reg.active ?? navigator.serviceWorker.controller;
         if (activeWorker) {
-          // Small delay so WASM binary fetch entry is present in performance.getEntriesByType('resource')
           window.setTimeout(() => {
             if (cancelled) return;
             const urls = collectLoadedBundleUrls();
@@ -78,8 +76,4 @@ if (!rootEl) {
   throw new Error('Root element #root not found in document');
 }
 
-createRoot(rootEl).render(
-  <React.StrictMode>
-    <RootBootstrap />
-  </React.StrictMode>
-);
+render(<RootBootstrap />, rootEl);

@@ -14,7 +14,7 @@ SpriteStudio ports Aseprite's pixel-art editing, animation, and export capabilit
   - Binary codecs: genuine `.ase`/`.aseprite` v1.3 reader/writer, compressed `.spritestudio` project format, PNG, Sprite Sheet Atlas + Aseprite Hash/Array JSON, Sprite Sheet Grid importer, Animated GIF encoder/decoder, and RLE Crisp SVG exporter.
 - **`crates/sprite-wasm`** — `wasm-bindgen` interactive session bridge (`WasmSpriteEngine`).
 - **`src/worker/index.ts`** — Hono application on Cloudflare Workers Static Assets (`ASSETS` binding) with security headers, `application/wasm` MIME enforcement, and structured observability logging.
-- **`src/client/`** — React 19 + TailwindCSS v4 Studio UI, IndexedDB auto-save (`WorkspaceDatabase`), and offline-first PWA Service Worker (`public/sw.js`).
+- **`src/client/`** — Pure Hono JSX DOM (`hono/jsx/dom`) + TailwindCSS v4 Studio UI (zero React), IndexedDB auto-save (`WorkspaceDatabase`), and offline-first PWA Service Worker (`public/sw.js`).
 
 ## Quick Start
 
