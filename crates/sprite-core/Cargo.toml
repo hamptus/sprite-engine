@@ -9,6 +9,7 @@ description = "Pure-Rust pixel art, animation, PixelFX, and .aseprite/PNG/GIF/SV
 [dependencies]
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
+base64 = "0.22"
 thiserror = "2.0"
 flate2 = "1.0"
 png = "0.17"

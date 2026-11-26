@@ -8,7 +8,51 @@ use serde::{Deserialize, Serialize};
 pub struct CanvasBuffer {
     width: u32,
     height: u32,
+    #[serde(with = "pixel_bytes")]
     pixels: Vec<u8>,
+}
+
+/// Serializes pixel bytes as one base64 string. A JSON array of numbers takes about 3.6 bytes per
+/// pixel byte, so a sprite at the 32 MB pixel cap would save to a project the 64 MiB load limit
+/// refuses; base64 takes 4 bytes per 3. Arrays of numbers from older projects still load.
+mod pixel_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{de, Deserializer, Serializer};
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        deserializer.deserialize_any(PixelBytesVisitor)
+    }
+
+    struct PixelBytesVisitor;
+
+    impl<'de> de::Visitor<'de> for PixelBytesVisitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a base64 string or an array of bytes")
+        }
+
+        fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+            STANDARD.decode(text).map_err(|e| E::custom(format!("invalid base64 pixel data: {e}")))
+        }
+
+        fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Vec<u8>, E> {
+            Ok(bytes.to_vec())
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+            while let Some(byte) = seq.next_element::<u8>()? {
+                out.push(byte);
+            }
+            Ok(out)
+        }
+    }
 }
 
 impl CanvasBuffer {

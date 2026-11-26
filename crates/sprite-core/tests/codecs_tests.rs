@@ -349,3 +349,70 @@ fn gif_output_stops_at_the_byte_limit() {
     assert!(matches!(err, SpriteError::LimitExceeded { what, .. } if what == LIMIT_EXPORT_BYTES), "{err:?}");
     assert_eq!(encode_gif_frames(&doc, &[0, 0, 0], 2, true, full.len() as u64).unwrap(), full);
 }
+
+#[test]
+fn project_at_the_pixel_cap_roundtrips() {
+    // 8 frames of 1024x1024 noise is the whole 32 MB cel budget. As JSON number arrays this
+    // passed the 64 MiB load limit, so a sprite that could be saved could not be loaded again.
+    let mut doc = Document::new("Big", 1024, 1024, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    for _ in 1..8 {
+        doc.add_frame(100).unwrap();
+    }
+    let mut seed: u32 = 7;
+    for frame in 0..8 {
+        let mut pixels = vec![0u8; 1024 * 1024 * 4];
+        for byte in pixels.iter_mut() {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *byte = (seed >> 16) as u8;
+        }
+        let image = CanvasBuffer::from_rgba_vec(1024, 1024, pixels).unwrap();
+        doc.set_cel_image(lid, frame, std::sync::Arc::new(image)).unwrap();
+    }
+    let bytes = save_project_bytes(&doc).expect("save project");
+    let loaded = load_project_bytes(&bytes).expect("load project");
+    assert_eq!(save_project_bytes(&loaded).unwrap(), bytes);
+    assert_eq!(loaded.composite_frame(7, false), doc.composite_frame(7, false));
+}
+
+#[test]
+fn project_with_pixel_arrays_from_older_saves_still_loads() {
+    let mut doc = Document::new("Legacy", 2, 2, ColorMode::Rgba).unwrap();
+    let lid = doc.active_layer_id;
+    doc.set_cel_pixel(lid, 0, 1, 1, Rgba::new(10, 20, 30, 255)).unwrap();
+    let saved = save_project_bytes(&doc).unwrap();
+    let header_len = b"SPST\x01".len();
+    let mut decoder = flate2::read::ZlibDecoder::new(&saved[header_len..]);
+    let mut json_str = String::new();
+    std::io::Read::read_to_string(&mut decoder, &mut json_str).unwrap();
+    assert!(!json_str.contains("\"pixels\":["), "pixels are saved as base64");
+
+    // Rewrite every base64 pixel string as the number array older saves used.
+    fn to_arrays(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map.iter_mut() {
+                    if key == "pixels" {
+                        if let serde_json::Value::String(text) = child {
+                            use base64::Engine as _;
+                            let bytes = base64::engine::general_purpose::STANDARD.decode(text.as_bytes()).unwrap();
+                            *child = serde_json::json!(bytes);
+                            continue;
+                        }
+                    }
+                    to_arrays(child);
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(to_arrays),
+            _ => {}
+        }
+    }
+    let mut json_val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    to_arrays(&mut json_val);
+    let legacy = serde_json::to_string(&json_val).unwrap();
+    assert!(legacy.contains("\"pixels\":["));
+    let mut enc = flate2::write::ZlibEncoder::new(b"SPST\x01".to_vec(), flate2::Compression::fast());
+    std::io::Write::write_all(&mut enc, legacy.as_bytes()).unwrap();
+    let loaded = load_project_bytes(&enc.finish().unwrap()).expect("load legacy project");
+    assert_eq!(loaded.composite_frame(0, false).get_pixel(1, 1), Rgba::new(10, 20, 30, 255));
+}

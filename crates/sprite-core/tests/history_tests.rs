@@ -481,7 +481,10 @@ fn project_format_is_unchanged_by_shared_buffers() {
     let json = serde_json::to_value(&doc).unwrap();
     let image = &json["layers"][0]["cels"][0]["data"]["Image"];
     assert_eq!(image["width"], 4);
-    assert_eq!(image["pixels"].as_array().map(Vec::len), Some(64));
+    // Pixels are one base64 string (older saves used a number array, which still loads).
+    let pixels = image["pixels"].as_str().expect("base64 pixels");
+    use base64::Engine as _;
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(pixels).unwrap().len(), 64);
     let loaded = load_project_bytes(&save_project_bytes(&doc).unwrap()).unwrap();
     assert_eq!(loaded, doc);
 }
