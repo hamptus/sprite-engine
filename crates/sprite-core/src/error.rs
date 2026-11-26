@@ -13,7 +13,10 @@ pub const MAX_LAYERS: usize = 256;
 pub const MAX_CEL_BYTES: u64 = 32 * 1024 * 1024;
 /// Largest width or height of a scratch or export buffer (sprite sheets, scaled exports, rotation
 /// padding). Sprite dimensions are capped separately by `MAX_CANVAS_DIM`.
-pub const MAX_BUFFER_DIM: u32 = 4096;
+pub const MAX_BUFFER_DIM: u32 = 2048;
+/// Default byte budget of undo history: cel data kept alive by older states beyond what the
+/// current document holds. See `HistoryStack::retained_bytes`.
+pub const MAX_HISTORY_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Names used in `SpriteError::LimitExceeded::what`.
 pub const LIMIT_FRAMES: &str = "frames";

@@ -59,7 +59,10 @@ fn decode_png_canvas_checked(
     let height = info.height;
     check(width, height)?;
 
-    let mut raw = vec![0u8; reader.output_buffer_size()];
+    // Reserve room for the RGBA result up front so expanding in place below never reallocates.
+    let rgba_len = (width as usize) * (height as usize) * 4;
+    let mut raw = Vec::with_capacity(reader.output_buffer_size().max(rgba_len));
+    raw.resize(reader.output_buffer_size(), 0u8);
     let out_info = reader
         .next_frame(&mut raw)
         .map_err(|e| png_err(format!("PNG decode error: {e}")))?;
@@ -67,31 +70,32 @@ fn decode_png_canvas_checked(
     reader
         .finish()
         .map_err(|e| png_err(format!("PNG truncated or corrupt after image data: {e}")))?;
-    let data = &raw[..out_info.buffer_size()];
 
+    // Expand to RGBA in place, walking backwards so each source pixel is read before its slot is
+    // overwritten. Only one pixel buffer is ever alive.
     let px_count = (width as usize) * (height as usize);
-    let mut rgba = Vec::with_capacity(px_count * 4);
-    match out_info.color_type {
-        png::ColorType::Rgba => {
-            rgba.extend_from_slice(&data[..px_count * 4]);
-        }
-        png::ColorType::Rgb => {
-            for c in data[..px_count * 3].chunks_exact(3) {
-                rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-        }
-        png::ColorType::GrayscaleAlpha => {
-            for c in data[..px_count * 2].chunks_exact(2) {
-                rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
-            }
-        }
-        png::ColorType::Grayscale => {
-            for &g in &data[..px_count] {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-        }
-        png::ColorType::Indexed => {
-            return Err(png_err("Unexpanded indexed PNG encountered"));
+    let channels = match out_info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        png::ColorType::Indexed => return Err(png_err("Unexpanded indexed PNG encountered")),
+    };
+    if out_info.buffer_size() < px_count * channels {
+        return Err(png_err("PNG image data shorter than its dimensions"));
+    }
+    let mut rgba = raw;
+    rgba.truncate(px_count * channels);
+    rgba.resize(px_count * 4, 0);
+    if channels != 4 {
+        for i in (0..px_count).rev() {
+            let src = i * channels;
+            let px = match channels {
+                3 => [rgba[src], rgba[src + 1], rgba[src + 2], 255],
+                2 => [rgba[src], rgba[src], rgba[src], rgba[src + 1]],
+                _ => [rgba[src], rgba[src], rgba[src], 255],
+            };
+            rgba[i * 4..i * 4 + 4].copy_from_slice(&px);
         }
     }
     CanvasBuffer::from_rgba_vec(width, height, rgba)

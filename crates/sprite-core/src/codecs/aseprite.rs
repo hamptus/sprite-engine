@@ -4,9 +4,10 @@ use crate::{
     color::Rgba,
     document::{
         Cel, CelData, CelExtra, ColorMode, ColorProfile, Document, ExternalFile, Frame, FrameTag,
-        GridConfig, Layer, LayerId, LayerKind, PlaybackDirection, RawChunk, Slice, SliceKey,
+        tile_grid_bytes, GridConfig, Layer, LayerId, LayerKind, PlaybackDirection, RawChunk, Slice,
+        SliceKey,
     },
-    error::{check_cel_bytes, check_frames, check_layers, validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, check_layers, validate_buffer_dimensions, validate_dimensions, SpriteError},
     palette::Palette,
     tilemap::{
         ExternalTilesetRef, TileGrid, TileRef, Tileset, ASE_TILE_FLIP_DIAG, ASE_TILE_FLIP_X,
@@ -905,7 +906,20 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                 continue;
             };
             let has_meta = cel.extra.is_some() || !cel.user_data.is_empty();
-            match &cel.data {
+            let linked_to = layer.cels.iter().any(|c| {
+                matches!(c.data, CelData::Linked { source_frame } if source_frame == frame_idx)
+            });
+            // An empty image cel that carries metadata or is a link target is written as a blank
+            // canvas-sized image, the same bytes a materialized blank cel produced before.
+            let blank;
+            let data = match &cel.data {
+                CelData::Empty if layer.kind == LayerKind::Image && (has_meta || linked_to) => {
+                    blank = CelData::Image(Arc::new(CanvasBuffer::new(doc.width(), doc.height())?));
+                    &blank
+                }
+                other => other,
+            };
+            match data {
                 CelData::Empty => continue,
                 CelData::Linked { source_frame } => {
                     let mut cw = BinWriter::with_capacity(20);
@@ -920,12 +934,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     fc.push(CHUNK_CEL, &cw.buf);
                 }
                 CelData::Image(buf) => {
-                    if buf.is_empty()
-                        && !has_meta
-                        && !layer.cels.iter().any(|c| {
-                            matches!(c.data, CelData::Linked { source_frame } if source_frame == frame_idx)
-                        })
-                    {
+                    if buf.is_empty() && !has_meta && !linked_to {
                         continue;
                     }
                     let compressed = zlib_compress(buf.raw_rgba())?;
@@ -1040,6 +1049,15 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     header.bytes(&frames_bytes);
 
     Ok(header.buf)
+}
+
+/// Bytes the decoder has counted for a cel's data, so a replaced cel can be subtracted.
+fn decoded_cel_bytes(data: &CelData) -> u64 {
+    match data {
+        CelData::Image(buf) => buf.raw_rgba().len() as u64,
+        CelData::Tilemap(grid) => tile_grid_bytes(grid.cols, grid.rows),
+        CelData::Empty | CelData::Linked { .. } => 0,
+    }
 }
 
 fn expand_pixels_to_rgba(
@@ -1537,13 +1555,12 @@ fn decode_impl(
                                 .find(|(_, ts)| ts.id == tileset_id)
                                 .map(|(_, ts)| (ts.tile_width, ts.tile_height))
                                 .unwrap_or((16, 16));
+                            let (cols, rows) = (width.div_ceil(tw.max(1)), height.div_ceil(th.max(1)));
+                            pixel_bytes = pixel_bytes
+                                .saturating_add(tile_grid_bytes(cols, rows) * num_frames as u64);
+                            check_cel_bytes(pixel_bytes)?;
                             (0..num_frames)
-                                .map(|_| {
-                                    Cel::with_tilemap(TileGrid::new(
-                                        width.div_ceil(tw),
-                                        height.div_ceil(th),
-                                    ))
-                                })
+                                .map(|_| Cel::with_tilemap(TileGrid::new(cols, rows)))
                                 .collect()
                         }
                         _ => Vec::new(),
@@ -1621,6 +1638,8 @@ fn decode_impl(
                                     layer.name
                                 ));
                             } else {
+                                pixel_bytes = pixel_bytes
+                                    .saturating_sub(decoded_cel_bytes(&layer.cels[frame_idx].data));
                                 layer.cels[frame_idx] = Cel {
                                     opacity: cel_opacity,
                                     z_index,
@@ -1641,11 +1660,12 @@ fn decode_impl(
                             if cw == 0 || ch == 0 {
                                 continue;
                             }
-                            validate_dimensions(cw, ch)?;
-                            if !matches!(layer.cels[frame_idx].data, CelData::Image(_)) {
-                                pixel_bytes = pixel_bytes.saturating_add(image_cel_bytes);
-                                check_cel_bytes(pixel_bytes)?;
-                            }
+                            // A cel may extend past the canvas; it is cropped onto a canvas-sized buffer.
+                            validate_buffer_dimensions(cw, ch)?;
+                            pixel_bytes = pixel_bytes
+                                .saturating_sub(decoded_cel_bytes(&layer.cels[frame_idx].data))
+                                .saturating_add(image_cel_bytes);
+                            check_cel_bytes(pixel_bytes)?;
                             let raw_pixels = if cel_type == 2 {
                                 zlib_decompress(rem, MAX_DECOMPRESSED_BYTES)?
                             } else {
@@ -1687,6 +1707,10 @@ fn decode_impl(
                             let cols = (cr.u16()? as u32).max(1);
                             let rows = (cr.u16()? as u32).max(1);
                             validate_dimensions(cols, rows)?;
+                            pixel_bytes = pixel_bytes
+                                .saturating_sub(decoded_cel_bytes(&layer.cels[frame_idx].data))
+                                .saturating_add(tile_grid_bytes(cols, rows));
+                            check_cel_bytes(pixel_bytes)?;
                             let bits_per_tile = cr.u16()?;
                             let mask_id = cr.u32()?;
                             let mask_x = cr.u32()?;
@@ -1718,7 +1742,7 @@ fn decode_impl(
                                 z_index,
                                 x: cel_x,
                                 y: cel_y,
-                                data: CelData::Tilemap(grid),
+                                data: CelData::Tilemap(Arc::new(grid)),
                                 extra: None,
                                 user_data: UserData::default(),
                             };
@@ -2032,23 +2056,7 @@ fn decode_impl(
         }
     }
 
-    // Materialize empty image cels into blank CanvasBuffers for consistent layer structure
-    let empty_image_cels = layers
-        .iter()
-        .filter(|l| l.kind == LayerKind::Image)
-        .flat_map(|l| l.cels.iter())
-        .filter(|c| matches!(c.data, CelData::Empty))
-        .count() as u64;
-    check_cel_bytes(pixel_bytes.saturating_add(empty_image_cels * image_cel_bytes))?;
-    for layer in &mut layers {
-        if layer.kind == LayerKind::Image {
-            for cel in &mut layer.cels {
-                if matches!(cel.data, CelData::Empty) {
-                    cel.data = CelData::Image(Arc::new(CanvasBuffer::new(width, height)?));
-                }
-            }
-        }
-    }
+    // Frames without a cel chunk stay `CelData::Empty` and hold no pixels.
 
     let palette = if palette_colors.is_empty() {
         Palette::default()

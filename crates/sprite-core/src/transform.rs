@@ -3,7 +3,7 @@ use crate::{
     canvas::CanvasBuffer,
     color::Rgba,
     document::{Document, LayerId},
-    error::SpriteError,
+    error::{SpriteError, MAX_BUFFER_DIM},
     selection::SelectionMask,
 };
 use serde::{Deserialize, Serialize};
@@ -30,7 +30,7 @@ fn similar(a: Rgba, b: Rgba) -> bool {
 fn scale2x_pass(src: &CanvasBuffer) -> CanvasBuffer {
     let w = src.width();
     let h = src.height();
-    let mut dst = CanvasBuffer::new((w * 2).min(4096), (h * 2).min(4096))
+    let mut dst = CanvasBuffer::new((w * 2).min(MAX_BUFFER_DIM), (h * 2).min(MAX_BUFFER_DIM))
         .unwrap_or_else(|_| src.clone());
     if dst.width() != w * 2 || dst.height() != h * 2 {
         return src.clone();
@@ -275,8 +275,8 @@ impl FloatingSelection {
     }
 
     pub fn rendered_buffer(&self) -> CanvasBuffer {
-        let sw = ((self.source.width() as f32 * self.scale_x).round() as u32).clamp(1, 4096);
-        let sh = ((self.source.height() as f32 * self.scale_y).round() as u32).clamp(1, 4096);
+        let sw = ((self.source.width() as f32 * self.scale_x).round() as u32).clamp(1, MAX_BUFFER_DIM);
+        let sh = ((self.source.height() as f32 * self.scale_y).round() as u32).clamp(1, MAX_BUFFER_DIM);
         let scaled = self
             .source
             .scale_nearest(sw, sh)
@@ -288,7 +288,7 @@ impl FloatingSelection {
         // Pad canvas slightly so rotated corners aren't clipped
         let diag = (((sw * sw + sh * sh) as f32).sqrt().ceil() as u32)
             .max(sw.max(sh))
-            .min(4096);
+            .min(MAX_BUFFER_DIM);
         let pad_x = ((diag - sw) / 2) as i32;
         let pad_y = ((diag - sh) / 2) as i32;
         let padded = scaled

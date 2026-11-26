@@ -45,34 +45,28 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
     let out_w = scaled_w as u16;
     let out_h = scaled_h as u16;
 
-    // Render all requested frames first and build a shared 255-color palette (+ index 0 reserved for transparency)
-    let mut rendered_frames: Vec<(CanvasBuffer, u16)> = Vec::with_capacity(seq.len());
-    for &f_idx in &seq {
-        let base = doc.composite_frame(f_idx, false);
-        let scaled = if scale > 1 {
-            base.scale_integer(scale)?
-        } else {
-            base
-        };
-        let delay_cs = ((doc.frames()[f_idx].duration_ms as u32).div_ceil(10)).clamp(1, 65535) as u16;
-        rendered_frames.push((scaled, delay_cs));
-    }
-
-    // Collect strided opaque samples across all frames (unconstrained by CanvasBuffer MAX_DIMENSION)
-    let total_frame_pixels = rendered_frames
-        .iter()
-        .map(|(b, _)| (b.width() as usize) * (b.height() as usize))
-        .sum::<usize>();
+    // Frames are rendered one at a time, twice: once to sample colors for the shared palette and
+    // once to encode, so memory holds a single unscaled frame instead of every scaled frame.
+    // Scaled pixel (x, y) is unscaled pixel (x / scale, y / scale), so neither pass allocates a
+    // scaled buffer, and the samples and output match encoding the scaled frames directly.
+    let (w, h, s) = (doc.width() as usize, doc.height() as usize, scale as usize);
+    let total_frame_pixels = seq.len() * (out_w as usize) * (out_h as usize);
     let sample_stride = (total_frame_pixels / 65_536).max(1);
     let mut sample_colors = Vec::with_capacity(total_frame_pixels.min(65_536));
     let mut px_counter = 0usize;
-    for (buf, _) in &rendered_frames {
-        for chunk in buf.raw_rgba().chunks_exact(4) {
-            if chunk[3] >= 128 {
-                if px_counter.is_multiple_of(sample_stride) {
-                    sample_colors.push(Rgba::new(chunk[0], chunk[1], chunk[2], 255));
+    for &f_idx in &seq {
+        let base = doc.composite_frame(f_idx, false);
+        let rgba = base.raw_rgba();
+        for sy in 0..h * s {
+            let row = (sy / s) * w;
+            for sx in 0..w * s {
+                let off = (row + sx / s) * 4;
+                if rgba[off + 3] >= 128 {
+                    if px_counter.is_multiple_of(sample_stride) {
+                        sample_colors.push(Rgba::new(rgba[off], rgba[off + 1], rgba[off + 2], 255));
+                    }
+                    px_counter += 1;
                 }
-                px_counter += 1;
             }
         }
     }
@@ -81,6 +75,7 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
     } else {
         Palette::quantize_from_rgba_samples("GIF", &sample_colors, 255)
     };
+    drop(sample_colors);
 
     // Global GIF palette: index 0 = transparent placeholder, indices 1..=N = quantized colors
     let mut global_rgb = vec![0u8, 0u8, 0u8];
@@ -98,21 +93,30 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
                 .map_err(|e| gif_err(format!("GIF repeat error: {e}")))?;
         }
 
-        for (buf, delay_cs) in &rendered_frames {
+        for &f_idx in &seq {
+            let base = doc.composite_frame(f_idx, false);
+            let base_indexed: Vec<u8> = base
+                .raw_rgba()
+                .chunks_exact(4)
+                .map(|chunk| {
+                    if chunk[3] < 128 {
+                        0u8
+                    } else {
+                        let idx = pal.nearest_color_index(Rgba::new(chunk[0], chunk[1], chunk[2], 255), None);
+                        (idx + 1).min(255) as u8
+                    }
+                })
+                .collect();
+            drop(base);
             let mut indexed = Vec::with_capacity((out_w as usize) * (out_h as usize));
-            for chunk in buf.raw_rgba().chunks_exact(4) {
-                if chunk[3] < 128 {
-                    indexed.push(0u8);
-                } else {
-                    let idx = pal.nearest_color_index(
-                        Rgba::new(chunk[0], chunk[1], chunk[2], 255),
-                        None,
-                    );
-                    indexed.push((idx + 1).min(255) as u8);
+            for sy in 0..h * s {
+                let row = &base_indexed[(sy / s) * w..(sy / s + 1) * w];
+                for sx in 0..w * s {
+                    indexed.push(row[sx / s]);
                 }
             }
             let mut frame = GifFrame::from_indexed_pixels(out_w, out_h, indexed, Some(0));
-            frame.delay = *delay_cs;
+            frame.delay = ((doc.frames()[f_idx].duration_ms as u32).div_ceil(10)).clamp(1, 65535) as u16;
             frame.dispose = DisposalMethod::Background;
             encoder
                 .write_frame(&frame)

@@ -1,12 +1,10 @@
-use crate::{canvas::CanvasBuffer, document::Document};
+use crate::document::Document;
+pub use crate::error::MAX_HISTORY_BYTES;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::Arc;
 
 /// Most undo steps a history keeps.
 pub const MAX_HISTORY_STEPS: usize = 100;
-/// Most pixel bytes a history may retain beyond what the current document already holds.
-pub const MAX_HISTORY_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HistoryEntryMeta {
@@ -42,11 +40,11 @@ impl Default for HistoryStack {
 
 impl HistoryStack {
     /// `max_entries` is the number of undo steps, clamped to `1..=MAX_HISTORY_STEPS`. `max_bytes` is
-    /// clamped to `MAX_HISTORY_BYTES`.
+    /// the retained byte budget; sessions use `MAX_HISTORY_BYTES` (the `Default`).
     pub fn new(max_entries: usize, max_bytes: u64) -> Self {
         Self {
             max_entries: max_entries.clamp(1, MAX_HISTORY_STEPS),
-            max_bytes: max_bytes.min(MAX_HISTORY_BYTES),
+            max_bytes,
             entries: Vec::new(),
             cursor: 0,
         }
@@ -145,22 +143,22 @@ impl HistoryStack {
             .collect()
     }
 
-    /// Pixel bytes the history keeps alive beyond the current document: each buffer held by an
-    /// entry counts unless the current document or a newer entry holds the same buffer (by
-    /// `Arc::ptr_eq`). Every distinct retained buffer is therefore counted once.
+    /// Cel data bytes (pixels and tilemap grids) the history keeps alive beyond the current
+    /// document: each buffer held by an entry counts unless the current document or a newer entry
+    /// holds the same buffer (by `Arc::ptr_eq`). Every distinct retained buffer counts once.
     pub fn retained_bytes(&self) -> u64 {
         let Some(current) = self.entries.get(self.cursor) else {
             return 0;
         };
-        let mut seen: HashSet<*const CanvasBuffer> = HashSet::new();
-        current.snapshot.for_each_pixel_buffer(|buf| {
-            seen.insert(Arc::as_ptr(buf));
+        let mut seen: HashSet<*const ()> = HashSet::new();
+        current.snapshot.for_each_shared_buffer(|ptr, _| {
+            seen.insert(ptr);
         });
         let mut total = 0u64;
         for entry in self.entries.iter().rev() {
-            entry.snapshot.for_each_pixel_buffer(|buf| {
-                if seen.insert(Arc::as_ptr(buf)) {
-                    total += buf.raw_rgba().len() as u64;
+            entry.snapshot.for_each_shared_buffer(|ptr, bytes| {
+                if seen.insert(ptr) {
+                    total += bytes;
                 }
             });
         }
