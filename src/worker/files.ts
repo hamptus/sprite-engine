@@ -1,13 +1,12 @@
 // Files in R2 (binding `FILES`):
 //   uploads/<keyId>/<uploadId>                         raw uploads, read only by the same key
 //   exports/<keyId>/<spriteId>/<exportId>/<name>       export files, downloaded by signed URL
-// Paths are built only from the authenticated key id and validated ids, so a key can never name another key's objects. R2 lifecycle rules (README) delete uploads after 1 day and exports after 7 days; signed URLs expire after 7 days on their own. Previews are never stored.
+// Paths are built only from the authenticated key id and validated ids, so a key can never name another key's objects. Export files are written by the sprite's Durable Object (named from the authenticated key id), and the Worker signs a URL only for paths under the caller's own key. R2 lifecycle rules (README) delete uploads after 1 day and exports after 7 days; signed URLs expire after 7 days on their own. Previews are never stored.
 //
 // A download token is `<base64url(path)>.<expires_at unix seconds>.<base64url(HMAC-SHA256)>`, where the HMAC (keyed with `FILE_URL_SECRET`) covers `path|expires_at`.
 
 import { EngineError } from './engine';
 import { base64UrlDecode, base64UrlEncode, randomId } from './encoding';
-import type { ExportFile } from './sprite-session';
 
 /** Largest upload, in bytes (25 MB). */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -56,28 +55,68 @@ export async function deleteUpload(env: Pick<Env, 'FILES'>, keyId: string, uploa
   if (UPLOAD_ID_PATTERN.test(uploadId)) await env.FILES.delete(uploadPath(keyId, uploadId));
 }
 
+/** One export file stored in R2, before its download URL is signed. */
+export interface StoredExportFile {
+  name: string;
+  mime: string;
+  /** Size in bytes. */
+  size: number;
+  /** R2 path: `exports/<keyId>/<spriteId>/<exportId>/<name>`. */
+  path: string;
+}
+
 /**
- * Stores export files under a new export id and returns them with signed download URLs on `origin` (such as `https://sprites.example.com`), valid for `EXPORT_TTL_MS`.
+ * Stores the files of one export in R2 under a new export id, one at a time, so the caller can make and drop each file before the next. The sprite's Durable Object uses it, so export bytes never cross Workers RPC (whose messages are capped at 32 MiB).
  */
-export async function putExport(
-  env: Pick<Env, 'FILES' | 'FILE_URL_SECRET'>,
-  keyId: string,
-  spriteId: string,
-  files: ExportFile[],
-  origin: string,
-): Promise<ExportedFile[]> {
-  const exportId = randomId('exp_', 12);
+export class ExportWriter {
+  readonly exportId = randomId('exp_', 12);
+  readonly stored: StoredExportFile[] = [];
+  private readonly used = new Set<string>();
+
+  constructor(
+    private readonly env: Pick<Env, 'FILES'>,
+    private readonly keyId: string,
+    private readonly spriteId: string,
+  ) {}
+
+  /** Stores one file and returns its metadata. */
+  async put(file: { name: string; mime: string; bytes: Uint8Array }): Promise<StoredExportFile> {
+    const name = uniqueName(safeFileName(file.name), this.used);
+    const path = `${exportPrefix(this.keyId)}${this.spriteId}/${this.exportId}/${name}`;
+    await this.env.FILES.put(path, file.bytes, { httpMetadata: { contentType: file.mime }, customMetadata: { key_id: this.keyId, sprite_id: this.spriteId } });
+    const stored = { name, mime: file.mime, size: file.bytes.byteLength, path };
+    this.stored.push(stored);
+    return stored;
+  }
+
+  /** Deletes the files stored so far, after a failed export. Failures are logged; lifecycle rules delete leftovers. */
+  async discard(): Promise<void> {
+    if (this.stored.length === 0) return;
+    try {
+      await this.env.FILES.delete(this.stored.map((f) => f.path));
+    } catch (e) {
+      console.error(JSON.stringify({ event: 'export_discard_failed', export_id: this.exportId, message: String(e) }));
+    }
+  }
+}
+
+/**
+ * Signs download URLs on `origin` (such as `https://sprites.example.com`), valid for `EXPORT_TTL_MS`, for files stored by `ExportWriter`. Every path must belong to `keyId`, so a key can never get a link to another key's files.
+ */
+export async function signExport(env: Pick<Env, 'FILE_URL_SECRET'>, keyId: string, files: StoredExportFile[], origin: string): Promise<ExportedFile[]> {
   // Whole seconds, so the ISO time equals the signed value.
   const expiresAt = new Date(Math.floor((Date.now() + EXPORT_TTL_MS) / 1000) * 1000);
-  const used = new Set<string>();
+  const prefix = exportPrefix(keyId);
   return Promise.all(
     files.map(async (file) => {
-      const name = uniqueName(safeFileName(file.name), used);
-      const path = `exports/${keyId}/${spriteId}/${exportId}/${name}`;
-      await env.FILES.put(path, file.bytes, { httpMetadata: { contentType: file.mime }, customMetadata: { key_id: keyId, sprite_id: spriteId } });
-      return { name, mime: file.mime, size: file.bytes.byteLength, url: await signFileUrl(env, path, expiresAt, origin), expires_at: expiresAt.toISOString() };
+      if (!file.path.startsWith(prefix)) throw new EngineError('internal', 'An export file is stored outside this API key.');
+      return { name: file.name, mime: file.mime, size: file.size, url: await signFileUrl(env, file.path, expiresAt, origin), expires_at: expiresAt.toISOString() };
     }),
   );
+}
+
+function exportPrefix(keyId: string): string {
+  return `exports/${keyId}/`;
 }
 
 /** The download URL for `path`, valid until `expiresAt` (rounded down to a whole second). */

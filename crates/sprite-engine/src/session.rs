@@ -499,6 +499,11 @@ impl Session {
         crate::export::export(&self.doc, opts)
     }
 
+    /// Starts an export whose files are made one at a time (see `ExportJob`).
+    pub fn export_job(&self, opts: &ExportOptions) -> Result<crate::export::ExportJob, EngineError> {
+        crate::export::start(&self.doc, opts)
+    }
+
     /// Replaces the palette with the colors of a palette file, as one undo step (like the
     /// `set_palette` operation). In indexed mode pixels keep their palette index.
     pub fn apply_palette_file(

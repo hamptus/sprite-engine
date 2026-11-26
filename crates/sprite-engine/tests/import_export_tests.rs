@@ -490,3 +490,51 @@ fn far_slice_coordinates_scale_without_overflow() {
     let meta: serde_json::Value = serde_json::from_slice(&files[1].bytes).unwrap();
     assert_eq!(meta["meta"]["slices"][0]["keys"][0]["bounds"]["x"], (i32::MAX as i64 - 1) * 16);
 }
+
+#[test]
+fn export_job_makes_the_same_files_one_at_a_time() {
+    let s = animated();
+    for format in ["png", "svg", "gif", "sheet", "aseprite"] {
+        let opts: ExportOptions = serde_json::from_value(json!({ "format": format })).unwrap();
+        let all = s.export(&opts).unwrap();
+        let mut job = s.export_job(&opts).unwrap();
+        let mut one_by_one = Vec::new();
+        while let Some(file) = job.next_file().unwrap() {
+            one_by_one.push(file);
+        }
+        assert_eq!(one_by_one, all, "{format}");
+        // A finished job stays finished.
+        assert!(job.next_file().unwrap().is_none());
+    }
+}
+
+#[test]
+fn export_job_keeps_its_own_view_of_the_sprite() {
+    let mut s = animated();
+    let opts: ExportOptions = serde_json::from_value(json!({ "format": "png" })).unwrap();
+    let before = s.export(&opts).unwrap();
+    let mut job = s.export_job(&opts).unwrap();
+    let first = job.next_file().unwrap().unwrap();
+    s.apply(&ops(json!([{ "op": "clear", "target": { "layer": "Layer 1", "frame": 1 } }])), None).unwrap();
+    let mut rest = vec![first];
+    while let Some(file) = job.next_file().unwrap() {
+        rest.push(file);
+    }
+    assert_eq!(rest, before);
+}
+
+#[test]
+fn export_job_over_budget_fails_then_stops() {
+    let s = noisy(8);
+    let opts: ExportOptions = serde_json::from_value(json!({ "format": "svg" })).unwrap();
+    let mut job = s.export_job(&opts).unwrap();
+    let err = loop {
+        match job.next_file() {
+            Ok(Some(_)) => continue,
+            Ok(None) => panic!("the export should pass the budget"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(err.code, ErrorCode::LimitExceeded);
+    assert!(job.next_file().unwrap().is_none());
+}

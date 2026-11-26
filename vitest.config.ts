@@ -20,5 +20,8 @@ export default defineConfig({
   ],
   test: {
     include: ['src/worker/**/*.test.ts'],
+    // Files run in parallel, and the memory and large export tests keep every core busy for a few
+    // seconds, so a cold isolate's first request can take longer than Vitest's 5 s default.
+    testTimeout: 30_000,
   },
 });

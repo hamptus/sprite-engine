@@ -5,7 +5,7 @@
 import { EngineError, parseEngineError, type RenderedPreview } from './engine';
 import { base64ToBytes, randomId } from './encoding';
 import { publicError } from './errors';
-import { deleteUpload, putExport, takeUpload, type ExportedFile } from './files';
+import { deleteUpload, signExport, takeUpload, type ExportedFile, type StoredExportFile } from './files';
 import type { SpriteListEntry } from './key-index';
 import {
   ApplyOpsInputSchema,
@@ -21,7 +21,6 @@ import type {
   ApplyOutcome,
   CreateSpec,
   EngineErrorJson,
-  ExportFile,
   ExportOptions,
   ImportSpec,
   Op,
@@ -130,12 +129,12 @@ export async function read(env: Services, keyId: string, spriteId: string, req: 
 }
 
 /**
- * Exports with `ExportOptions`, stores the files in R2, and returns them with signed download URLs on `origin` (the public origin of this service, such as `https://sprites.example.com`).
+ * Exports with `ExportOptions` and returns the files with signed download URLs on `origin` (the public origin of this service, such as `https://sprites.example.com`). The sprite's Durable Object writes the files to R2 itself and returns only their metadata, so no export bytes cross RPC.
  */
 export async function exportSprite(env: Services, keyId: string, spriteId: string, opts: unknown, origin: string): Promise<ExportedFile[]> {
   const valid = validate(ExportOptionsSchema, opts, 'export options') as ExportOptions;
-  const files = (await call(() => sprite(env, keyId, spriteId).exportFiles(valid))) as ExportFile[];
-  return call(() => putExport(env, keyId, spriteId, files, origin));
+  const files = (await call(() => sprite(env, keyId, spriteId).exportFiles(valid))) as StoredExportFile[];
+  return call(() => signExport(env, keyId, files, origin));
 }
 
 /** This key's sprites, most recently used first. */

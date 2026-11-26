@@ -220,8 +220,82 @@ fn is_all(sel: &FrameSel) -> bool {
     matches!(sel, FrameSel::All(w) if w == "all")
 }
 
-/// Runs an export. Read only: the sprite is unchanged.
+/// An export in progress, producing its files one at a time with [`ExportJob::next_file`], so a
+/// caller can store each file and drop it before the next is made. PNG and SVG exports encode one
+/// frame per call; the other formats make their files up front. The job holds its own view of
+/// the sprite, so later edits do not change what it exports.
+pub struct ExportJob {
+    pending: std::vec::IntoIter<ExportFile>,
+    frames: Option<FrameFiles>,
+}
+
+/// The rest of a PNG or SVG export: one file per frame.
+struct FrameFiles {
+    view: Document,
+    frames: std::vec::IntoIter<usize>,
+    format: ExportFormat,
+    scale: u32,
+    base: String,
+    single: bool,
+    total: u64,
+}
+
+impl ExportJob {
+    fn ready(files: Vec<ExportFile>) -> Self {
+        Self { pending: files.into_iter(), frames: None }
+    }
+
+    /// The next file, or `None` when the export is complete. Fails with `limit_exceeded` once the
+    /// files made so far pass `MAX_EXPORT_BYTES`; the job then makes no more files.
+    pub fn next_file(&mut self) -> Result<Option<ExportFile>, EngineError> {
+        if let Some(file) = self.pending.next() {
+            return Ok(Some(file));
+        }
+        let Some(job) = self.frames.as_mut() else { return Ok(None) };
+        let Some(f) = job.frames.next() else {
+            self.frames = None;
+            return Ok(None);
+        };
+        let canvas = job.view.composite_frame(f, false);
+        let (ext, mime) = match job.format {
+            ExportFormat::Png => ("png", "image/png"),
+            _ => ("svg", "image/svg+xml"),
+        };
+        let encoded = match job.format {
+            ExportFormat::Png => encode_png_canvas(&canvas, job.scale).map_err(EngineError::from),
+            _ => Ok(export_svg(&canvas, job.scale).into_bytes()),
+        };
+        drop(canvas);
+        let bytes = match encoded {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.frames = None;
+                return Err(e);
+            }
+        };
+        job.total += bytes.len() as u64;
+        if let Err(e) = check_budget(job.total) {
+            self.frames = None;
+            return Err(e);
+        }
+        let name = if job.single { format!("{}.{ext}", job.base) } else { format!("{}{f}.{ext}", job.base) };
+        Ok(Some(file(name, mime, bytes)))
+    }
+}
+
+/// Runs an export and returns every file at once. Read only: the sprite is unchanged.
 pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, EngineError> {
+    let mut job = start(doc, opts)?;
+    let mut files = Vec::new();
+    while let Some(file) = job.next_file()? {
+        files.push(file);
+    }
+    Ok(files)
+}
+
+/// Starts an export: checks the options and returns a job that makes the files. Read only: the
+/// sprite is unchanged.
+pub fn start(doc: &Document, opts: &ExportOptions) -> Result<ExportJob, EngineError> {
     if !(1..=MAX_EXPORT_SCALE).contains(&opts.scale) {
         return Err(EngineError::invalid(format!(
             "scale must be 1..={MAX_EXPORT_SCALE}, got {}",
@@ -251,33 +325,25 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, E
                 ));
             }
             let bytes = encode_aseprite(doc)?;
-            Ok(vec![file(format!("{base}.aseprite"), "application/x-aseprite", bytes)])
+            Ok(ExportJob::ready(vec![file(format!("{base}.aseprite"), "application/x-aseprite", bytes)]))
         }
         ExportFormat::Png | ExportFormat::Svg => {
             if opts.format == ExportFormat::Png {
                 check_scaled(doc, scale)?;
             }
             let view = export_view(doc, layers.as_deref())?;
-            let (ext, mime) = match opts.format {
-                ExportFormat::Png => ("png", "image/png"),
-                _ => ("svg", "image/svg+xml"),
-            };
-            let single = frames.len() == 1;
-            let mut files = Vec::with_capacity(frames.len());
-            let mut total = 0u64;
-            for &f in &frames {
-                let canvas = view.composite_frame(f, false);
-                let bytes = match opts.format {
-                    ExportFormat::Png => encode_png_canvas(&canvas, scale)?,
-                    _ => export_svg(&canvas, scale).into_bytes(),
-                };
-                drop(canvas);
-                total += bytes.len() as u64;
-                check_budget(total)?;
-                let name = if single { format!("{base}.{ext}") } else { format!("{base}{f}.{ext}") };
-                files.push(file(name, mime, bytes));
-            }
-            Ok(files)
+            Ok(ExportJob {
+                pending: Vec::new().into_iter(),
+                frames: Some(FrameFiles {
+                    view,
+                    single: frames.len() == 1,
+                    frames: frames.into_iter(),
+                    format: opts.format,
+                    scale,
+                    base,
+                    total: 0,
+                }),
+            })
         }
         ExportFormat::Gif => {
             check_scaled(doc, scale)?;
@@ -296,7 +362,7 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, E
                 SpriteError::LimitExceeded { what, requested, .. } if what == LIMIT_EXPORT_BYTES => over_budget(requested),
                 other => EngineError::from(other),
             })?;
-            Ok(vec![file(format!("{base}.gif"), "image/gif", bytes)])
+            Ok(ExportJob::ready(vec![file(format!("{base}.gif"), "image/gif", bytes)]))
         }
         ExportFormat::Sheet => {
             let sheet = opts.sheet.clone().unwrap_or_default();
@@ -348,10 +414,10 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, E
                 other => EngineError::from(other),
             })?;
             check_budget(artifact.png_bytes.len() as u64 + artifact.metadata_json.len() as u64)?;
-            Ok(vec![
+            Ok(ExportJob::ready(vec![
                 file(image_name, "image/png", artifact.png_bytes),
                 file(format!("{base}.json"), "application/json", artifact.metadata_json.into_bytes()),
-            ])
+            ]))
         }
     }
 }

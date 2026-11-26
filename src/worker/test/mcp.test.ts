@@ -202,15 +202,27 @@ describe('MCP server', () => {
   });
 
   it('internal_failure_is_generic_tool_error', async () => {
-    const throwingFiles = new Proxy(env.FILES, {
+    // Exports are stored by the sprite's Durable Object, so the failure is injected into its stub.
+    const bind = <T extends object>(target: T, prop: string | symbol) => {
+      const value = Reflect.get(target, prop) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    };
+    const brokenSessions = new Proxy(env.SPRITE_SESSION, {
       get(target, prop) {
-        if (prop === 'put') return () => Promise.reject(new Error('r2 exploded at bucket internals'));
-        return Reflect.get(target, prop);
+        if (prop !== 'get') return bind(target, prop);
+        return (id: DurableObjectId) =>
+          new Proxy(target.get(id), {
+            get(stub, name) {
+              if (name === 'exportFiles') return () => Promise.reject(new Error('r2 exploded at bucket internals'));
+              // RPC stub members are remote calls; call through instead of binding them.
+              return (...args: unknown[]) => (stub as unknown as Record<string | symbol, (...a: unknown[]) => unknown>)[name]!(...args);
+            },
+          });
       },
     });
     const { createApp } = await import('../app');
     const app = createApp();
-    const brokenEnv = { ...env, FILES: throwingFiles };
+    const brokenEnv = { ...env, SPRITE_SESSION: brokenSessions };
     const fetchBroken = async (input: string, init?: RequestInit) => app.fetch(new Request(input, init), brokenEnv, { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext);
     const c = new McpHttpClient(`${BASE}/mcp`, TOKEN_A, fetchBroken);
     const spriteId = await createSprite(c);

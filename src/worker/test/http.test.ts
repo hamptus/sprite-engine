@@ -87,9 +87,81 @@ describe('HTTP API', () => {
     const bytes = new Uint8Array(await download.arrayBuffer());
     expect(bytes.length).toBe(file.size);
     const stub = env.SPRITE_SESSION.get(env.SPRITE_SESSION.idFromName(`key_a:${sprite_id}`));
+    // The Durable Object stores the files itself and returns only metadata: no bytes cross RPC.
     const direct = await stub.exportFiles({ format: 'png' });
-    expect(bytes).toEqual(direct[0].bytes);
+    expect(Object.keys(direct[0]!).sort()).toEqual(['mime', 'name', 'path', 'size']);
+    expect(direct[0]!.path.startsWith(`exports/key_a/${sprite_id}/exp_`)).toBe(true);
+    const stored = await env.FILES.get(direct[0]!.path);
+    expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(bytes);
   });
+
+  it('export_over_the_32_mib_rpc_cap_succeeds', async () => {
+    // Two frames whose top 320 rows are 62-color noise: as SVG (one rect per run of one color)
+    // each frame is about 21 MB, so the export totals over 32 MiB, Workers RPC's message cap, and
+    // under the 64 MB export budget. Real sizes: no test-only threshold is involved.
+    const id = await createSprite({ width: 1024, height: 1024 });
+    const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    const legend = Object.fromEntries([...alphabet].map((c, i) => [c, `#${(i * 4).toString(16).padStart(2, '0')}${(255 - i * 3).toString(16).padStart(2, '0')}${(i * 2 + 7).toString(16).padStart(2, '0')}`]));
+    let seed = 99;
+    const ops: object[] = [{ op: 'add_frame' }];
+    for (let frame = 0; frame < 2; frame++) {
+      for (let strip = 0; strip < 5; strip++) {
+        const rows: string[] = [];
+        for (let y = 0; y < 64; y++) {
+          const codes = new Array<number>(1024);
+          for (let x = 0; x < 1024; x++) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            codes[x] = alphabet.charCodeAt(seed % alphabet.length);
+          }
+          rows.push(String.fromCharCode(...codes));
+        }
+        ops.push({ op: 'pixels_grid', target: { layer: 'Layer 1', frame }, x: 0, y: strip * 64, rows, legend });
+      }
+    }
+    expect((await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { json: { ops } }))).status).toBe(200);
+
+    const exported = await fetchWorker(`/v1/sprites/${id}/export`, authed(TOKEN_A, { json: { format: 'svg' } }));
+    expect(exported.status).toBe(200);
+    const { files } = (await exported.json()) as { files: Exported[] };
+    expect(files.map((f) => f.name)).toEqual(['Sprite0.svg', 'Sprite1.svg']);
+    const total = files.reduce((n, f) => n + f.size, 0);
+    expect(total).toBeGreaterThan(32 * 1024 * 1024);
+    expect(total).toBeLessThan(64 * 1024 * 1024);
+    for (const file of files) {
+      const download = await fetchWorker(file.url);
+      expect(download.status).toBe(200);
+      expect((await download.arrayBuffer()).byteLength).toBe(file.size);
+    }
+  }, 120_000);
+
+  it('export_over_budget_stores_nothing', async () => {
+    // Three such frames pass the 64 MB budget on the third file; the two stored first are deleted.
+    const id = await createSprite({ width: 1024, height: 1024 });
+    const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+    const legend = Object.fromEntries([...alphabet].map((c, i) => [c, `#${(i * 4).toString(16).padStart(2, '0')}${(255 - i * 3).toString(16).padStart(2, '0')}${(i * 2 + 7).toString(16).padStart(2, '0')}`]));
+    let seed = 7;
+    const ops: object[] = [{ op: 'add_frame' }, { op: 'add_frame' }];
+    for (let frame = 0; frame < 3; frame++) {
+      for (let strip = 0; strip < 6; strip++) {
+        const rows: string[] = [];
+        for (let y = 0; y < 64; y++) {
+          const codes = new Array<number>(1024);
+          for (let x = 0; x < 1024; x++) {
+            seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+            codes[x] = alphabet.charCodeAt(seed % alphabet.length);
+          }
+          rows.push(String.fromCharCode(...codes));
+        }
+        ops.push({ op: 'pixels_grid', target: { layer: 'Layer 1', frame }, x: 0, y: strip * 64, rows, legend });
+      }
+    }
+    expect((await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { json: { ops } }))).status).toBe(200);
+    const exported = await fetchWorker(`/v1/sprites/${id}/export`, authed(TOKEN_A, { json: { format: 'svg' } }));
+    expect(exported.status).toBe(413);
+    expect(await exported.json()).toMatchObject({ code: 'limit_exceeded', details: { what: 'export bytes' } });
+    const left = await env.FILES.list({ prefix: `exports/key_a/${id}/` });
+    expect(left.objects).toHaveLength(0);
+  }, 120_000);
 
   it('expired_file_token_403', async () => {
     const id = await createSprite();

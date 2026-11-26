@@ -143,7 +143,10 @@ describe('SpriteSession', () => {
 
     const files = await stub.exportFiles({ format: 'png' });
     expect(files[0]!.name).toBe('hero.png');
-    expect([...files[0]!.bytes.slice(0, 8)]).toEqual(PNG_SIGNATURE);
+    expect(files[0]!.path.startsWith(`exports/${keyId}/${spriteId}/exp_`)).toBe(true);
+    const stored = new Uint8Array(await (await env.FILES.get(files[0]!.path))!.arrayBuffer());
+    expect(stored.byteLength).toBe(files[0]!.size);
+    expect([...stored.slice(0, 8)]).toEqual(PNG_SIGNATURE);
   });
 
   it('state_survives_eviction', async () => {
@@ -522,9 +525,10 @@ describe('SpriteSession', () => {
     await source.stub.create(source.keyId, source.spriteId, { width: 6, height: 5 });
     await source.stub.apply([grid('Layer 1', ['ab'], { a: '#ff0000', b: '#00ff00' })]);
     const [file] = await source.stub.exportFiles({ format: 'aseprite' });
+    const bytes = new Uint8Array(await (await env.FILES.get(file!.path))!.arrayBuffer());
 
     const { keyId, spriteId, stub } = newSprite('key_import');
-    const imported = await stub.importFile(keyId, spriteId, file!.bytes, { filename: 'dir/walk.cycle.aseprite' });
+    const imported = await stub.importFile(keyId, spriteId, bytes, { filename: 'dir/walk.cycle.aseprite' });
     expect(imported.summary).toMatchObject({ width: 6, height: 5 });
     expect(imported.warnings).toEqual([]);
     const [entry] = await keyIndex(keyId).list();

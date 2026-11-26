@@ -13,7 +13,7 @@
 //! instance, because a trap can leave Rust state half updated.
 
 use crate::error::EngineError;
-use crate::export::ExportOptions;
+use crate::export::{ExportFile, ExportJob, ExportOptions};
 use crate::read::ReadRequest;
 use crate::record::UndoRecord;
 use crate::render::PreviewOptions;
@@ -101,6 +101,34 @@ fn apply_output(result: &ApplyResult, record: &UndoRecord) -> Result<JsValue, Js
         ("result_json", JsValue::from_str(&to_json(result)?)),
         ("undo_record", Uint8Array::from(record.to_bytes().as_slice()).into()),
     ])
+}
+
+fn export_file(file: ExportFile) -> Result<JsValue, JsValue> {
+    object(&[
+        ("name", JsValue::from_str(&file.name)),
+        ("mime", JsValue::from_str(&file.mime)),
+        ("bytes", Uint8Array::from(file.bytes.as_slice()).into()),
+    ])
+}
+
+/// An export in progress (from `WasmSession.export_job`). It holds its own view of the sprite,
+/// so it stays valid when the session is edited or freed.
+#[wasm_bindgen]
+pub struct WasmExport {
+    job: ExportJob,
+}
+
+#[wasm_bindgen]
+impl WasmExport {
+    /// The next `{ name, mime, bytes }` file, or `undefined` when the export is complete. Fails
+    /// with `limit_exceeded` once the files so far pass the export budget.
+    #[wasm_bindgen(unchecked_return_type = "WasmExportFile | undefined")]
+    pub fn next(&mut self) -> Result<JsValue, JsValue> {
+        match self.job.next_file().map_err(throw)? {
+            Some(file) => export_file(file),
+            None => Ok(JsValue::UNDEFINED),
+        }
+    }
 }
 
 /// Size of the engine's WebAssembly linear memory, in bytes. Linear memory only grows, so this is
@@ -203,14 +231,20 @@ impl WasmSession {
         let opts: ExportOptions = parse_input(opts_json).map_err(throw)?;
         let files = self.inner.export(&opts).map_err(throw)?;
         let out = Array::new();
+        // Consumed one by one, so each file leaves engine memory once copied out.
         for file in files {
-            out.push(&object(&[
-                ("name", JsValue::from_str(&file.name)),
-                ("mime", JsValue::from_str(&file.mime)),
-                ("bytes", Uint8Array::from(file.bytes.as_slice()).into()),
-            ])?);
+            out.push(&export_file(file)?);
         }
         Ok(out)
+    }
+
+    /// Starts an export described by an `ExportOptions` JSON object whose files are made one at a
+    /// time by `WasmExport.next`, so the host can store each file before the next one is made.
+    pub fn export_job(&self, opts_json: &str) -> Result<WasmExport, JsValue> {
+        let opts: ExportOptions = parse_input(opts_json).map_err(throw)?;
+        Ok(WasmExport {
+            job: self.inner.export_job(&opts).map_err(throw)?,
+        })
     }
 
     /// Saves the sprite as a project that `load` reads back.

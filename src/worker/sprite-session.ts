@@ -11,10 +11,12 @@
 //
 // Every mutating call reads state, runs the engine, and writes storage with no `await` in between,
 // so concurrent requests cannot interleave inside it. The only awaits come after the state write
-// (alarm and key index updates), or inside `blockConcurrencyWhile` (deletion).
+// (alarm and key index updates), inside `blockConcurrencyWhile` (deletion), or in exports, which
+// write their files to R2 and change no state.
 
 import { DurableObject } from 'cloudflare:workers';
 import { EngineError, WasmSession, initEngine, parseEngineError, renderPreview, type RenderedPreview, type WasmRevertResult } from './engine';
+import { ExportWriter, type StoredExportFile } from './files';
 import type { IndexSummary, KeyIndex, SpriteListEntry } from './key-index';
 
 /** Largest blob stored in one SQLite row. Durable Object rows may be at most 2 MB. */
@@ -121,13 +123,6 @@ export interface ReadResult {
     hex_rows?: string[][];
     legend?: Record<string, string>;
   } | null;
-}
-
-/** One exported file. */
-export interface ExportFile {
-  name: string;
-  mime: string;
-  bytes: Uint8Array;
 }
 
 /** Result of `apply` and `applyPaletteFile`. */
@@ -290,11 +285,29 @@ export class SpriteSession extends DurableObject<Env> {
     return this.afterRead(JSON.parse(this.engine(() => session.read(JSON.stringify(req)))) as ReadResult);
   }
 
-  /** Encodes export files (`ExportOptions`). Storing them is the caller's job. */
-  async exportFiles(opts: ExportOptions): Promise<ExportFile[]> {
+  /**
+   * Exports (`ExportOptions`) straight to R2 and returns only the stored files' metadata; the Worker signs their URLs. Files are made and stored one at a time, so at most one file's bytes are held beside the document, and none cross RPC. On failure the files stored so far are deleted.
+   */
+  async exportFiles(opts: ExportOptions): Promise<StoredExportFile[]> {
     const session = this.loadSession();
-    const files = this.engine(() => session.export(JSON.stringify(opts)));
-    return this.afterRead(files.map((f) => ({ name: f.name, mime: f.mime, bytes: f.bytes })));
+    const job = this.engine(() => session.export_job(JSON.stringify(opts)));
+    const writer = new ExportWriter(this.env, this.meta('key_id')!, this.meta('sprite_id')!);
+    try {
+      // The job holds its own view of the sprite, so edits made while a file uploads do not change it.
+      for (let file = this.engine(() => job.next()); file; file = this.engine(() => job.next())) {
+        await writer.put(file);
+      }
+    } catch (e) {
+      await writer.discard();
+      throw e instanceof EngineError ? e : parseEngineError(e);
+    } finally {
+      try {
+        job.free();
+      } catch (e) {
+        console.error(JSON.stringify({ event: 'export_free_failed', message: String(e) }));
+      }
+    }
+    return this.afterRead(writer.stored);
   }
 
   /** The sprite's summary. */
