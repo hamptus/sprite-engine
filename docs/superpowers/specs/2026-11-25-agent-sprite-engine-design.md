@@ -65,8 +65,8 @@ Hono Worker (TypeScript): auth, MCP tool definitions, input schema validation, r
    v
 SpriteSession Durable Object (one per sprite)
    - loads sprite-engine WASM (Rust)
-   - holds Document + undo history in memory
-   - persists the document (.spritestudio bytes) to DO storage after each mutating call
+   - holds the Document in memory
+   - persists the document (.spritestudio bytes) and the edit's undo record to DO storage in one transaction after each mutating call
    - writes exports to R2
 ```
 
@@ -118,12 +118,13 @@ Aseprite is installed on the development Mac (`/Users/aaron/.local/bin/aseprite`
 - Size caps: width and height up to 1024 px, up to 512 frames, up to 256 layers, and a total cel pixel budget of 32 MB per sprite (see memory below). Errors explain the cap.
 - Retention: a sprite is deleted 30 days after its last use (Durable Object alarm). Export files in R2 expire after 7 days.
 - Previews are returned inline as images in the tool result; exported files are returned as download URLs, because inline base64 for large files wastes model context.
-- Undo history: last 100 steps, in memory, rebuilt from the saved document if the Durable Object restarts (history before a restart is lost).
+- Undo history: stored in each sprite's Durable Object SQLite storage, not in memory and not in D1. Each edit produces a compact reverse record (only the cels and structure that changed), saved in the same transaction as the document. Undo survives Durable Object restarts. Up to 100 steps per sprite, oldest dropped first. (Revised 2026-11-26; previously in memory.)
+- Local mode: the same Worker code runs locally with `wrangler dev`, which simulates Durable Objects, their SQLite storage, and R2 on local disk. Local mode must work with no Cloudflare account, no credentials, and no network access. Nothing in the service may call a Cloudflare-only or remote API.
 
 ## Settled after builder review (my calls)
 
 - **Getting files in:** the HTTP API has `POST /v1/uploads` (raw bytes, max 25 MB) that stores the file in R2 and returns an `upload_id`. `import_file` takes either an `upload_id` or small inline base64 (up to 256 KB) for convenience. The Worker never fetches arbitrary URLs, which avoids SSRF.
-- **Memory:** the size cap is a byte budget: total cel pixel data up to 32 MB per sprite (RGBA bytes; at most 1024x1024 per frame). Undo history (currently a full document copy per step in `history.rs`) is rewritten to store only the changed cels plus structural changes, with its own 32 MB budget. The oldest steps are dropped first, so the depth of 100 is a maximum, not a guarantee. This rewrite is a planned work item.
+- **Memory:** the size cap is a byte budget: total cel pixel data up to 32 MB per sprite (RGBA bytes; at most 1024x1024 per frame). Cels are copy-on-write so clones copy no pixels, and blank cels hold no buffer. Undo history lives in Durable Object storage (see calls above); the in-memory `HistoryStack` remains only for local engine tests, with a 16 MB budget.
 - **Sprite sheets:** for strip, rows and columns layouts, our PNG pixels and JSON must match Aseprite exactly (JSON compared after parsing, so key order and whitespace don't count). For `packed`, we only check that output is valid: no overlaps, correct frame rectangles, and JSON that Aseprite-format importers accept. We don't copy Aseprite's packing algorithm.
 - **What survives a round trip:** "full compatibility" means everything Aseprite stores: user data (text, color, properties maps) on the sprite, layers, cels, tags, slices and tilesets; color profile; tileset flags; external file references; cel extra data; and layer UUIDs. Chunks we don't recognize are kept as raw bytes and written back unchanged where the format allows. Anything dropped produces a warning in the import result. The document model gets pass-through storage for this.
 - **Key identity:** keys are configured as a JSON secret mapping a stable key id to a SHA-256 hash of the key value. Sprites belong to the key id, so rotating a key's value keeps its sprites. Durable Objects are named `<key_id>:<sprite_id>`, and `list_sprites` reads a per-key index kept in a small per-key Durable Object.
