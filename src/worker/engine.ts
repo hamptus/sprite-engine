@@ -24,6 +24,8 @@ export const ERROR_CODES = [
   'decode_failed',
   'history_empty',
   'internal',
+  // Worker level.
+  'sprite_not_found',
 ] as const;
 
 export type EngineErrorCode = (typeof ERROR_CODES)[number];
@@ -77,7 +79,8 @@ export function initEngine(): void {
 /**
  * Converts anything an engine call threw into an `EngineError`. The engine throws a JSON string of
  * `{ code, message, op_index?, details? }`; a WebAssembly trap becomes `internal` with
- * `details.trap = true`; anything else becomes `internal` with its message.
+ * `details.trap = true`; an `Error` carrying a known `code` (an `EngineError` that crossed Workers
+ * RPC) keeps its code, op index, and details; anything else becomes `internal` with its message.
  */
 export function parseEngineError(e: unknown): EngineError {
   if (e instanceof EngineError) return e;
@@ -89,7 +92,13 @@ export function parseEngineError(e: unknown): EngineError {
     if (wire) return wire;
     return new EngineError('internal', e);
   }
-  if (e instanceof Error) return new EngineError('internal', e.message);
+  if (e instanceof Error) {
+    // Workers RPC rebuilds a thrown error as a plain `Error` but keeps its own properties, so an
+    // `EngineError` thrown in a Durable Object arrives with its `code`, `opIndex`, and `details`.
+    const { code, opIndex, details } = e as Error & { code?: unknown; opIndex?: unknown; details?: unknown };
+    if (isErrorCode(code)) return new EngineError(code, e.message, typeof opIndex === 'number' ? opIndex : undefined, details ?? undefined);
+    return new EngineError('internal', e.message);
+  }
   return new EngineError('internal', `Unexpected engine failure: ${String(e)}`);
 }
 

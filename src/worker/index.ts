@@ -1,10 +1,8 @@
-import { DurableObject } from 'cloudflare:workers';
 import { Hono } from 'hono';
 import { initEngine } from './engine';
 
-export class SpriteSession extends DurableObject<Env> {}
-
-export class KeyIndex extends DurableObject<Env> {}
+export { KeyIndex } from './key-index';
+export { SpriteSession } from './sprite-session';
 
 const app = new Hono<{ Bindings: Env }>();
 

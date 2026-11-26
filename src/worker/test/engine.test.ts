@@ -269,6 +269,13 @@ describe('engine', () => {
       expect(parseEngineError(JSON.stringify({ code, message: 'm' })).code).toBe(code);
     }
 
+    // An EngineError that crossed Workers RPC arrives as a plain Error with its own properties.
+    const remote = Object.assign(new Error('No sprite'), { code: 'sprite_not_found', opIndex: 3, details: { trap: true } });
+    expect(parseEngineError(remote)).toMatchObject({ code: 'sprite_not_found', message: 'No sprite', opIndex: 3, details: { trap: true } });
+    const remoteTrap = parseEngineError(Object.assign(new Error('trap'), { code: 'internal', details: { trap: true } }));
+    expect(remoteTrap.trapped).toBe(true);
+    expect(parseEngineError(Object.assign(new Error('odd'), { code: 'exploded' })).code).toBe('internal');
+
     expect(parseEngineError('plain text').code).toBe('internal');
     expect(parseEngineError('{"message":"no code"}').code).toBe('internal');
     expect(parseEngineError(new TypeError('boom')).message).toContain('boom');
