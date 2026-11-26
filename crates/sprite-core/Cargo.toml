@@ -3,6 +3,7 @@ name = "sprite-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "Pure-Rust pixel art, animation, PixelFX, and .aseprite/PNG/GIF/SVG engine for SpriteStudio"
 
 [dependencies]

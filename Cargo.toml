@@ -2,13 +2,14 @@
 resolver = "2"
 members = [
     "crates/sprite-core",
-    "crates/sprite-wasm",
+    "crates/sprite-engine",
 ]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "LicenseRef-Proprietary"
+publish = false
 
 [profile.release]
 opt-level = 3

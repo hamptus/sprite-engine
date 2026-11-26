@@ -3,7 +3,7 @@
 /dist
 /.wrangler
 /.superpowers
-/src/client/wasm/pkg
+/src/worker/pkg
 /playwright-report
 /test-results
 .DS_Store
