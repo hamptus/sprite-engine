@@ -3,10 +3,11 @@
 // both survive eviction and restarts.
 //
 // Storage:
-//   meta(key, value)       key_id, sprite_id, name, created_at, last_used_at (ms), revision, cursor
+//   meta(key, value)       key_id, sprite_id, name, created_at, last_used_at (ms), revision, cursor,
+//                          index_listed, index_touched_at (ms)
 //   doc_chunks(seq, data)  the engine's save() bytes, split into 1 MB rows
 //   history(seq, ...)      one row per undo step: label, undo and redo records, revisions
-//   record_chunks(...)     records over 1 MB, split like the document
+//   record_chunks(...)     records over 512 KiB, in 1 MB rows like the document
 //
 // Every mutating call reads state, runs the engine, and writes storage with no `await` in between,
 // so concurrent requests cannot interleave inside it. The only awaits come after the state write
@@ -18,6 +19,13 @@ import type { IndexSummary, KeyIndex, SpriteListEntry } from './key-index';
 
 /** Largest blob stored in one SQLite row. Durable Object rows may be at most 2 MB. */
 export const CHUNK_BYTES = 1024 * 1024;
+/**
+ * Largest undo or redo record stored inline in its history row; larger ones go to `record_chunks`.
+ * A quarter of the 2 MB row limit, so a row stays under it even if both records were inline at once.
+ */
+export const INLINE_RECORD_BYTES = 512 * 1024;
+/** Reads refresh the sprite's key index entry at most this often; edits always do. */
+export const INDEX_TOUCH_MS = 60 * 60 * 1000;
 /** Undo steps kept per sprite; the oldest are dropped first. */
 export const HISTORY_LIMIT = 100;
 /** A sprite is deleted this long after its last use. */
@@ -173,22 +181,22 @@ export class SpriteSession extends DurableObject<Env> {
 
   /** Creates the sprite. Fails with `invalid_input` when this object already holds one. */
   async create(keyId: string, spriteId: string, spec: CreateSpec): Promise<SpriteSummary> {
-    this.refuseExisting();
+    await this.refuseExisting();
     initEngine();
     const session = this.engine(() => WasmSession.create(JSON.stringify(spec)));
     const summary = this.start(keyId, spriteId, spec.name ?? 'Sprite', session);
-    await this.afterCreate(keyId, spriteId, summary);
+    await this.afterCreate(summary);
     return summary;
   }
 
   /** Creates the sprite from an `.aseprite`, PNG, GIF, or sprite sheet file. */
   async importFile(keyId: string, spriteId: string, bytes: Uint8Array, spec: ImportSpec): Promise<{ summary: SpriteSummary; warnings: string[] }> {
-    this.refuseExisting();
+    await this.refuseExisting();
     initEngine();
     const imported = this.engine(() => WasmSession.import(bytes, JSON.stringify(spec)));
     const warnings = JSON.parse(imported.warnings_json) as string[];
     const summary = this.start(keyId, spriteId, importName(spec.filename ?? ''), imported.session);
-    await this.afterCreate(keyId, spriteId, summary);
+    await this.afterCreate(summary);
     return { summary, warnings };
   }
 
@@ -222,8 +230,9 @@ export class SpriteSession extends DurableObject<Env> {
     const out = this.revert(session, row.seq, 'undo');
     const next = revision + 1;
     this.persist(session, () => {
-      this.writeRecord(row.seq, 'redo', out.inverse_record);
+      // Clear first so the row never holds both records (see INLINE_RECORD_BYTES).
       this.clearRecord(row.seq, 'undo');
+      this.writeRecord(row.seq, 'redo', out.inverse_record);
       this.sql.exec('UPDATE history SET redo_revision = ? WHERE seq = ?', next, row.seq);
       // The step below is now the newest, and the document is the one its record came from.
       this.sql.exec('UPDATE history SET after_revision = ? WHERE seq = ?', next, row.seq - 1);
@@ -248,8 +257,8 @@ export class SpriteSession extends DurableObject<Env> {
     const out = this.revert(session, row.seq, 'redo');
     const next = revision + 1;
     this.persist(session, () => {
-      this.writeRecord(row.seq, 'undo', out.inverse_record);
       this.clearRecord(row.seq, 'redo');
+      this.writeRecord(row.seq, 'undo', out.inverse_record);
       this.sql.exec('UPDATE history SET after_revision = ?, redo_revision = NULL WHERE seq = ?', next, row.seq);
       // The next step to redo was recorded against the document as it is now.
       this.sql.exec('UPDATE history SET redo_revision = ? WHERE seq = ?', next, row.seq + 1);
@@ -321,8 +330,11 @@ export class SpriteSession extends DurableObject<Env> {
 
   // ---- Lifecycle helpers ---------------------------------------------------------------------
 
-  private refuseExisting(): void {
-    if (this.hasSprite()) throw new EngineError('invalid_input', 'A sprite with this id already exists');
+  /** Fails with `invalid_input` when this object holds a sprite, first relisting it if it is unlisted. */
+  private async refuseExisting(): Promise<void> {
+    if (!this.hasSprite()) return;
+    await this.syncIndex(null, false);
+    throw new EngineError('invalid_input', 'A sprite with this id already exists');
   }
 
   /** Stores a new sprite's first document. Synchronous, like every state write. */
@@ -357,20 +369,9 @@ export class SpriteSession extends DurableObject<Env> {
     return summary;
   }
 
-  private async afterCreate(keyId: string, spriteId: string, summary: SpriteSummary): Promise<void> {
+  private async afterCreate(summary: SpriteSummary): Promise<void> {
     await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
-    const at = new Date(Number(this.meta('created_at'))).toISOString();
-    const entry: SpriteListEntry = {
-      sprite_id: spriteId,
-      name: this.meta('name') ?? '',
-      width: summary.width,
-      height: summary.height,
-      frames: summary.frames,
-      layers: summary.layers.length,
-      created_at: at,
-      last_used_at: at,
-    };
-    await this.keyIndex(keyId).add(entry);
+    await this.syncIndex(summary, true);
   }
 
   /** Stores an applied edit as a new undo step and optionally renders a preview. */
@@ -426,25 +427,62 @@ export class SpriteSession extends DurableObject<Env> {
     }
   }
 
-  /** After a read: stamps the last use and pushes the retention alarm back. */
+  /** After a read: stamps the last use, pushes the retention alarm back, and refreshes the index hourly. */
   private async afterRead<T>(value: T): Promise<T> {
     this.setMeta('last_used_at', Date.now());
     await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
+    await this.syncIndex(null, false);
     return value;
   }
 
   /** After an edit (already stamped in its transaction): retention alarm and key index. */
   private async afterEdit(summary: IndexSummary): Promise<void> {
     await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
+    await this.syncIndex(summary, true);
+  }
+
+  /**
+   * Brings this sprite's `KeyIndex` entry up to date: adds it when it is not listed (a failed add
+   * at create, or an entry removed elsewhere), else touches it when `force` is set or the last
+   * touch is over `INDEX_TOUCH_MS` old. Failures are logged and retried by a later call, because
+   * the sprite itself is saved and a stale list entry is not worth failing a call over.
+   */
+  private async syncIndex(summary: IndexSummary | null, force: boolean): Promise<void> {
     const keyId = this.meta('key_id');
     const spriteId = this.meta('sprite_id');
     if (!keyId || !spriteId) return;
+    const listed = this.meta('index_listed') === '1';
+    const now = Date.now();
+    if (listed && !force && now - Number(this.meta('index_touched_at') ?? 0) < INDEX_TOUCH_MS) return;
     try {
-      await this.keyIndex(keyId).touch(spriteId, { width: summary.width, height: summary.height, frames: summary.frames, layers: summary.layers });
+      const current = summary ?? this.summaryOf(this.loadSession());
+      const counts: IndexSummary = { width: current.width, height: current.height, frames: current.frames, layers: current.layers };
+      const index = this.keyIndex(keyId);
+      const touched = listed && (await index.touch(spriteId, counts));
+      if (!touched) await index.add(this.listEntry(spriteId, counts));
+      // A destroy or expiry may have run during the awaits; do not leave its entry behind.
+      if (!this.hasSprite() || this.meta('sprite_id') !== spriteId) {
+        await index.remove(spriteId);
+        return;
+      }
+      this.setMeta('index_listed', 1);
+      this.setMeta('index_touched_at', now);
     } catch (e) {
-      // The edit is saved; a stale list entry is not worth failing the call over.
-      console.error(JSON.stringify({ event: 'key_index_touch_failed', sprite_id: spriteId, message: String(e) }));
+      console.error(JSON.stringify({ event: 'key_index_sync_failed', sprite_id: spriteId, message: String(e) }));
     }
+  }
+
+  private listEntry(spriteId: string, summary: IndexSummary): SpriteListEntry {
+    return {
+      sprite_id: spriteId,
+      name: this.meta('name') ?? '',
+      width: summary.width,
+      height: summary.height,
+      frames: summary.frames,
+      layers: summary.layers.length,
+      created_at: new Date(Number(this.meta('created_at'))).toISOString(),
+      last_used_at: new Date(Number(this.meta('last_used_at'))).toISOString(),
+    };
   }
 
   private async deleteEverything(): Promise<void> {
@@ -504,6 +542,9 @@ export class SpriteSession extends DurableObject<Env> {
       if (err.trapped) {
         console.error(JSON.stringify({ event: 'engine_trap', sprite_id: this.safeMeta('sprite_id'), message: err.message }));
         this.dropSession();
+        // In production `abort` throws and resets the object, so nothing after it runs here, and
+        // the caller sees a generic reset error rather than this EngineError. Callers must pass
+        // every stub failure through `parseEngineError`, which maps unknown errors to `internal`.
         this.ctx.abort('The sprite engine trapped; restarting');
       }
       throw err;
@@ -613,19 +654,18 @@ export class SpriteSession extends DurableObject<Env> {
 
   private writeDoc(bytes: Uint8Array): void {
     this.sql.exec('DELETE FROM doc_chunks');
-    chunks(bytes).forEach((part, i) => this.sql.exec('INSERT INTO doc_chunks (seq, data) VALUES (?, ?)', i, part));
+    forEachChunk(bytes, (i, part) => this.sql.exec('INSERT INTO doc_chunks (seq, data) VALUES (?, ?)', i, part));
   }
 
-  /** Stores a record inline when it fits one row, else in `record_chunks`. */
+  /** Stores a record inline when it is at most `INLINE_RECORD_BYTES`, else in `record_chunks`. */
   private writeRecord(seq: number, kind: RecordKind, bytes: Uint8Array): void {
     this.clearRecord(seq, kind);
-    if (bytes.length <= CHUNK_BYTES) {
+    if (bytes.length <= INLINE_RECORD_BYTES) {
       this.sql.exec(`UPDATE history SET ${kind} = ?, ${kind}_parts = 0 WHERE seq = ?`, toBuffer(bytes), seq);
       return;
     }
-    const parts = chunks(bytes);
-    parts.forEach((part, i) => this.sql.exec('INSERT INTO record_chunks (seq, kind, part, data) VALUES (?, ?, ?, ?)', seq, kind, i, part));
-    this.sql.exec(`UPDATE history SET ${kind} = NULL, ${kind}_parts = ? WHERE seq = ?`, parts.length, seq);
+    const parts = forEachChunk(bytes, (i, part) => this.sql.exec('INSERT INTO record_chunks (seq, kind, part, data) VALUES (?, ?, ?, ?)', seq, kind, i, part));
+    this.sql.exec(`UPDATE history SET ${kind} = NULL, ${kind}_parts = ? WHERE seq = ?`, parts, seq);
   }
 
   private clearRecord(seq: number, kind: RecordKind): void {
@@ -653,11 +693,14 @@ export class SpriteSession extends DurableObject<Env> {
   }
 }
 
-/** Splits bytes into `CHUNK_BYTES` pieces, each its own ArrayBuffer for SQLite. */
-function chunks(bytes: Uint8Array): ArrayBuffer[] {
-  const out: ArrayBuffer[] = [];
-  for (let at = 0; at < bytes.length; at += CHUNK_BYTES) out.push(toBuffer(bytes.subarray(at, at + CHUNK_BYTES)));
-  return out;
+/**
+ * Passes `bytes` to `insert` in `CHUNK_BYTES` pieces, copying one piece at a time so only one copy
+ * is alive beside the source buffer. Returns the number of pieces.
+ */
+function forEachChunk(bytes: Uint8Array, insert: (index: number, part: ArrayBuffer) => void): number {
+  let index = 0;
+  for (let at = 0; at < bytes.length; at += CHUNK_BYTES, index++) insert(index, toBuffer(bytes.subarray(at, at + CHUNK_BYTES)));
+  return index;
 }
 
 function toBuffer(bytes: Uint8Array): ArrayBuffer {

@@ -3,7 +3,7 @@ import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from 'c
 import { describe, expect, it, vi } from 'vitest';
 import { EngineError, parseEngineError } from '../engine';
 import type { KeyIndex } from '../key-index';
-import type { Op, SpriteSession } from '../sprite-session';
+import { CHUNK_BYTES, INDEX_TOUCH_MS, INLINE_RECORD_BYTES, type Op, type SpriteSession } from '../sprite-session';
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -52,6 +52,55 @@ async function docDigest(stub: DurableObjectStub<SpriteSession>): Promise<string
   const bytes = await storedDoc(stub);
   const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
   return `${bytes.length}:${[...hash].map((b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/** Rows of a second layer that bring a full 1024x1024 noise record just under 1 MiB. */
+const EXTRA_ROWS = 118;
+
+const NOISE_ALPHABET = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+const NOISE_LEGEND: Record<string, string> = Object.fromEntries(
+  [...NOISE_ALPHABET].map((c, i) => [c, `#${(i * 4).toString(16).padStart(2, '0')}${(255 - i * 3).toString(16).padStart(2, '0')}${(i * 2 + 7).toString(16).padStart(2, '0')}`]),
+);
+
+/** Ops that cover a `width` x `height` area of a layer with seeded noise, in 65536-cell strips. */
+function noiseOps(layer: string, width: number, height: number, seed: number): Op[] {
+  const rand = () => {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    return seed;
+  };
+  const stripRows = Math.max(1, Math.floor(65536 / width));
+  const ops: Op[] = [];
+  for (let y0 = 0; y0 < height; y0 += stripRows) {
+    const rows: string[] = [];
+    for (let y = y0; y < Math.min(height, y0 + stripRows); y++) {
+      const codes = new Array<number>(width);
+      for (let x = 0; x < width; x++) codes[x] = NOISE_ALPHABET.charCodeAt(rand() % NOISE_ALPHABET.length);
+      rows.push(String.fromCharCode(...codes));
+    }
+    ops.push(grid(layer, rows, NOISE_LEGEND, 0, y0));
+  }
+  return ops;
+}
+
+interface RecordStorage {
+  undo_len: number | null;
+  undo_parts: number;
+  redo_len: number | null;
+  redo_parts: number;
+  chunk_bytes: number;
+}
+
+async function recordStorage(stub: DurableObjectStub<SpriteSession>, seq: number): Promise<RecordStorage> {
+  return runInDurableObject(stub, (_i, state) => {
+    const row = state.storage.sql
+      .exec<{ undo_len: number | null; undo_parts: number; redo_len: number | null; redo_parts: number }>(
+        'SELECT length(undo) AS undo_len, undo_parts, length(redo) AS redo_len, redo_parts FROM history WHERE seq = ?',
+        seq,
+      )
+      .one();
+    const chunk = state.storage.sql.exec<{ n: number | null }>('SELECT sum(length(data)) AS n FROM record_chunks WHERE seq = ?', seq).one();
+    return { ...row, chunk_bytes: chunk.n ?? 0 };
+  });
 }
 
 async function metaValue(stub: DurableObjectStub<SpriteSession>, key: string): Promise<string | undefined> {
@@ -269,6 +318,117 @@ describe('SpriteSession', () => {
     expect(await stub.read(regions[2]!)).toEqual(before[2]);
   }, 60_000);
 
+  // A row holding an inline undo and an inline redo of almost 1 MiB each passed the 2 MB row limit,
+  // so the undo transaction failed on every retry and history below it was stuck. Each case draws
+  // noise twice over a full layer plus `extra` rows of a second layer, so both records of the
+  // second edit are about the same size.
+  for (const [name, width, height, extra, inline] of [
+    ['record_pair_just_under_one_mib_undoes_and_redoes', 1024, 1024, EXTRA_ROWS, false],
+    ['record_pair_under_the_inline_limit_stays_inline', 340, 340, 0, true],
+  ] as const) {
+    it(name, async () => {
+      const { keyId, spriteId, stub } = newSprite();
+      await stub.create(keyId, spriteId, { width, height });
+      await stub.apply([addLayer('more')], 'layer');
+      const draw = (seed: number) => [...noiseOps('Layer 1', width, height, seed), ...(extra ? noiseOps('more', width, extra, seed + 100) : [])];
+      await stub.apply(draw(1), 'noise a');
+      const afterA = await docDigest(stub);
+      await stub.apply(draw(2), 'noise b');
+      const before = await recordStorage(stub, 3);
+      const size = (before.undo_len ?? 0) + before.chunk_bytes;
+      if (inline) {
+        expect(size).toBeLessThanOrEqual(INLINE_RECORD_BYTES);
+        expect(before).toMatchObject({ undo_len: size, undo_parts: 0 });
+      } else {
+        expect(size).toBeGreaterThan(CHUNK_BYTES - 16 * 1024);
+        expect(size).toBeLessThanOrEqual(CHUNK_BYTES);
+        expect(before).toMatchObject({ undo_len: null, undo_parts: 1, chunk_bytes: size });
+      }
+
+      expect((await stub.undo()).undone).toBe(true);
+      expect(await docDigest(stub)).toBe(afterA);
+      const undone = await recordStorage(stub, 3);
+      expect(undone.undo_len).toBeNull();
+      expect(undone.undo_parts).toBe(0);
+      if (inline) expect(undone).toMatchObject({ redo_parts: 0, redo_len: expect.any(Number) });
+      else expect(undone).toMatchObject({ redo_len: null, redo_parts: 1 });
+
+      await evictDurableObject(stub);
+      expect((await stub.redo()).undone).toBe(true);
+      expect((await stub.undo()).undone).toBe(true);
+      expect((await stub.undo()).label).toBe('noise a');
+    }, 60_000);
+  }
+
+  it('reads_refresh_the_index_at_most_hourly', async () => {
+    const { keyId, spriteId, stub } = newSprite(`key_read_touch_${Date.now()}`);
+    await stub.create(keyId, spriteId, { width: 4, height: 4 });
+    const old = '2000-01-01T00:00:00.000Z';
+    const ageEntry = () =>
+      runInDurableObject(keyIndex(keyId), (_i, state) => {
+        state.storage.sql.exec('UPDATE sprites SET last_used_at = ? WHERE sprite_id = ?', old, spriteId);
+      });
+    const lastUsed = async () => (await keyIndex(keyId).list()).find((e) => e.sprite_id === spriteId)!.last_used_at;
+
+    // Touched just now by create, so a read does not touch again.
+    await ageEntry();
+    await stub.summary();
+    expect(await lastUsed()).toBe(old);
+
+    // Over an hour since the last touch: a read refreshes the entry.
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("UPDATE meta SET value = ? WHERE key = 'index_touched_at'", String(Date.now() - INDEX_TOUCH_MS - 1000));
+    });
+    await stub.render({});
+    expect(Date.parse(await lastUsed())).toBeGreaterThan(Date.now() - 60_000);
+
+    // Edits always touch.
+    await ageEntry();
+    await stub.apply([addLayer('x')]);
+    expect(Date.parse(await lastUsed())).toBeGreaterThan(Date.now() - 60_000);
+  });
+
+  it('failed_index_add_is_logged_and_repaired_by_a_later_call', async () => {
+    const { keyId, spriteId, stub } = newSprite(`key_repair_${Date.now()}`);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await runInDurableObject(stub, async (instance) => {
+        const internals = instance as unknown as { keyIndex: (k: string) => unknown };
+        const real = internals.keyIndex.bind(instance);
+        internals.keyIndex = () => ({
+          add: () => Promise.reject(new Error('index down')),
+          touch: () => Promise.reject(new Error('index down')),
+          remove: () => Promise.resolve(),
+        });
+        try {
+          expect((await instance.create(keyId, spriteId, { width: 4, height: 4, name: 'lost' })).width).toBe(4);
+        } finally {
+          internals.keyIndex = real;
+        }
+      });
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining('key_index_sync_failed'));
+    } finally {
+      errors.mockRestore();
+    }
+    expect(await keyIndex(keyId).list()).toEqual([]);
+
+    // Any later call relists it, even a read inside the hourly window.
+    await stub.summary();
+    expect(await keyIndex(keyId).list()).toMatchObject([{ sprite_id: spriteId, name: 'lost', width: 4 }]);
+
+    // An entry removed elsewhere is re-added on the next edit, and a create on the existing id
+    // relists it before refusing.
+    await keyIndex(keyId).remove(spriteId);
+    await stub.apply([addLayer('y')]);
+    expect((await keyIndex(keyId).list()).map((e) => e.sprite_id)).toEqual([spriteId]);
+    await keyIndex(keyId).remove(spriteId);
+    await runInDurableObject(stub, (_i, state) => {
+      state.storage.sql.exec("DELETE FROM meta WHERE key = 'index_listed'");
+    });
+    expect((await rejection(stub.create(keyId, spriteId, { width: 4, height: 4 }))).code).toBe('invalid_input');
+    expect((await keyIndex(keyId).list()).map((e) => e.sprite_id)).toEqual([spriteId]);
+  });
+
   it('alarm_deletes_idle_sprite_and_index_entry', async () => {
     const { keyId, spriteId, stub } = newSprite('key_alarm');
     await stub.create(keyId, spriteId, { width: 4, height: 4, name: 'old' });
@@ -476,7 +636,7 @@ describe('KeyIndex', () => {
   it('touch on a missing entry does nothing', async () => {
     const index = keyIndex(`key_touch_${Date.now()}`);
     await runInDurableObject(index, async (instance: KeyIndex) => {
-      instance.touch('spr_missing', { width: 1, height: 1, frames: 1, layers: [] });
+      expect(instance.touch('spr_missing', { width: 1, height: 1, frames: 1, layers: [] })).toBe(false);
       expect(instance.list()).toEqual([]);
     });
   });

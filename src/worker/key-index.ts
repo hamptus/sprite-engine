@@ -13,6 +13,7 @@ export interface SpriteListEntry {
   /** Number of layers. */
   layers: number;
   created_at: string;
+  /** Last use: the last edit, or a read (reads refresh it at most once an hour). */
   last_used_at: string;
 }
 
@@ -62,9 +63,9 @@ export class KeyIndex extends DurableObject<Env> {
     );
   }
 
-  /** Updates a sprite's size, counts, and last use. Does nothing for an id that is not listed. */
-  touch(spriteId: string, summary: IndexSummary): void {
-    this.sql.exec(
+  /** Updates a sprite's size, counts, and last use. Returns false (and does nothing) for an id that is not listed. */
+  touch(spriteId: string, summary: IndexSummary): boolean {
+    return this.sql.exec(
       'UPDATE sprites SET width = ?, height = ?, frames = ?, layers = ?, last_used_at = ? WHERE sprite_id = ?',
       summary.width,
       summary.height,
@@ -72,7 +73,7 @@ export class KeyIndex extends DurableObject<Env> {
       summary.layers.length,
       new Date().toISOString(),
       spriteId,
-    );
+    ).rowsWritten > 0;
   }
 
   /** Removes a sprite. Removing an id that is not listed is not an error. */
