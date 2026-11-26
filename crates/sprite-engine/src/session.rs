@@ -444,17 +444,20 @@ impl Session {
     /// be kept. Files over the caps (1024 px per side, 512 frames, 256 layers, 32 MB of pixels)
     /// fail with `limit_exceeded`; unreadable files fail with `decode_failed`.
     pub fn import(bytes: &[u8], spec: &ImportSpec) -> Result<(Session, Vec<String>), EngineError> {
-        // Projects are the service's own storage format: a serialized document that skips every
-        // decoder check, so callers may not submit one.
-        if bytes.starts_with(b"SPST") || bytes.starts_with(b"{") {
-            return Err(EngineError::invalid(
-                "This file is a sprite project or JSON, which cannot be imported. Supported formats: .aseprite or .ase, PNG, GIF, and PNG sprite sheets (format \"sheet\"); palette files (.gpl, .pal, .hex) replace an existing sprite's palette.",
-            )
-            .with_details(serde_json::json!({ "supported": ["aseprite", "png", "gif", "sheet", "palette_gpl", "palette_pal", "palette_hex"] })));
-        }
         let name = import_name(&spec.filename);
         let (mut doc, mut warnings) = match &spec.format {
             ImportFormat::Auto => {
+                // Projects are the service's own storage format: a serialized document that skips
+                // every decoder check, so callers may not submit one. An .aseprite file starts with
+                // its little-endian size, so it can start with "{" too; its magic at bytes 4..6
+                // tells it apart. Explicit formats need no check: their decoders reject projects.
+                let aseprite_magic = bytes.len() >= 6 && u16::from_le_bytes([bytes[4], bytes[5]]) == 0xA5E0;
+                if bytes.starts_with(b"SPST\x01") || (bytes.starts_with(b"{") && !aseprite_magic) {
+                    return Err(EngineError::invalid(
+                        "This file is a sprite project or JSON, which cannot be imported. Supported formats: .aseprite or .ase, PNG, GIF, and PNG sprite sheets (format \"sheet\"); palette files (.gpl, .pal, .hex) replace an existing sprite's palette.",
+                    )
+                    .with_details(serde_json::json!({ "supported": ["aseprite", "png", "gif", "sheet", "palette_gpl", "palette_pal", "palette_hex"] })));
+                }
                 let filename = if spec.filename.is_empty() { "Imported" } else { spec.filename.as_str() };
                 let (mut doc, warnings) = import_any_document(filename, bytes).map_err(import_error)?;
                 if !spec.filename.is_empty() {

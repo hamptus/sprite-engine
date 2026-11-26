@@ -559,6 +559,34 @@ describe('SpriteSession', () => {
     expect((await stub.read({ include: ['history'] })).history).toEqual(read.history);
   });
 
+  it('sprite_deleted_during_export_is_sprite_not_found', async () => {
+    const { keyId, spriteId, stub } = newSprite();
+    await stub.create(keyId, spriteId, { width: 4, height: 4 });
+    await stub.apply([{ op: 'add_frame' }]);
+    // Delete the sprite from inside the first R2 write, as a concurrent destroy would.
+    const err = await runInDurableObject(stub, async (instance: SpriteSession) => {
+      const target = instance as unknown as { env: Env };
+      const files = target.env.FILES;
+      target.env = { ...target.env, FILES: new Proxy(files, {
+        get(r2, prop) {
+          if (prop === 'put') return async (...args: Parameters<R2Bucket['put']>) => {
+            await instance.destroy();
+            return r2.put(...args);
+          };
+          const value = Reflect.get(r2, prop) as unknown;
+          return typeof value === 'function' ? value.bind(r2) : value;
+        },
+      }) };
+      try {
+        return await rejection(instance.exportFiles({ format: 'png' }));
+      } finally {
+        target.env = { ...target.env, FILES: files };
+      }
+    });
+    expect(err.code).toBe('sprite_not_found');
+    expect((await env.FILES.list({ prefix: `exports/${keyId}/${spriteId}/` })).objects).toHaveLength(0);
+  });
+
   it('imported_nan_float_property_is_zeroed_and_survives_eviction', async () => {
     // An .aseprite file whose float property is NaN. JSON has no NaN, so before decode replaced it
     // the stored project held null there and the sprite failed to load after eviction.

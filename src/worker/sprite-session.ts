@@ -296,7 +296,8 @@ export class SpriteSession extends DurableObject<Env> {
   async exportFiles(opts: ExportOptions): Promise<StoredExportFile[]> {
     const session = this.loadSession();
     const job = this.engine(() => session.export_job(JSON.stringify(opts)));
-    const writer = new ExportWriter(this.env, this.meta('key_id')!, this.meta('sprite_id')!);
+    const spriteId = this.meta('sprite_id')!;
+    const writer = new ExportWriter(this.env, this.meta('key_id')!, spriteId);
     try {
       // The job holds its own view of the sprite, so edits made while a file uploads do not change it.
       for (let file = this.engine(() => job.next()); file; file = this.engine(() => job.next())) {
@@ -314,6 +315,12 @@ export class SpriteSession extends DurableObject<Env> {
       } catch (e) {
         console.error(JSON.stringify({ event: 'export_free_failed', message: String(e) }));
       }
+    }
+    // A destroy or expiry may have run while files uploaded; the sprite is gone, so say so.
+    if (!this.hasSprite() || this.meta('sprite_id') !== spriteId) {
+      await writer.discard();
+      this.requireSprite();
+      throw new EngineError('sprite_not_found', 'The sprite was deleted while it was being exported.');
     }
     return this.afterRead(writer.stored);
   }

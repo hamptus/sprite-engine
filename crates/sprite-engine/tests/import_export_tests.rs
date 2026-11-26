@@ -542,17 +542,43 @@ fn export_job_over_budget_fails_then_stops() {
 #[test]
 fn import_refuses_projects_and_json() {
     let project = session(4, 4).save().unwrap();
+    assert!(project.starts_with(b"SPST\x01"));
     let uncompressed = br#"{"name":"x"}"#.to_vec();
     for bytes in [project.clone(), uncompressed] {
-        for format in [json!("auto"), json!("aseprite"), json!("png")] {
+        let err = import(&bytes, json!({ "format": "auto" })).err().expect("refused");
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
+        assert!(err.message.contains("Supported formats"), "{}", err.message);
+        assert_eq!(err.details.as_ref().unwrap()["supported"][0], "aseprite");
+        // Explicit formats never load a project: their decoders reject it.
+        for format in ["aseprite", "png", "gif"] {
             let err = import(&bytes, json!({ "format": format })).err().expect("refused");
-            assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
-            assert!(err.message.contains("Supported formats"), "{}", err.message);
-            assert_eq!(err.details.as_ref().unwrap()["supported"][0], "aseprite");
+            assert_eq!(err.code, ErrorCode::DecodeFailed, "{format}: {err:?}");
         }
     }
     // Loading a saved project, the storage path, still works.
     assert!(Session::load(&project).is_ok());
+}
+
+#[test]
+fn aseprite_whose_size_starts_with_a_brace_imports() {
+    // An .aseprite file starts with its little-endian u32 size; a size whose low byte is 0x7B
+    // makes the file start with "{". Grow a layer name until the file has such a size.
+    let mut found = None;
+    for len in 1..600 {
+        let mut doc = Document::new("brace", 4, 4, ColorMode::Rgba).unwrap();
+        let id = doc.layers()[0].id;
+        doc.layer_mut(id).unwrap().name = "n".repeat(len);
+        let bytes = encode_aseprite(&doc).unwrap();
+        if bytes[0] == b'{' {
+            found = Some(bytes);
+            break;
+        }
+    }
+    let bytes = found.expect("an .aseprite file starting with '{'");
+    for format in ["auto", "aseprite"] {
+        let (s, _) = import(&bytes, json!({ "format": format })).unwrap_or_else(|e| panic!("{format}: {e:?}"));
+        assert_eq!(s.summary().width, 4);
+    }
 }
 
 #[test]
