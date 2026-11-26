@@ -85,7 +85,8 @@ fn aseprite_binary_full_feature_roundtrip_and_corrupt_rejection() {
         key_frame: 0,
         later_keys: Vec::new(),
         user_data: Default::default(),
-    });
+    })
+    .unwrap();
 
     let ase_bytes = encode_aseprite(&doc).expect("encode .aseprite");
     // Verify magic word 0xA5E0 at bytes 4..6!

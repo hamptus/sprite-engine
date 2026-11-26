@@ -679,7 +679,8 @@ fn mixed_tags_and_slices_doc() -> Document {
         key_frame: 0,
         later_keys: Vec::new(),
         user_data: UserData::default(),
-    });
+    })
+    .unwrap();
     doc.add_slice(Slice {
         id: 0,
         name: "noted".into(),
@@ -691,7 +692,8 @@ fn mixed_tags_and_slices_doc() -> Document {
             text: Some("note".into()),
             ..Default::default()
         },
-    });
+    })
+    .unwrap();
     doc
 }
 
@@ -876,7 +878,8 @@ fn all_slice_keys_roundtrip() {
             (2, k(3, 0, Some((0, 0, 0, 0)), Some((0, 0)))),
         ],
         user_data: UserData::default(),
-    });
+    })
+    .unwrap();
     doc.add_slice(Slice {
         id: 0,
         name: "late".into(),
@@ -885,7 +888,8 @@ fn all_slice_keys_roundtrip() {
         key_frame: 1,
         later_keys: Vec::new(),
         user_data: UserData::default(),
-    });
+    })
+    .unwrap();
     let doc2 = reencode(&doc);
     assert_eq!(doc2.slices().len(), 2);
     for (a, b) in doc.slices().iter().zip(doc2.slices()) {
@@ -1062,4 +1066,56 @@ fn warnings_are_capped() {
     let (_, warnings) = decode_aseprite_with_warnings("w", &bytes).unwrap();
     assert_eq!(warnings.len(), 65, "{warnings:?}");
     assert_eq!(warnings[64], "... and 136 more warnings");
+}
+
+/// A slice chunk payload named `s` with the given `(frame, x)` keys of size 2x2.
+fn slice_chunk(keys: &[(u32, i32)]) -> Vec<u8> {
+    let mut p = (keys.len() as u32).to_le_bytes().to_vec();
+    p.extend_from_slice(&[0; 8]);
+    p.extend_from_slice(&[1, 0, b's']);
+    for (frame, x) in keys {
+        p.extend_from_slice(&frame.to_le_bytes());
+        p.extend_from_slice(&x.to_le_bytes());
+        p.extend_from_slice(&0i32.to_le_bytes());
+        p.extend_from_slice(&2u32.to_le_bytes());
+        p.extend_from_slice(&2u32.to_le_bytes());
+    }
+    p
+}
+
+#[test]
+fn decoded_slice_keys_are_sorted_and_in_range() {
+    let mut doc = two_frame_doc();
+    doc.add_frame(100).unwrap();
+    let base = encode_aseprite(&doc).unwrap();
+    // Unsorted, one past the last frame, and two on the same frame.
+    let patched = insert_chunk(
+        &base,
+        0,
+        0x2022,
+        &slice_chunk(&[(2, 20), (0, 0), (7, 70), (2, 21)]),
+    );
+    let (doc2, warnings) = decode_aseprite_with_warnings("k", &patched).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("past the last frame")),
+        "{warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("repeated frames")),
+        "{warnings:?}"
+    );
+    let s = &doc2.slices()[0];
+    assert_eq!((s.key_frame, s.key.x), (0, 0));
+    let later: Vec<(usize, i32)> = s.later_keys.iter().map(|(f, k)| (*f, k.x)).collect();
+    assert_eq!(later, vec![(2, 21)]);
+    assert!(s.validate_keys(doc2.frame_count()).is_ok());
+
+    // A slice whose only key is out of range is dropped.
+    let patched = insert_chunk(&base, 0, 0x2022, &slice_chunk(&[(9, 1)]));
+    let (doc3, warnings) = decode_aseprite_with_warnings("k", &patched).unwrap();
+    assert!(doc3.slices().is_empty());
+    assert!(
+        warnings.iter().any(|w| w.contains("no keys")),
+        "{warnings:?}"
+    );
 }

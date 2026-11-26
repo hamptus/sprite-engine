@@ -219,6 +219,66 @@ impl Slice {
     pub fn keys_mut(&mut self) -> impl Iterator<Item = &mut SliceKey> {
         std::iter::once(&mut self.key).chain(self.later_keys.iter_mut().map(|(_, k)| k))
     }
+
+    /// Checks that every keyframe is inside `frame_count` and that `later_keys` is strictly
+    /// increasing by frame and after `key_frame`.
+    pub fn validate_keys(&self, frame_count: usize) -> Result<(), SpriteError> {
+        let mut prev: Option<usize> = None;
+        for frame in std::iter::once(self.key_frame).chain(self.later_keys.iter().map(|(f, _)| *f)) {
+            if frame >= frame_count {
+                return Err(SpriteError::FrameOutOfRange {
+                    frame,
+                    total: frame_count,
+                });
+            }
+            if prev.is_some_and(|p| frame <= p) {
+                return Err(SpriteError::InvalidArgument {
+                    message: format!(
+                        "Slice '{}' keyframes must be strictly increasing by frame (frame {frame} follows {})",
+                        self.name,
+                        prev.unwrap_or(0)
+                    ),
+                });
+            }
+            prev = Some(frame);
+        }
+        Ok(())
+    }
+
+    /// Moves every keyframe through `map` (`None` drops the key), then restores the ordering
+    /// invariant: keys are sorted by frame and when two land on the same frame the later one (in
+    /// the original order) wins. Returns false when no key is left.
+    fn retime_keys(&mut self, map: impl Fn(usize) -> Option<usize>) -> bool {
+        let mut keys: Vec<(usize, SliceKey)> = std::iter::once((self.key_frame, self.key.clone()))
+            .chain(std::mem::take(&mut self.later_keys))
+            .filter_map(|(f, k)| map(f).map(|f| (f, k)))
+            .collect();
+        keys.sort_by_key(|(f, _)| *f);
+        let mut deduped: Vec<(usize, SliceKey)> = Vec::with_capacity(keys.len());
+        for (f, k) in keys {
+            match deduped.last_mut() {
+                Some(last) if last.0 == f => *last = (f, k),
+                _ => deduped.push((f, k)),
+            }
+        }
+        let mut iter = deduped.into_iter();
+        let Some((f, k)) = iter.next() else {
+            return false;
+        };
+        self.key_frame = f;
+        self.key = k;
+        self.later_keys = iter.collect();
+        true
+    }
+}
+
+/// Scales a slice size, keeping 0 (hidden from that frame) as 0 and other sizes at least 1.
+fn scale_slice_size(size: u32, factor: f32) -> u32 {
+    if size == 0 {
+        0
+    } else {
+        (((size as f32) * factor).round() as u32).max(1)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -587,6 +647,9 @@ impl Document {
             return Err(SpriteError::InvalidArgument {
                 message: "Document must have at least one layer".into(),
             });
+        }
+        for slice in &self.slices {
+            slice.validate_keys(self.frames.len())?;
         }
         if self.palette.colors().is_empty() {
             return Err(SpriteError::PaletteError {
@@ -1581,6 +1644,10 @@ impl Document {
                 tag.to += 1;
             }
         }
+        // The copy at `insert_at` shows the same slice keys as its source frame.
+        for s in &mut self.slices {
+            s.retime_keys(|f| Some(if f >= insert_at { f + 1 } else { f }));
+        }
         self.active_frame = insert_at;
         Ok(insert_at)
     }
@@ -1648,6 +1715,17 @@ impl Document {
                 tag.to = (tag.to - 1).min(max_frame);
             }
             tag.from <= tag.to
+        });
+        // A key starting at the deleted frame keeps applying from the frame that took its place,
+        // unless the next frame had its own key, which then wins. When the last frame is deleted
+        // its key has nowhere to apply and is dropped; a slice left without keys is removed.
+        let new_len = self.frames.len();
+        self.slices.retain_mut(|s| {
+            s.retime_keys(|f| match f.cmp(&frame) {
+                std::cmp::Ordering::Greater => Some(f - 1),
+                _ if f >= new_len => None,
+                _ => Some(f),
+            })
         });
         if self.active_frame >= self.frames.len() {
             self.active_frame = max_frame;
@@ -1745,11 +1823,13 @@ impl Document {
 
     // --- Slices & Onion Skin ---
 
-    pub fn add_slice(&mut self, mut slice: Slice) -> u32 {
+    /// Adds a slice and returns its new id. Fails if its keyframes are out of range or unsorted.
+    pub fn add_slice(&mut self, mut slice: Slice) -> Result<u32, SpriteError> {
+        slice.validate_keys(self.frames.len())?;
         let id = self.alloc_id();
         slice.id = id;
         self.slices.push(slice);
-        id
+        Ok(id)
     }
 
     pub fn update_slice(&mut self, slice: Slice) -> Result<(), SpriteError> {
@@ -1760,6 +1840,7 @@ impl Document {
             .ok_or_else(|| SpriteError::InvalidArgument {
                 message: format!("Slice {} not found", slice.id),
             })?;
+        slice.validate_keys(self.frames.len())?;
         *existing = slice;
         Ok(())
     }
@@ -1860,8 +1941,8 @@ impl Document {
             for key in s.keys_mut() {
                 key.x = ((key.x as f32) * sx).round() as i32;
                 key.y = ((key.y as f32) * sy).round() as i32;
-                key.width = (((key.width as f32) * sx).round() as u32).max(1);
-                key.height = (((key.height as f32) * sy).round() as u32).max(1);
+                key.width = scale_slice_size(key.width, sx);
+                key.height = scale_slice_size(key.height, sy);
             }
         }
         self.width = new_width;

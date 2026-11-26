@@ -1763,7 +1763,32 @@ fn decode_impl(
                             },
                         ));
                     }
-                    let mut keys = keys.into_iter();
+                    let before = keys.len();
+                    keys.retain(|(f, _)| *f < num_frames);
+                    if keys.len() != before {
+                        warnings.push(format!(
+                            "Slice '{slice_name}' has {} keys at frames past the last frame ({}); dropped",
+                            before - keys.len(),
+                            num_frames - 1
+                        ));
+                    }
+                    // Keys are applied in frame order; on a repeated frame the later key wins.
+                    keys.sort_by_key(|(f, _)| *f);
+                    let before = keys.len();
+                    let mut deduped: Vec<(usize, SliceKey)> = Vec::new();
+                    for (f, k) in keys {
+                        match deduped.last_mut() {
+                            Some(last) if last.0 == f => *last = (f, k),
+                            _ => deduped.push((f, k)),
+                        }
+                    }
+                    if deduped.len() != before {
+                        warnings.push(format!(
+                            "Slice '{slice_name}' has {} keys on repeated frames; the last one per frame is kept",
+                            before - deduped.len()
+                        ));
+                    }
+                    let mut keys = deduped.into_iter();
                     match keys.next() {
                         Some((key_frame, key)) => {
                             slices.push(Slice {

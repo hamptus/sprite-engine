@@ -192,7 +192,8 @@ fn document_groups_z_index_linked_cels_promotion_and_tags() {
         key_frame: 0,
         later_keys: Vec::new(),
         user_data: Default::default(),
-    });
+    })
+    .unwrap();
     assert_eq!(doc.slices().len(), 1);
     assert_eq!(doc.slices()[0].id, slice_id);
 }
@@ -247,4 +248,139 @@ fn tilemap_layer_and_onion_skin_compositing() {
     assert!(ref_id > 0);
     assert_eq!(doc.composite_frame(1, true).get_pixel(5, 5).g, 200);
     assert_eq!(doc.composite_frame(1, false).get_pixel(5, 5), Rgba::TRANSPARENT);
+}
+
+fn slice_key(x: i32, size: u32) -> SliceKey {
+    SliceKey {
+        x,
+        y: 0,
+        width: size,
+        height: size,
+        center: None,
+        pivot: None,
+    }
+}
+
+fn keyed_slice(later_keys: Vec<(usize, SliceKey)>) -> Slice {
+    Slice {
+        id: 0,
+        name: "keyed".into(),
+        color: Rgba::new(1, 2, 3, 255),
+        key: slice_key(0, 4),
+        key_frame: 0,
+        later_keys,
+        user_data: Default::default(),
+    }
+}
+
+fn three_frame_doc() -> Document {
+    let mut doc = Document::new("Keys", 8, 8, ColorMode::Rgba).unwrap();
+    doc.add_frame(100).unwrap();
+    doc.add_frame(100).unwrap();
+    doc
+}
+
+#[test]
+fn resize_keeps_hidden_slice_keys_hidden() {
+    let mut doc = three_frame_doc();
+    doc.add_slice(keyed_slice(vec![
+        (1, slice_key(2, 0)),
+        (2, slice_key(2, 3)),
+    ]))
+    .unwrap();
+    doc.resize_sprite_nearest(16, 16).unwrap();
+    let s = &doc.slices()[0];
+    assert_eq!((s.key.width, s.key.height), (8, 8));
+    assert_eq!(
+        (s.later_keys[0].1.width, s.later_keys[0].1.height),
+        (0, 0),
+        "hidden key must stay hidden"
+    );
+    assert_eq!((s.later_keys[1].1.width, s.later_keys[1].1.height), (6, 6));
+    // Shrinking keeps nonzero sizes at least 1.
+    doc.resize_sprite_nearest(1, 1).unwrap();
+    let s = &doc.slices()[0];
+    assert_eq!(s.later_keys[0].1.width, 0);
+    assert_eq!(s.later_keys[1].1.width, 1);
+    doc.resize_canvas(4, 4, 1, 1).unwrap();
+    assert_eq!(doc.slices()[0].later_keys[0].1.width, 0);
+}
+
+#[test]
+fn add_and_update_slice_reject_bad_keyframes() {
+    let mut doc = three_frame_doc();
+    assert_eq!(
+        doc.add_slice(keyed_slice(vec![(3, slice_key(0, 1))])),
+        Err(SpriteError::FrameOutOfRange { frame: 3, total: 3 })
+    );
+    assert!(matches!(
+        doc.add_slice(keyed_slice(vec![
+            (2, slice_key(0, 1)),
+            (1, slice_key(0, 1))
+        ])),
+        Err(SpriteError::InvalidArgument { .. })
+    ));
+    assert!(matches!(
+        doc.add_slice(keyed_slice(vec![(0, slice_key(0, 1))])),
+        Err(SpriteError::InvalidArgument { .. })
+    ));
+    let mut late = keyed_slice(Vec::new());
+    late.key_frame = 5;
+    assert_eq!(
+        doc.add_slice(late),
+        Err(SpriteError::FrameOutOfRange { frame: 5, total: 3 })
+    );
+    assert!(doc.slices().is_empty());
+
+    let id = doc
+        .add_slice(keyed_slice(vec![(2, slice_key(1, 1))]))
+        .unwrap();
+    let mut changed = doc.slices()[0].clone();
+    changed.later_keys = vec![(9, slice_key(1, 1))];
+    assert_eq!(
+        doc.update_slice(changed),
+        Err(SpriteError::FrameOutOfRange { frame: 9, total: 3 })
+    );
+    assert_eq!(doc.slices()[0].id, id);
+    assert_eq!(doc.slices()[0].later_keys[0].0, 2);
+}
+
+#[test]
+fn frame_edits_keep_slice_keyframes_valid() {
+    let mut doc = three_frame_doc();
+    doc.add_slice(keyed_slice(vec![
+        (1, slice_key(1, 2)),
+        (2, slice_key(2, 2)),
+    ]))
+    .unwrap();
+    // Duplicating frame 0 inserts at 1: the keys at 1 and 2 move to 2 and 3.
+    doc.duplicate_frame(0).unwrap();
+    let frames: Vec<usize> = doc.slices()[0].later_keys.iter().map(|(f, _)| *f).collect();
+    assert_eq!(frames, vec![2, 3]);
+    assert_eq!(doc.slices()[0].key_at(1).map(|k| k.x), Some(0));
+    // Deleting frame 2 moves the frame 3 key onto frame 2, replacing the deleted key.
+    doc.delete_frame(2).unwrap();
+    let keys: Vec<(usize, i32)> = doc.slices()[0]
+        .later_keys
+        .iter()
+        .map(|(f, k)| (*f, k.x))
+        .collect();
+    assert_eq!(keys, vec![(2, 2)]);
+    doc.delete_frame(2).unwrap();
+    doc.delete_frame(1).unwrap();
+    assert_eq!(doc.frame_count(), 1);
+    assert!(doc.slices()[0].validate_keys(1).is_ok());
+    assert!(doc.validate().is_ok());
+}
+
+#[test]
+fn deleting_the_only_frame_of_a_slice_removes_it() {
+    let mut doc = three_frame_doc();
+    let mut late = keyed_slice(Vec::new());
+    late.key_frame = 2;
+    doc.add_slice(late).unwrap();
+    doc.add_slice(keyed_slice(Vec::new())).unwrap();
+    doc.delete_frame(2).unwrap();
+    assert_eq!(doc.slices().len(), 1);
+    assert_eq!(doc.slices()[0].key_frame, 0);
 }
