@@ -2,6 +2,7 @@ use crate::{
     blend::{blend_pixel, BlendMode},
     canvas::CanvasBuffer,
     error::SpriteError,
+    userdata::UserData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -69,6 +70,41 @@ pub struct Tileset {
     pub tile_height: u32,
     /// `tiles[0]` is always the empty transparent tile.
     pub tiles: Vec<CanvasBuffer>,
+    /// Aseprite tileset flags. Bit 4 (tile 0 is the empty tile) is set for new tilesets. Bits 1 and 2
+    /// are recomputed when saving.
+    #[serde(default = "default_tileset_flags")]
+    pub flags: u32,
+    /// Number shown in the UI for tile 1 (Aseprite "base index"). Display only.
+    #[serde(default = "default_base_index")]
+    pub base_index: i16,
+    /// Link to a tileset stored in an external file, if any.
+    #[serde(default)]
+    pub external: Option<ExternalTilesetRef>,
+    #[serde(default)]
+    pub user_data: UserData,
+    /// User data per tile, by tile index. Shorter than `tiles` when trailing tiles have none.
+    #[serde(default)]
+    pub tile_user_data: Vec<UserData>,
+}
+
+/// Aseprite flag 4: tilemaps using this tileset treat tile id 0 as the empty tile.
+pub const TILESET_FLAG_EMPTY_TILE_ZERO: u32 = 4;
+
+fn default_tileset_flags() -> u32 {
+    TILESET_FLAG_EMPTY_TILE_ZERO
+}
+
+fn default_base_index() -> i16 {
+    1
+}
+
+/// Reference from a tileset to an entry of the external files list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalTilesetRef {
+    /// Id of the entry in `Document::external_files`.
+    pub file_id: u32,
+    /// Tileset id inside the external file.
+    pub tileset_id: u32,
 }
 
 impl Tileset {
@@ -80,6 +116,11 @@ impl Tileset {
             tile_width,
             tile_height,
             tiles: vec![empty],
+            flags: TILESET_FLAG_EMPTY_TILE_ZERO,
+            base_index: 1,
+            external: None,
+            user_data: UserData::default(),
+            tile_user_data: Vec::new(),
         })
     }
 

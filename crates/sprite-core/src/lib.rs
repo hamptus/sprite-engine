@@ -13,5 +13,6 @@ pub mod selection;
 pub mod tilemap;
 pub mod tools;
 pub mod transform;
+pub mod userdata;
 
 pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");

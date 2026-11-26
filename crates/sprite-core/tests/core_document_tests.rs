@@ -189,6 +189,7 @@ fn document_groups_z_index_linked_cels_promotion_and_tags() {
             center: Some((2, 2, 2, 2)),
             pivot: Some((3, 3)),
         },
+        user_data: Default::default(),
     });
     assert_eq!(doc.slices().len(), 1);
     assert_eq!(doc.slices()[0].id, slice_id);

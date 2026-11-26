@@ -5,6 +5,7 @@ use crate::{
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind},
     error::{validate_dimensions, SpriteError},
     palette::Palette,
+    userdata::UserData,
 };
 use gif::{ColorOutput, DecodeOptions, DisposalMethod, Encoder, Frame as GifFrame, Repeat};
 use serde::{Deserialize, Serialize};
@@ -208,6 +209,8 @@ pub fn decode_gif(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {
         blend_mode: BlendMode::Normal,
         cels,
         reference: None,
+        uuid: None,
+        user_data: UserData::default(),
     };
 
     Document::from_decoded_parts(

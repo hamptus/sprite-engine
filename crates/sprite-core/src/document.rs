@@ -5,6 +5,7 @@ use crate::{
     error::{validate_dimensions, SpriteError},
     palette::Palette,
     tilemap::{TileGrid, TileRef, Tileset},
+    userdata::UserData,
 };
 use serde::{Deserialize, Serialize};
 
@@ -162,6 +163,8 @@ pub struct FrameTag {
     pub direction: PlaybackDirection,
     pub color: Rgba,
     pub repeat: u16,
+    #[serde(default)]
+    pub user_data: UserData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,6 +185,8 @@ pub struct Slice {
     pub name: String,
     pub color: Rgba,
     pub key: SliceKey,
+    #[serde(default)]
+    pub user_data: UserData,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +217,66 @@ pub struct Cel {
     pub x: i32,
     pub y: i32,
     pub data: CelData,
+    /// Precise bounds from the Aseprite cel extra chunk (0x2006), kept for round-trips.
+    #[serde(default)]
+    pub extra: Option<CelExtra>,
+    #[serde(default)]
+    pub user_data: UserData,
+}
+
+/// Aseprite cel extra data (chunk 0x2006). Positions and sizes are raw 16.16 fixed point values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CelExtra {
+    /// Bit 1 means the precise bounds are set.
+    pub flags: u32,
+    pub precise_x: i32,
+    pub precise_y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// Color profile of the sprite (Aseprite chunk 0x2007).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorProfile {
+    /// 0 = none, 1 = sRGB, 2 = embedded ICC profile.
+    pub profile_type: u16,
+    /// Bit 1 means `fixed_gamma` is used.
+    pub flags: u16,
+    /// Gamma as raw 16.16 fixed point (`0x0001_0000` is 1.0, linear).
+    pub fixed_gamma: i32,
+    /// ICC profile bytes, used when `profile_type` is 2.
+    pub icc: Vec<u8>,
+}
+
+impl ColorProfile {
+    pub fn srgb() -> Self {
+        Self {
+            profile_type: 1,
+            flags: 0,
+            fixed_gamma: 0,
+            icc: Vec::new(),
+        }
+    }
+}
+
+/// One entry of the Aseprite external files chunk (0x2008).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalFile {
+    /// Entry id referenced by tilesets, palettes, or extension properties.
+    pub id: u32,
+    /// 0 = palette, 1 = tileset, 2 = extension name for properties, 3 = extension for tile management.
+    pub kind: u8,
+    /// File name or extension id such as `publisher/ExtensionName`.
+    pub name: String,
+}
+
+/// A chunk the decoder does not interpret, kept byte for byte and written back in its frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawChunk {
+    pub frame: usize,
+    pub chunk_type: u16,
+    /// Chunk payload, without the 6-byte size and type header.
+    pub data: Vec<u8>,
 }
 
 impl Cel {
@@ -222,6 +287,8 @@ impl Cel {
             x: 0,
             y: 0,
             data: CelData::Empty,
+            extra: None,
+            user_data: UserData::default(),
         }
     }
 
@@ -232,6 +299,8 @@ impl Cel {
             x: 0,
             y: 0,
             data: CelData::Image(buf),
+            extra: None,
+            user_data: UserData::default(),
         }
     }
 
@@ -242,6 +311,8 @@ impl Cel {
             x: 0,
             y: 0,
             data: CelData::Tilemap(grid),
+            extra: None,
+            user_data: UserData::default(),
         }
     }
 }
@@ -260,6 +331,11 @@ pub struct Layer {
     pub blend_mode: BlendMode,
     pub cels: Vec<Cel>,
     pub reference: Option<ReferenceImage>,
+    /// Aseprite layer UUID, present when the file header has flag 4.
+    #[serde(default)]
+    pub uuid: Option<[u8; 16]>,
+    #[serde(default)]
+    pub user_data: UserData,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -282,6 +358,16 @@ pub struct Document {
     pub grid: GridConfig,
     pub onion_skin: OnionSkinConfig,
     next_id: u32,
+    /// Sprite-level user data.
+    #[serde(default)]
+    pub user_data: UserData,
+    #[serde(default)]
+    pub color_profile: Option<ColorProfile>,
+    #[serde(default)]
+    pub external_files: Vec<ExternalFile>,
+    /// Unrecognized `.aseprite` chunks, preserved for pass-through on save.
+    #[serde(default)]
+    pub unknown_chunks: Vec<RawChunk>,
 }
 
 impl Document {
@@ -307,6 +393,8 @@ impl Document {
             blend_mode: BlendMode::Normal,
             cels: vec![Cel::with_image(initial_canvas)],
             reference: None,
+            uuid: None,
+            user_data: UserData::default(),
         };
         let palette = match color_mode {
             ColorMode::Grayscale => Palette::preset("grayscale-16").unwrap_or_default(),
@@ -332,6 +420,10 @@ impl Document {
             grid: GridConfig::default(),
             onion_skin: OnionSkinConfig::default(),
             next_id: 2,
+            user_data: UserData::default(),
+            color_profile: None,
+            external_files: Vec::new(),
+            unknown_chunks: Vec::new(),
         })
     }
 
@@ -375,6 +467,8 @@ impl Document {
                 blend_mode: BlendMode::Normal,
                 cels,
                 reference: None,
+                uuid: None,
+                user_data: UserData::default(),
             });
         }
         let max_id = layers
@@ -412,6 +506,10 @@ impl Document {
             grid,
             onion_skin: OnionSkinConfig::default(),
             next_id: max_id.saturating_add(1),
+            user_data: UserData::default(),
+            color_profile: None,
+            external_files: Vec::new(),
+            unknown_chunks: Vec::new(),
         };
         doc.validate()?;
         Ok(doc)
@@ -809,6 +907,8 @@ impl Document {
             blend_mode: BlendMode::Normal,
             cels,
             reference: None,
+            uuid: None,
+            user_data: UserData::default(),
         });
         self.active_layer_id = id;
         Ok(id)
@@ -839,6 +939,8 @@ impl Document {
             blend_mode: BlendMode::Normal,
             cels: Vec::new(),
             reference: None,
+            uuid: None,
+            user_data: UserData::default(),
         });
         Ok(id)
     }
@@ -881,6 +983,8 @@ impl Document {
             blend_mode: BlendMode::Normal,
             cels,
             reference: None,
+            uuid: None,
+            user_data: UserData::default(),
         });
         self.active_layer_id = layer_id;
         Ok((layer_id, tileset_id))
@@ -905,6 +1009,8 @@ impl Document {
             blend_mode: BlendMode::Normal,
             cels: Vec::new(),
             reference: Some(reference),
+            uuid: None,
+            user_data: UserData::default(),
         });
         Ok(id)
     }
@@ -987,6 +1093,8 @@ impl Document {
         let mut cloned = self.layers[idx].clone();
         let new_id = self.alloc_id();
         cloned.id = new_id;
+        // A UUID identifies one layer, so the copy must not reuse it.
+        cloned.uuid = None;
         cloned.name = format!("{} Copy", cloned.name);
         self.layers.insert(idx + 1, cloned);
         self.active_layer_id = new_id;
@@ -1097,6 +1205,8 @@ impl Document {
             blend_mode: BlendMode::Normal,
             cels,
             reference: None,
+            uuid: None,
+            user_data: UserData::default(),
         }];
         self.active_layer_id = id;
         Ok(id)
@@ -1323,6 +1433,8 @@ impl Document {
                             x: 0,
                             y: 0,
                             data: CelData::Linked { source_frame: src },
+                            extra: None,
+                            user_data: UserData::default(),
                         });
                     } else {
                         layer
@@ -1511,6 +1623,7 @@ impl Document {
             direction,
             color,
             repeat: 0,
+            user_data: UserData::default(),
         });
         Ok(id)
     }

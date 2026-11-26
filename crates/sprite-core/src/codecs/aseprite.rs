@@ -3,17 +3,19 @@ use crate::{
     canvas::CanvasBuffer,
     color::Rgba,
     document::{
-        Cel, CelData, ColorMode, Document, Frame, FrameTag, GridConfig, Layer, LayerId, LayerKind,
-        PlaybackDirection, Slice, SliceKey,
+        Cel, CelData, CelExtra, ColorMode, ColorProfile, Document, ExternalFile, Frame, FrameTag,
+        GridConfig, Layer, LayerId, LayerKind, PlaybackDirection, RawChunk, Slice, SliceKey,
     },
     error::{validate_dimensions, SpriteError},
     palette::Palette,
     tilemap::{
-        TileGrid, TileRef, Tileset, ASE_TILE_FLIP_DIAG, ASE_TILE_FLIP_X, ASE_TILE_FLIP_Y,
-        ASE_TILE_INDEX_MASK,
+        ExternalTilesetRef, TileGrid, TileRef, Tileset, ASE_TILE_FLIP_DIAG, ASE_TILE_FLIP_X,
+        ASE_TILE_FLIP_Y, ASE_TILE_INDEX_MASK,
     },
+    userdata::{PropertyMap, PropertyValue, UserData},
 };
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 
 const ASE_FILE_MAGIC: u16 = 0xA5E0;
@@ -23,12 +25,25 @@ const CHUNK_OLD_PALETTE_A: u16 = 0x0004;
 const CHUNK_OLD_PALETTE_B: u16 = 0x0011;
 const CHUNK_LAYER: u16 = 0x2004;
 const CHUNK_CEL: u16 = 0x2005;
+const CHUNK_CEL_EXTRA: u16 = 0x2006;
+const CHUNK_COLOR_PROFILE: u16 = 0x2007;
+const CHUNK_EXTERNAL_FILES: u16 = 0x2008;
 const CHUNK_TAGS: u16 = 0x2018;
 const CHUNK_PALETTE: u16 = 0x2019;
+const CHUNK_USER_DATA: u16 = 0x2020;
 const CHUNK_SLICE: u16 = 0x2022;
 const CHUNK_TILESET: u16 = 0x2023;
 
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
+
+const HEADER_FLAG_LAYER_OPACITY: u32 = 1;
+const HEADER_FLAG_LAYER_UUID: u32 = 4;
+
+const TILESET_FLAG_EXTERNAL: u32 = 1;
+const TILESET_FLAG_TILES_INSIDE: u32 = 2;
+
+const COLOR_PROFILE_ICC: u16 = 2;
+const EXTERNAL_KIND_EXTENSION: u8 = 2;
 
 fn ase_err(msg: impl Into<String>) -> SpriteError {
     SpriteError::CodecError {
@@ -114,6 +129,20 @@ impl<'a> BinReader<'a> {
         Ok(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    fn u64(&mut self) -> Result<u64, SpriteError> {
+        let b = self.take(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Ok(u64::from_le_bytes(a))
+    }
+
+    fn array16(&mut self) -> Result<[u8; 16], SpriteError> {
+        let b = self.take(16)?;
+        let mut a = [0u8; 16];
+        a.copy_from_slice(b);
+        Ok(a)
+    }
+
     fn string(&mut self) -> Result<String, SpriteError> {
         let len = self.u16()? as usize;
         let bytes = self.take(len)?;
@@ -175,6 +204,321 @@ fn write_chunk(frame_chunks: &mut Vec<u8>, chunk_type: u16, payload: &[u8]) {
     frame_chunks.extend_from_slice(payload);
 }
 
+/// Chunks of one frame being encoded.
+struct FrameChunks {
+    payload: Vec<u8>,
+    count: u32,
+}
+
+impl FrameChunks {
+    fn new() -> Self {
+        Self {
+            payload: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, chunk_type: u16, data: &[u8]) {
+        write_chunk(&mut self.payload, chunk_type, data);
+        self.count += 1;
+    }
+
+    fn push_user_data(&mut self, ud: &UserData, ext_ids: &BTreeMap<String, u32>) {
+        self.push(CHUNK_USER_DATA, &write_user_data(ud, ext_ids));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// User data (0x2020)
+// ---------------------------------------------------------------------------------------------
+
+const UD_HAS_TEXT: u32 = 1;
+const UD_HAS_COLOR: u32 = 2;
+const UD_HAS_PROPERTIES: u32 = 4;
+const MAX_PROPERTY_DEPTH: usize = 128;
+
+fn read_user_data(
+    r: &mut BinReader,
+    ext_names: &BTreeMap<u32, String>,
+    warnings: &mut Vec<String>,
+) -> Result<UserData, SpriteError> {
+    let flags = r.u32()?;
+    let mut ud = UserData::default();
+    if flags & UD_HAS_TEXT != 0 {
+        ud.text = Some(r.string()?);
+    }
+    if flags & UD_HAS_COLOR != 0 {
+        let c = r.take(4)?;
+        ud.color = Some(Rgba::new(c[0], c[1], c[2], c[3]));
+    }
+    if flags & UD_HAS_PROPERTIES != 0 {
+        let size = r.u32()? as usize;
+        if size < 8 {
+            return Err(ase_err(format!("User data properties size {size} is below 8")));
+        }
+        let block = r.take(size - 4)?;
+        let mut pr = BinReader::new(block);
+        let map_count = pr.u32()?;
+        for _ in 0..map_count {
+            let key = pr.u32()?;
+            let count = pr.u32()?;
+            let map = read_property_map(&mut pr, count, 0)?;
+            if key == 0 {
+                ud.properties.push((String::new(), map));
+            } else if let Some(name) = ext_names.get(&key) {
+                ud.properties.push((name.clone(), map));
+            } else {
+                warnings.push(format!(
+                    "Properties for unknown extension entry {key} dropped (no external files entry)"
+                ));
+            }
+        }
+    }
+    Ok(ud)
+}
+
+fn read_property_map(
+    r: &mut BinReader,
+    count: u32,
+    depth: usize,
+) -> Result<PropertyMap, SpriteError> {
+    let mut map = PropertyMap::new();
+    for _ in 0..count {
+        let name = r.string()?;
+        let ty = r.u16()?;
+        let value = read_property_value(r, ty, depth)?;
+        map.insert(name, value);
+    }
+    Ok(map)
+}
+
+fn read_property_value(
+    r: &mut BinReader,
+    ty: u16,
+    depth: usize,
+) -> Result<PropertyValue, SpriteError> {
+    if depth > MAX_PROPERTY_DEPTH {
+        return Err(ase_err("User data properties nested deeper than 128 levels"));
+    }
+    Ok(match ty {
+        0x0001 => PropertyValue::Bool(r.u8()? != 0),
+        0x0002 => PropertyValue::Int8(r.u8()? as i8),
+        0x0003 => PropertyValue::Uint8(r.u8()?),
+        0x0004 => PropertyValue::Int16(r.i16()?),
+        0x0005 => PropertyValue::Uint16(r.u16()?),
+        0x0006 => PropertyValue::Int32(r.i32()?),
+        0x0007 => PropertyValue::Uint32(r.u32()?),
+        0x0008 => PropertyValue::Int64(r.u64()? as i64),
+        0x0009 => PropertyValue::Uint64(r.u64()?),
+        0x000A => PropertyValue::Fixed(r.i32()?),
+        0x000B => PropertyValue::Float(f32::from_bits(r.u32()?)),
+        0x000C => PropertyValue::Double(f64::from_bits(r.u64()?)),
+        0x000D => PropertyValue::String(r.string()?),
+        0x000E => PropertyValue::Point {
+            x: r.i32()?,
+            y: r.i32()?,
+        },
+        0x000F => PropertyValue::Size {
+            width: r.i32()?,
+            height: r.i32()?,
+        },
+        0x0010 => PropertyValue::Rect {
+            x: r.i32()?,
+            y: r.i32()?,
+            width: r.i32()?,
+            height: r.i32()?,
+        },
+        0x0011 => {
+            let count = r.u32()?;
+            let elem_type = r.u16()?;
+            // Every element takes at least one byte, so a bogus count fails on EOF quickly.
+            let mut items = Vec::new();
+            for _ in 0..count {
+                let t = if elem_type == 0 { r.u16()? } else { elem_type };
+                items.push(read_property_value(r, t, depth + 1)?);
+            }
+            PropertyValue::Vector(items)
+        }
+        0x0012 => {
+            let count = r.u32()?;
+            PropertyValue::Map(read_property_map(r, count, depth + 1)?)
+        }
+        0x0013 => PropertyValue::Uuid(r.array16()?),
+        other => return Err(ase_err(format!("Unknown user data property type 0x{other:04X}"))),
+    })
+}
+
+fn write_user_data(ud: &UserData, ext_ids: &BTreeMap<String, u32>) -> Vec<u8> {
+    let mut w = BinWriter::with_capacity(16);
+    let mut flags = 0;
+    if ud.text.is_some() {
+        flags |= UD_HAS_TEXT;
+    }
+    if ud.color.is_some() {
+        flags |= UD_HAS_COLOR;
+    }
+    if !ud.properties.is_empty() {
+        flags |= UD_HAS_PROPERTIES;
+    }
+    w.u32(flags);
+    if let Some(text) = &ud.text {
+        w.string(text);
+    }
+    if let Some(c) = ud.color {
+        w.bytes(&[c.r, c.g, c.b, c.a]);
+    }
+    if !ud.properties.is_empty() {
+        let mut pw = BinWriter::with_capacity(64);
+        pw.u32(ud.properties.len() as u32);
+        for (ext, map) in &ud.properties {
+            let key = if ext.is_empty() {
+                0
+            } else {
+                ext_ids.get(ext).copied().unwrap_or(0)
+            };
+            pw.u32(key);
+            write_property_map(&mut pw, map);
+        }
+        w.u32((pw.buf.len() + 4) as u32);
+        w.bytes(&pw.buf);
+    }
+    w.buf
+}
+
+fn write_property_map(w: &mut BinWriter, map: &PropertyMap) {
+    w.u32(map.len() as u32);
+    for (name, value) in map {
+        w.string(name);
+        w.u16(value.type_id());
+        write_property_value(w, value);
+    }
+}
+
+fn write_property_value(w: &mut BinWriter, v: &PropertyValue) {
+    match v {
+        PropertyValue::Bool(b) => w.u8(u8::from(*b)),
+        PropertyValue::Int8(x) => w.u8(*x as u8),
+        PropertyValue::Uint8(x) => w.u8(*x),
+        PropertyValue::Int16(x) => w.i16(*x),
+        PropertyValue::Uint16(x) => w.u16(*x),
+        PropertyValue::Int32(x) | PropertyValue::Fixed(x) => w.i32(*x),
+        PropertyValue::Uint32(x) => w.u32(*x),
+        PropertyValue::Int64(x) => w.bytes(&x.to_le_bytes()),
+        PropertyValue::Uint64(x) => w.bytes(&x.to_le_bytes()),
+        PropertyValue::Float(x) => w.u32(x.to_bits()),
+        PropertyValue::Double(x) => w.bytes(&x.to_bits().to_le_bytes()),
+        PropertyValue::String(s) => w.string(s),
+        PropertyValue::Point { x, y } => {
+            w.i32(*x);
+            w.i32(*y);
+        }
+        PropertyValue::Size { width, height } => {
+            w.i32(*width);
+            w.i32(*height);
+        }
+        PropertyValue::Rect {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            w.i32(*x);
+            w.i32(*y);
+            w.i32(*width);
+            w.i32(*height);
+        }
+        PropertyValue::Vector(items) => {
+            w.u32(items.len() as u32);
+            let first = items.first().map(PropertyValue::type_id);
+            let uniform = first.filter(|t| items.iter().all(|i| i.type_id() == *t));
+            match uniform {
+                Some(t) => {
+                    w.u16(t);
+                    for item in items {
+                        write_property_value(w, item);
+                    }
+                }
+                None => {
+                    w.u16(0);
+                    for item in items {
+                        w.u16(item.type_id());
+                        write_property_value(w, item);
+                    }
+                }
+            }
+        }
+        PropertyValue::Map(map) => write_property_map(w, map),
+        PropertyValue::Uuid(u) => w.bytes(u),
+    }
+}
+
+/// Every extension key used by any user data in the document.
+fn collect_extension_keys(doc: &Document) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
+    let mut add = |ud: &UserData| {
+        for (k, _) in &ud.properties {
+            if !k.is_empty() {
+                keys.insert(k.clone());
+            }
+        }
+    };
+    add(&doc.user_data);
+    for l in doc.layers() {
+        add(&l.user_data);
+        for c in &l.cels {
+            add(&c.user_data);
+        }
+    }
+    for t in doc.tags() {
+        add(&t.user_data);
+    }
+    for s in doc.slices() {
+        add(&s.user_data);
+    }
+    for ts in doc.tilesets() {
+        add(&ts.user_data);
+        for u in &ts.tile_user_data {
+            add(u);
+        }
+    }
+    keys
+}
+
+/// External files to write, plus the entry id for every extension key. Extension keys without an
+/// entry get a new kind 2 entry.
+fn plan_external_files(doc: &Document) -> (Vec<ExternalFile>, BTreeMap<String, u32>) {
+    let mut files = doc.external_files.clone();
+    let mut ids = BTreeMap::new();
+    for f in &files {
+        if f.kind == EXTERNAL_KIND_EXTENSION {
+            ids.entry(f.name.clone()).or_insert(f.id);
+        }
+    }
+    let mut next_id = files.iter().map(|f| f.id).max().unwrap_or(0).saturating_add(1);
+    for key in collect_extension_keys(doc) {
+        if let std::collections::btree_map::Entry::Vacant(slot) = ids.entry(key) {
+            files.push(ExternalFile {
+                id: next_id,
+                kind: EXTERNAL_KIND_EXTENSION,
+                name: slot.key().clone(),
+            });
+            slot.insert(next_id);
+            next_id = next_id.saturating_add(1);
+        }
+    }
+    (files, ids)
+}
+
+/// User data with its color replaced by the object's own color, when the user data carries one.
+/// Aseprite reads tag and slice colors from the user data chunk.
+fn user_data_with_color(ud: &UserData, color: Rgba) -> UserData {
+    let mut out = ud.clone();
+    if out.color.is_some() {
+        out.color = Some(color);
+    }
+    out
+}
+
 fn collect_layers_dfs<'a>(
     all_layers: &'a [Layer],
     parent_id: Option<LayerId>,
@@ -196,6 +540,11 @@ fn collect_layers_dfs<'a>(
 }
 
 /// Encodes `Document` into a genuine Aseprite v1.3 `.ase` / `.aseprite` binary file (32-bit RGBA depth).
+///
+/// Chunk order follows what Aseprite writes: in the first frame the color profile, external files,
+/// palette, sprite user data, tilesets (each followed by its user data and its tiles' user data),
+/// layers, tags (followed by one user data chunk per tag), and slices; then the cels of every frame,
+/// each followed by its cel extra and user data. Preserved unknown chunks come last in their frame.
 pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     let width = doc.width().min(u16::MAX as u32) as u16;
     let height = doc.height().min(u16::MAX as u32) as u16;
@@ -204,20 +553,59 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     let mut ordered_layers: Vec<(&Layer, u16)> = Vec::new();
     let mut visited = std::collections::HashSet::with_capacity(doc.layers().len());
     collect_layers_dfs(doc.layers(), None, 0, &mut visited, &mut ordered_layers);
+    let write_uuids = ordered_layers.iter().any(|(l, _)| l.uuid.is_some());
 
     // Map tileset IDs to sequential 0-based indices for Layer chunks
     let tilesets = doc.tilesets();
+    let (external_files, ext_ids) = plan_external_files(doc);
 
     let mut frames_bytes = Vec::new();
 
     for frame_idx in 0..(frame_count as usize) {
-        let mut chunk_count = 0u32;
-        let mut frame_payload = Vec::new();
+        let mut fc = FrameChunks::new();
 
         if frame_idx == 0 {
-            // 1. Palette chunk (0x2019)
+            // Color profile chunk (0x2007)
+            if let Some(cp) = &doc.color_profile {
+                let mut w = BinWriter::with_capacity(20 + cp.icc.len());
+                w.u16(cp.profile_type);
+                w.u16(cp.flags);
+                w.i32(cp.fixed_gamma);
+                w.zeros(8);
+                if cp.profile_type == COLOR_PROFILE_ICC {
+                    w.u32(cp.icc.len() as u32);
+                    w.bytes(&cp.icc);
+                }
+                fc.push(CHUNK_COLOR_PROFILE, &w.buf);
+            }
+
+            // External files chunk (0x2008)
+            if !external_files.is_empty() {
+                let mut w = BinWriter::with_capacity(16 + external_files.len() * 32);
+                w.u32(external_files.len() as u32);
+                w.zeros(8);
+                for f in &external_files {
+                    w.u32(f.id);
+                    w.u8(f.kind);
+                    w.zeros(7);
+                    w.string(&f.name);
+                }
+                fc.push(CHUNK_EXTERNAL_FILES, &w.buf);
+            }
+
+            // Palette chunk (0x2019), followed by the sprite user data. Without a palette chunk the
+            // sprite user data still works: the decoder attaches leading user data to the sprite,
+            // so in that case it is written first in the frame.
             let colors = doc.palette.colors();
-            if !colors.is_empty() {
+            if colors.is_empty() {
+                if !doc.user_data.is_empty() {
+                    let mut lead = FrameChunks::new();
+                    lead.push_user_data(&doc.user_data, &ext_ids);
+                    lead.payload.extend_from_slice(&fc.payload);
+                    lead.count += fc.count;
+                    fc = lead;
+                }
+            } else {
                 let mut pw = BinWriter::with_capacity(20 + colors.len() * 6);
                 pw.u32(colors.len() as u32);
                 pw.u32(0);
@@ -230,11 +618,13 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     pw.u8(c.b);
                     pw.u8(c.a);
                 }
-                write_chunk(&mut frame_payload, CHUNK_PALETTE, &pw.buf);
-                chunk_count += 1;
+                fc.push(CHUNK_PALETTE, &pw.buf);
+                if !doc.user_data.is_empty() {
+                    fc.push_user_data(&doc.user_data, &ext_ids);
+                }
             }
 
-            // 2. Tileset chunks (0x2023)
+            // Tileset chunks (0x2023)
             for (ts_seq_idx, ts) in tilesets.iter().enumerate() {
                 let cap = (ts.tile_width as usize)
                     .checked_mul(ts.tile_height as usize)
@@ -246,22 +636,42 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     raw_tiles.extend_from_slice(tile_buf.raw_rgba());
                 }
                 let compressed = zlib_compress(&raw_tiles)?;
-                let mut tw = BinWriter::with_capacity(48 + compressed.len());
+                let mut flags = (ts.flags & !(TILESET_FLAG_EXTERNAL | TILESET_FLAG_TILES_INSIDE))
+                    | TILESET_FLAG_TILES_INSIDE;
+                if ts.external.is_some() {
+                    flags |= TILESET_FLAG_EXTERNAL;
+                }
+                let mut tw = BinWriter::with_capacity(56 + compressed.len());
                 tw.u32(ts_seq_idx as u32);
-                tw.u32(2); // Flag 2 = include tiles inside this file
+                tw.u32(flags);
                 tw.u32(ts.tiles.len() as u32);
                 tw.u16(ts.tile_width as u16);
                 tw.u16(ts.tile_height as u16);
-                tw.i16(1);
+                tw.i16(ts.base_index);
                 tw.zeros(14);
                 tw.string(&ts.name);
+                if let Some(ext) = ts.external {
+                    tw.u32(ext.file_id);
+                    tw.u32(ext.tileset_id);
+                }
                 tw.u32(compressed.len() as u32);
                 tw.bytes(&compressed);
-                write_chunk(&mut frame_payload, CHUNK_TILESET, &tw.buf);
-                chunk_count += 1;
+                fc.push(CHUNK_TILESET, &tw.buf);
+
+                // Aseprite reads one user data chunk per tile right after the tileset's own user
+                // data, so once the tileset chunk has user data every tile gets one too.
+                let any_tile_ud = ts.tile_user_data.iter().any(|u| !u.is_empty());
+                if !ts.user_data.is_empty() || any_tile_ud {
+                    fc.push_user_data(&ts.user_data, &ext_ids);
+                    let empty = UserData::default();
+                    for i in 0..ts.tiles.len() {
+                        let ud = ts.tile_user_data.get(i).unwrap_or(&empty);
+                        fc.push_user_data(ud, &ext_ids);
+                    }
+                }
             }
 
-            // 3. Layer chunks (0x2004)
+            // Layer chunks (0x2004)
             for &(layer, depth) in &ordered_layers {
                 let mut flags = 0u16;
                 if layer.visible {
@@ -281,7 +691,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     LayerKind::Group => 1,
                     LayerKind::Tilemap { .. } => 2,
                 };
-                let mut lw = BinWriter::with_capacity(32 + layer.name.len());
+                let mut lw = BinWriter::with_capacity(48 + layer.name.len());
                 lw.u16(flags);
                 lw.u16(layer_type);
                 lw.u16(depth);
@@ -298,11 +708,16 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                         .unwrap_or(0) as u32;
                     lw.u32(ts_idx);
                 }
-                write_chunk(&mut frame_payload, CHUNK_LAYER, &lw.buf);
-                chunk_count += 1;
+                if write_uuids {
+                    lw.bytes(&layer.uuid.unwrap_or([0; 16]));
+                }
+                fc.push(CHUNK_LAYER, &lw.buf);
+                if !layer.user_data.is_empty() {
+                    fc.push_user_data(&layer.user_data, &ext_ids);
+                }
             }
 
-            // 4. Tags chunk (0x2018)
+            // Tags chunk (0x2018), then one user data chunk per tag when any tag has user data
             if !doc.tags().is_empty() {
                 let mut tw = BinWriter::with_capacity(16 + doc.tags().len() * 24);
                 tw.u16(doc.tags().len() as u16);
@@ -319,11 +734,15 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     tw.u8(0);
                     tw.string(&tag.name);
                 }
-                write_chunk(&mut frame_payload, CHUNK_TAGS, &tw.buf);
-                chunk_count += 1;
+                fc.push(CHUNK_TAGS, &tw.buf);
+                if doc.tags().iter().any(|t| !t.user_data.is_empty()) {
+                    for tag in doc.tags() {
+                        fc.push_user_data(&user_data_with_color(&tag.user_data, tag.color), &ext_ids);
+                    }
+                }
             }
 
-            // 5. Slice chunks (0x2022)
+            // Slice chunks (0x2022)
             for slice in doc.slices() {
                 let mut flags = 0u32;
                 if slice.key.center.is_some() {
@@ -352,16 +771,19 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     sw.i32(px);
                     sw.i32(py);
                 }
-                write_chunk(&mut frame_payload, CHUNK_SLICE, &sw.buf);
-                chunk_count += 1;
+                fc.push(CHUNK_SLICE, &sw.buf);
+                if !slice.user_data.is_empty() {
+                    fc.push_user_data(&user_data_with_color(&slice.user_data, slice.color), &ext_ids);
+                }
             }
         }
 
-        // 6. Cel chunks (0x2005) for this frame
+        // Cel chunks (0x2005) for this frame, each followed by cel extra and user data
         for (layer_seq_idx, &(layer, _)) in ordered_layers.iter().enumerate() {
             let Some(cel) = layer.cels.get(frame_idx) else {
                 continue;
             };
+            let has_meta = cel.extra.is_some() || !cel.user_data.is_empty();
             match &cel.data {
                 CelData::Empty => continue,
                 CelData::Linked { source_frame } => {
@@ -374,14 +796,14 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     cw.i16(cel.z_index);
                     cw.zeros(5);
                     cw.u16(*source_frame as u16);
-                    write_chunk(&mut frame_payload, CHUNK_CEL, &cw.buf);
-                    chunk_count += 1;
+                    fc.push(CHUNK_CEL, &cw.buf);
                 }
                 CelData::Image(buf) => {
-                    if buf.is_empty() && !layer
-                        .cels
-                        .iter()
-                        .any(|c| matches!(c.data, CelData::Linked { source_frame } if source_frame == frame_idx))
+                    if buf.is_empty()
+                        && !has_meta
+                        && !layer.cels.iter().any(|c| {
+                            matches!(c.data, CelData::Linked { source_frame } if source_frame == frame_idx)
+                        })
                     {
                         continue;
                     }
@@ -397,8 +819,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     cw.u16(buf.width() as u16);
                     cw.u16(buf.height() as u16);
                     cw.bytes(&compressed);
-                    write_chunk(&mut frame_payload, CHUNK_CEL, &cw.buf);
-                    chunk_count += 1;
+                    fc.push(CHUNK_CEL, &cw.buf);
                 }
                 CelData::Tilemap(grid) => {
                     let mut raw = Vec::with_capacity(grid.cells.len() * 4);
@@ -423,27 +844,48 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     cw.u32(ASE_TILE_FLIP_DIAG);
                     cw.zeros(10);
                     cw.bytes(&compressed);
-                    write_chunk(&mut frame_payload, CHUNK_CEL, &cw.buf);
-                    chunk_count += 1;
+                    fc.push(CHUNK_CEL, &cw.buf);
                 }
+            }
+            if let Some(extra) = cel.extra {
+                let mut ew = BinWriter::with_capacity(36);
+                ew.u32(extra.flags);
+                ew.i32(extra.precise_x);
+                ew.i32(extra.precise_y);
+                ew.i32(extra.width);
+                ew.i32(extra.height);
+                ew.zeros(16);
+                fc.push(CHUNK_CEL_EXTRA, &ew.buf);
+            }
+            if !cel.user_data.is_empty() {
+                fc.push_user_data(&cel.user_data, &ext_ids);
             }
         }
 
-        let frame_total_bytes = (16 + frame_payload.len()) as u32;
+        // Preserved unknown chunks, in their original order
+        for raw in doc.unknown_chunks.iter().filter(|c| c.frame == frame_idx) {
+            fc.push(raw.chunk_type, &raw.data);
+        }
+
+        let frame_total_bytes = (16 + fc.payload.len()) as u32;
         let duration_ms = doc.frames()[frame_idx].duration_ms;
-        let old_chunks = chunk_count.min(0xFFFF) as u16;
+        let old_chunks = fc.count.min(0xFFFF) as u16;
         let mut fh = BinWriter::with_capacity(16);
         fh.u32(frame_total_bytes);
         fh.u16(ASE_FRAME_MAGIC);
         fh.u16(old_chunks);
         fh.u16(duration_ms);
         fh.zeros(2);
-        fh.u32(chunk_count);
+        fh.u32(fc.count);
 
         frames_bytes.extend_from_slice(&fh.buf);
-        frames_bytes.extend_from_slice(&frame_payload);
+        frames_bytes.extend_from_slice(&fc.payload);
     }
 
+    let mut header_flags = HEADER_FLAG_LAYER_OPACITY;
+    if write_uuids {
+        header_flags |= HEADER_FLAG_LAYER_UUID;
+    }
     let file_size = (128 + frames_bytes.len()) as u32;
     let mut header = BinWriter::with_capacity(128 + frames_bytes.len());
     header.u32(file_size);
@@ -452,7 +894,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     header.u16(width);
     header.u16(height);
     header.u16(32); // RGBA color depth
-    header.u32(1); // Layer opacity valid flag
+    header.u32(header_flags);
     header.u16(doc.frames().first().map(|f| f.duration_ms).unwrap_or(100));
     header.u32(0);
     header.u32(0);
@@ -531,8 +973,55 @@ fn expand_pixels_to_rgba(
     Ok(rgba)
 }
 
-/// Decodes a binary `.ase` / `.aseprite` file (RGBA, Grayscale, or Indexed) into a `Document`.
+/// Decodes a binary `.ase` / `.aseprite` file (RGBA, Grayscale, or Indexed) into a `Document`,
+/// discarding warnings.
 pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {
+    decode_aseprite_with_warnings(name, bytes).map(|(doc, _)| doc)
+}
+
+/// Decodes a binary `.ase` / `.aseprite` file and also returns a warning for every piece of data
+/// that could not be represented and was dropped.
+pub fn decode_aseprite_with_warnings(
+    name: &str,
+    bytes: &[u8],
+) -> Result<(Document, Vec<String>), SpriteError> {
+    let mut warnings = Vec::new();
+    let doc = decode_impl(name, bytes, &mut warnings)?;
+    Ok((doc, warnings))
+}
+
+/// The object a following user data chunk (0x2020) attaches to, per the Aseprite spec.
+#[derive(Clone, Copy)]
+enum LastObject {
+    None,
+    Sprite,
+    Layer(usize),
+    Cel(usize, usize),
+    /// Tags `next..end` still expect one user data chunk each.
+    Tags { next: usize, end: usize },
+    /// The first user data belongs to the tileset, the following ones to its tiles in order.
+    Tileset { index: usize, next_tile: Option<usize> },
+    Slice(usize),
+    /// An unknown chunk: its user data is preserved raw alongside it.
+    Raw,
+}
+
+#[derive(Clone, Copy)]
+enum UserDataTarget {
+    Sprite,
+    Layer(usize),
+    Cel(usize, usize),
+    Tag(usize),
+    Tileset(usize),
+    Tile(usize, usize),
+    Slice(usize),
+}
+
+fn decode_impl(
+    name: &str,
+    bytes: &[u8],
+    warnings: &mut Vec<String>,
+) -> Result<Document, SpriteError> {
     if bytes.len() < 128 {
         return Err(ase_err(format!(
             "File too small for 128-byte Aseprite header ({} bytes)",
@@ -583,6 +1072,11 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
     let mut tags: Vec<FrameTag> = Vec::new();
     let mut slices: Vec<Slice> = Vec::new();
     let mut tilesets: Vec<(u32, Tileset)> = Vec::new();
+    let mut color_profile: Option<ColorProfile> = None;
+    let mut external_files: Vec<ExternalFile> = Vec::new();
+    let mut unknown_chunks: Vec<RawChunk> = Vec::new();
+    let mut pending_user_data: Vec<(UserDataTarget, &[u8])> = Vec::new();
+    let mut palette_names_dropped = 0usize;
     let mut next_id = 1u32;
     let mut alloc_id = || {
         let id = next_id;
@@ -596,6 +1090,11 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
         }
         let frame_start = r.pos;
         let frame_bytes = r.u32()? as usize;
+        if frame_bytes < 16 {
+            return Err(ase_err(format!(
+                "Frame {frame_idx} declares {frame_bytes} bytes, less than its 16-byte header"
+            )));
+        }
         let frame_magic = r.u16()?;
         if frame_magic != ASE_FRAME_MAGIC {
             return Err(ase_err(format!(
@@ -629,6 +1128,18 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
             )));
         }
 
+        // Leading user data in the first frame belongs to the sprite.
+        let mut last = if frame_idx == 0 {
+            LastObject::Sprite
+        } else {
+            LastObject::None
+        };
+        let after_palette = if frame_idx == 0 {
+            LastObject::Sprite
+        } else {
+            LastObject::None
+        };
+
         for _ in 0..chunk_count {
             if r.pos + 6 > frame_end {
                 break;
@@ -648,13 +1159,13 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                 CHUNK_PALETTE => {
                     let new_size = (cr.u32()? as usize).min(4096);
                     let first = cr.u32()? as usize;
-                    let last = cr.u32()? as usize;
+                    let last_idx = cr.u32()? as usize;
                     let _ = cr.take(8)?;
                     if palette_colors.len() < new_size {
                         palette_colors.resize(new_size, Rgba::BLACK);
                     }
-                    if first <= last {
-                        let end_idx = last.min(new_size.saturating_sub(1));
+                    if first <= last_idx {
+                        let end_idx = last_idx.min(new_size.saturating_sub(1));
                         for slot in palette_colors.iter_mut().take(end_idx + 1).skip(first) {
                             let entry_flags = cr.u16()?;
                             let red = cr.u8()?;
@@ -663,12 +1174,18 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                             let alpha = cr.u8()?;
                             if (entry_flags & 1) != 0 {
                                 let _entry_name = cr.string()?;
+                                palette_names_dropped += 1;
                             }
                             *slot = Rgba::new(red, green, blue, alpha);
                         }
                     }
+                    last = after_palette;
                 }
-                CHUNK_OLD_PALETTE_A | CHUNK_OLD_PALETTE_B if palette_colors.is_empty() => {
+                CHUNK_OLD_PALETTE_A | CHUNK_OLD_PALETTE_B => {
+                    last = after_palette;
+                    if !palette_colors.is_empty() {
+                        continue;
+                    }
                     let packets = cr.u16()?;
                     let mut idx = 0usize;
                     let scale = if chunk_type == CHUNK_OLD_PALETTE_B { 4 } else { 1 };
@@ -696,16 +1213,23 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                     let num_tiles = (cr.u32()? as usize).min(4096);
                     let tw = (cr.u16()? as u32).max(1);
                     let th = (cr.u16()? as u32).max(1);
-                    let _base_idx = cr.i16()?;
+                    let base_index = cr.i16()?;
                     let _ = cr.take(14)?;
                     let ts_name = cr.string()?;
-                    if (ts_flags & 1) != 0 {
-                        let _ext_file = cr.u32()?;
-                        let _ext_id = cr.u32()?;
-                    }
+                    let external = if (ts_flags & TILESET_FLAG_EXTERNAL) != 0 {
+                        Some(ExternalTilesetRef {
+                            file_id: cr.u32()?,
+                            tileset_id: cr.u32()?,
+                        })
+                    } else {
+                        None
+                    };
                     let internal_id = alloc_id();
                     let mut ts = Tileset::new(internal_id, ts_name, tw, th)?;
                     ts.tiles.clear();
+                    ts.flags = ts_flags;
+                    ts.base_index = base_index;
+                    ts.external = external;
 
                     if (ts_flags & 2) != 0 && cr.remaining() >= 4 {
                         let comp_len = cr.u32()? as usize;
@@ -745,6 +1269,10 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                         ts.tiles.push(CanvasBuffer::new(tw, th)?);
                     }
                     tilesets.push((external_ts_id, ts));
+                    last = LastObject::Tileset {
+                        index: tilesets.len() - 1,
+                        next_tile: None,
+                    };
                 }
                 CHUNK_LAYER => {
                     let flags = cr.u16()?;
@@ -758,6 +1286,11 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                     let layer_name = cr.string()?;
                     let ts_file_idx = if layer_type == 2 && cr.remaining() >= 4 {
                         Some(cr.u32()?)
+                    } else {
+                        None
+                    };
+                    let uuid = if (header_flags & HEADER_FLAG_LAYER_UUID) != 0 {
+                        Some(cr.array16()?)
                     } else {
                         None
                     };
@@ -829,7 +1362,10 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                         blend_mode: BlendMode::from_aseprite_id(blend_id),
                         cels,
                         reference: None,
+                        uuid,
+                        user_data: UserData::default(),
                     });
+                    last = LastObject::Layer(layers.len() - 1);
                 }
                 CHUNK_CEL => {
                     let layer_idx = cr.u16()? as usize;
@@ -840,12 +1376,21 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                     let z_index = cr.i16()?;
                     let _ = cr.take(5)?;
 
+                    last = LastObject::None;
                     let Some(layer) = layers.get_mut(layer_idx) else {
+                        warnings.push(format!(
+                            "Cel in frame {frame_idx} references missing layer {layer_idx}; dropped"
+                        ));
                         continue;
                     };
                     if frame_idx >= layer.cels.len() {
+                        warnings.push(format!(
+                            "Cel in frame {frame_idx} on layer '{}' which holds no cels; dropped",
+                            layer.name
+                        ));
                         continue;
                     }
+                    last = LastObject::Cel(layer_idx, frame_idx);
 
                     match cel_type {
                         1 => {
@@ -860,6 +1405,8 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                                     data: CelData::Linked {
                                         source_frame: safe_src,
                                     },
+                                    extra: None,
+                                    user_data: UserData::default(),
                                 };
                             }
                         }
@@ -904,6 +1451,8 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                                 x: 0,
                                 y: 0,
                                 data: CelData::Image(full),
+                                extra: None,
+                                user_data: UserData::default(),
                             };
                         }
                         3 => {
@@ -942,12 +1491,20 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                                 x: cel_x,
                                 y: cel_y,
                                 data: CelData::Tilemap(grid),
+                                extra: None,
+                                user_data: UserData::default(),
                             };
                         }
-                        _ => {}
+                        other => {
+                            warnings.push(format!(
+                                "Unknown cel type {other} in frame {frame_idx} on layer '{}'; dropped",
+                                layer.name
+                            ));
+                        }
                     }
                 }
                 CHUNK_TAGS => {
+                    let first_tag = tags.len();
                     let count = cr.u16()? as usize;
                     let _ = cr.take(8)?;
                     for _ in 0..count {
@@ -969,14 +1526,25 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                             direction: PlaybackDirection::from_aseprite_id(dir),
                             color: Rgba::new(cr_r, cr_g, cr_b, 255),
                             repeat,
+                            user_data: UserData::default(),
                         });
                     }
+                    last = LastObject::Tags {
+                        next: first_tag,
+                        end: tags.len(),
+                    };
                 }
                 CHUNK_SLICE => {
                     let key_count = cr.u32()? as usize;
                     let flags = cr.u32()?;
                     let _ = cr.u32()?;
                     let slice_name = cr.string()?;
+                    last = LastObject::None;
+                    if key_count > 1 {
+                        warnings.push(format!(
+                            "Slice '{slice_name}' has {key_count} keys; only the first is kept"
+                        ));
+                    }
                     if key_count >= 1 {
                         let _frame_num = cr.u32()?;
                         let sx = cr.i32()?;
@@ -1005,13 +1573,198 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
                                 center,
                                 pivot,
                             },
+                            user_data: UserData::default(),
                         });
+                        last = LastObject::Slice(slices.len() - 1);
                     }
                 }
-                _ => {}
+                CHUNK_CEL_EXTRA => {
+                    let extra = CelExtra {
+                        flags: cr.u32()?,
+                        precise_x: cr.i32()?,
+                        precise_y: cr.i32()?,
+                        width: cr.i32()?,
+                        height: cr.i32()?,
+                    };
+                    match last {
+                        LastObject::Cel(l, f) => {
+                            if let Some(cel) = layers.get_mut(l).and_then(|l| l.cels.get_mut(f)) {
+                                cel.extra = Some(extra);
+                            }
+                        }
+                        _ => warnings.push(format!(
+                            "Cel extra chunk in frame {frame_idx} does not follow a cel; dropped"
+                        )),
+                    }
+                }
+                CHUNK_COLOR_PROFILE => {
+                    let profile_type = cr.u16()?;
+                    let flags = cr.u16()?;
+                    let fixed_gamma = cr.i32()?;
+                    let _ = cr.take(8)?;
+                    let icc = if profile_type == COLOR_PROFILE_ICC {
+                        let len = cr.u32()? as usize;
+                        cr.take(len)?.to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    color_profile = Some(ColorProfile {
+                        profile_type,
+                        flags,
+                        fixed_gamma,
+                        icc,
+                    });
+                    last = LastObject::None;
+                }
+                CHUNK_EXTERNAL_FILES => {
+                    let count = cr.u32()?;
+                    let _ = cr.take(8)?;
+                    for _ in 0..count {
+                        let id = cr.u32()?;
+                        let kind = cr.u8()?;
+                        let _ = cr.take(7)?;
+                        let name = cr.string()?;
+                        external_files.push(ExternalFile { id, kind, name });
+                    }
+                    last = LastObject::None;
+                }
+                CHUNK_USER_DATA => match last {
+                    LastObject::None => warnings.push(format!(
+                        "User data chunk in frame {frame_idx} follows no object; dropped"
+                    )),
+                    LastObject::Sprite => {
+                        pending_user_data.push((UserDataTarget::Sprite, payload));
+                        last = LastObject::None;
+                    }
+                    LastObject::Layer(i) => {
+                        pending_user_data.push((UserDataTarget::Layer(i), payload));
+                        last = LastObject::None;
+                    }
+                    LastObject::Cel(l, f) => {
+                        pending_user_data.push((UserDataTarget::Cel(l, f), payload));
+                        last = LastObject::None;
+                    }
+                    LastObject::Slice(i) => {
+                        pending_user_data.push((UserDataTarget::Slice(i), payload));
+                        last = LastObject::None;
+                    }
+                    LastObject::Tags { next, end } => {
+                        if next < end {
+                            pending_user_data.push((UserDataTarget::Tag(next), payload));
+                            last = LastObject::Tags { next: next + 1, end };
+                        } else {
+                            warnings.push(format!(
+                                "Extra user data chunk after the tags chunk in frame {frame_idx}; dropped"
+                            ));
+                        }
+                    }
+                    LastObject::Tileset { index, next_tile } => match next_tile {
+                        None => {
+                            pending_user_data.push((UserDataTarget::Tileset(index), payload));
+                            last = LastObject::Tileset {
+                                index,
+                                next_tile: Some(0),
+                            };
+                        }
+                        Some(t) => {
+                            pending_user_data.push((UserDataTarget::Tile(index, t), payload));
+                            last = LastObject::Tileset {
+                                index,
+                                next_tile: Some(t + 1),
+                            };
+                        }
+                    },
+                    LastObject::Raw => unknown_chunks.push(RawChunk {
+                        frame: frame_idx,
+                        chunk_type,
+                        data: payload.to_vec(),
+                    }),
+                },
+                _ => {
+                    unknown_chunks.push(RawChunk {
+                        frame: frame_idx,
+                        chunk_type,
+                        data: payload.to_vec(),
+                    });
+                    last = LastObject::Raw;
+                }
             }
         }
         r.pos = frame_end;
+    }
+
+    // Attach user data now that every external files entry is known.
+    let ext_names: BTreeMap<u32, String> = external_files
+        .iter()
+        .map(|f| (f.id, f.name.clone()))
+        .collect();
+    let mut sprite_user_data = UserData::default();
+    for (target, data) in pending_user_data {
+        let ud = match read_user_data(&mut BinReader::new(data), &ext_names, warnings) {
+            Ok(ud) => ud,
+            Err(e) => {
+                warnings.push(format!("Malformed user data chunk dropped: {e}"));
+                continue;
+            }
+        };
+        match target {
+            UserDataTarget::Sprite => sprite_user_data = ud,
+            UserDataTarget::Layer(i) => {
+                if let Some(l) = layers.get_mut(i) {
+                    l.user_data = ud;
+                }
+            }
+            UserDataTarget::Cel(l, f) => {
+                if let Some(cel) = layers.get_mut(l).and_then(|l| l.cels.get_mut(f)) {
+                    cel.user_data = ud;
+                }
+            }
+            UserDataTarget::Tag(i) => {
+                if let Some(t) = tags.get_mut(i) {
+                    if let Some(c) = ud.color {
+                        t.color = c;
+                    }
+                    t.user_data = ud;
+                }
+            }
+            UserDataTarget::Slice(i) => {
+                if let Some(s) = slices.get_mut(i) {
+                    if let Some(c) = ud.color {
+                        s.color = c;
+                    }
+                    s.user_data = ud;
+                }
+            }
+            UserDataTarget::Tileset(i) => {
+                if let Some((_, ts)) = tilesets.get_mut(i) {
+                    ts.user_data = ud;
+                }
+            }
+            UserDataTarget::Tile(i, t) => {
+                if let Some((_, ts)) = tilesets.get_mut(i) {
+                    if t < ts.tiles.len() {
+                        if ts.tile_user_data.len() <= t {
+                            ts.tile_user_data.resize(t + 1, UserData::default());
+                        }
+                        ts.tile_user_data[t] = ud;
+                    } else if !ud.is_empty() {
+                        warnings.push(format!(
+                            "User data for tile {t} of tileset '{}' which has {} tiles; dropped",
+                            ts.name,
+                            ts.tiles.len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    for (_, ts) in &mut tilesets {
+        while ts.tile_user_data.last().is_some_and(UserData::is_empty) {
+            ts.tile_user_data.pop();
+        }
+    }
+    if palette_names_dropped > 0 {
+        warnings.push(format!("{palette_names_dropped} palette entry names dropped"));
     }
 
     // Materialize empty image cels into blank CanvasBuffers for consistent layer structure
@@ -1040,7 +1793,7 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
         offset_y: grid_y,
     };
 
-    Document::from_decoded_parts(
+    let mut doc = Document::from_decoded_parts(
         name.trim_end_matches(".aseprite").trim_end_matches(".ase"),
         width,
         height,
@@ -1053,5 +1806,10 @@ pub fn decode_aseprite(name: &str, bytes: &[u8]) -> Result<Document, SpriteError
         slices,
         tilesets.into_iter().map(|(_, ts)| ts).collect(),
         grid,
-    )
+    )?;
+    doc.user_data = sprite_user_data;
+    doc.color_profile = color_profile;
+    doc.external_files = external_files;
+    doc.unknown_chunks = unknown_chunks;
+    Ok(doc)
 }

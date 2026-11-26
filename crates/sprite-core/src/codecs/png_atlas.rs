@@ -3,6 +3,7 @@ use crate::{
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind, PlaybackDirection},
     error::{validate_dimensions, SpriteError},
     palette::Palette,
+    userdata::UserData,
     blend::BlendMode,
 };
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,10 @@ pub fn decode_png_canvas(bytes: &[u8]) -> Result<CanvasBuffer, SpriteError> {
     let out_info = reader
         .next_frame(&mut raw)
         .map_err(|e| png_err(format!("PNG decode error: {e}")))?;
+    // Read through IEND so a file truncated after the image data is still reported as corrupt.
+    reader
+        .finish()
+        .map_err(|e| png_err(format!("PNG truncated or corrupt after image data: {e}")))?;
     let data = &raw[..out_info.buffer_size()];
 
     let px_count = (width as usize) * (height as usize);
@@ -99,6 +104,8 @@ pub fn import_png_document(name: &str, bytes: &[u8]) -> Result<Document, SpriteE
         blend_mode: BlendMode::Normal,
         cels: vec![Cel::with_image(canvas)],
         reference: None,
+        uuid: None,
+        user_data: UserData::default(),
     };
     Document::from_decoded_parts(
         name,
@@ -556,6 +563,8 @@ pub fn import_spritesheet_grid(
         blend_mode: BlendMode::Normal,
         cels,
         reference: None,
+        uuid: None,
+        user_data: UserData::default(),
     };
 
     Document::from_decoded_parts(

@@ -82,6 +82,7 @@ fn aseprite_binary_full_feature_roundtrip_and_corrupt_rejection() {
             center: Some((2, 2, 8, 8)),
             pivot: Some((6, 11)),
         },
+        user_data: Default::default(),
     });
 
     let ase_bytes = encode_aseprite(&doc).expect("encode .aseprite");
