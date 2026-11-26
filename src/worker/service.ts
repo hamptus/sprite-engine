@@ -2,7 +2,7 @@
 //
 // Isolation: Durable Object names are `${keyId}:${spriteId}` and R2 paths start with the key id. Both are built here only from the authenticated key id, never from caller input.
 
-import { EngineError, parseEngineError, type RenderedPreview } from './engine';
+import { EngineError, parseEngineError, requestTooLarge, type RenderedPreview } from './engine';
 import { base64ToBytes, randomId } from './encoding';
 import { publicError } from './errors';
 import { deleteUpload, signExport, takeUpload, type ExportedFile, type StoredExportFile } from './files';
@@ -174,11 +174,9 @@ function decodeInline(text: string): Uint8Array {
 }
 
 function inlineTooLarge(): EngineError {
-  return new EngineError(
-    'limit_exceeded',
+  return requestTooLarge(
     `Inline data_base64 may hold at most ${MAX_INLINE_BYTES} bytes (256 KB) once decoded. Upload larger files with POST /v1/uploads and import them by upload_id.`,
-    undefined,
-    { max_bytes: MAX_INLINE_BYTES },
+    MAX_INLINE_BYTES,
   );
 }
 

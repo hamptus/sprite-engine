@@ -86,7 +86,7 @@ Every route under `/v1` and `/mcp` needs the bearer token (default deny), except
 
 Request and result types are defined in `schema/engine.schema.json`, generated from the Rust types. Inline `data_base64` imports may be at most 256 KB decoded; larger files go through `POST /v1/uploads`. To replace an existing sprite's palette from a `.gpl`, `.pal`, or `.hex` file, import with `spec.format` set to `palette_gpl`, `palette_pal`, or `palette_hex` and give its `sprite_id`. Download links are signed with HMAC-SHA256 and expire 7 days after the export.
 
-Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `invalid_input`; 404 `sprite_not_found`, `upload_not_found`, or `not_found`; 413 `limit_exceeded`; 401 `unauthorized`; 403 `forbidden` (bad or expired download link); 500 `internal` (a generic message with an `error_id`; the detail is only logged); 400 for other engine errors.
+Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `invalid_input`, and `limit_exceeded` for a sprite or export limit (size, frames, layers, pixel data, export budget, read region); 413 `limit_exceeded` for a request too large to accept (a JSON body over 8 MB, an upload over 25 MB, or inline import data over 256 KB), with `details.what` set to `"request size"`; 411 `length_required` (an upload without `Content-Length`); 404 `sprite_not_found`, `upload_not_found`, or `not_found`; 401 `unauthorized`; 403 `forbidden` (bad or expired download link); 500 `internal` (a generic message with an `error_id`; the detail is only logged); 400 for other engine errors.
 
 ## Limits
 
@@ -98,6 +98,8 @@ Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `inv
 | Pixel data per sprite (RGBA bytes across all cels) | 32 MB |
 | Undo steps per sprite | 100, oldest dropped first |
 | Upload size | 25 MB |
+| Inline `data_base64` import | 256 KB decoded |
+| JSON request body | 8 MB |
 | Export size (all files of one export) | 64 MB |
 | Sprite retention | deleted 30 days after last use |
 | Export retention | 7 days (signed links and R2 lifecycle rule) |

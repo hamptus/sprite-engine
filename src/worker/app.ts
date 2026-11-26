@@ -29,7 +29,7 @@ export function createApp(): Hono<AppEnv> {
 
   app.onError((err, c) => {
     const e = publicError(err, c.req.routePath);
-    return c.json(e.toJSON(), statusFor(e.code));
+    return c.json(e.toJSON(), statusFor(e));
   });
 
   // A short signing secret would make download links forgeable, so nothing is served until it is fixed.

@@ -35,6 +35,16 @@ export const ERROR_CODES = [
 
 export type EngineErrorCode = (typeof ERROR_CODES)[number];
 
+/**
+ * `details.what` of a `limit_exceeded` error for a request that is too large to accept: a JSON body, an upload, or inline import data. HTTP answers these 413 and every other limit (sprite size, frames, layers, pixel bytes, export budget) 422.
+ */
+export const REQUEST_SIZE_LIMIT = 'request size';
+
+/** A `limit_exceeded` error for a request over `maxBytes`. */
+export function requestTooLarge(message: string, maxBytes: number): EngineError {
+  return new EngineError('limit_exceeded', message, undefined, { what: REQUEST_SIZE_LIMIT, max_bytes: maxBytes });
+}
+
 /** True when `code` is one of `ERROR_CODES`. */
 export function isErrorCode(code: unknown): code is EngineErrorCode {
   return typeof code === 'string' && (ERROR_CODES as readonly string[]).includes(code);

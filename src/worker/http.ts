@@ -2,7 +2,7 @@
 
 import { Hono, type Context } from 'hono';
 import type { AuthVariables } from './auth';
-import { EngineError, type EngineErrorCode } from './engine';
+import { EngineError, REQUEST_SIZE_LIMIT, requestTooLarge } from './engine';
 import { publicError } from './errors';
 import { bytesToBase64 } from './encoding';
 import { MAX_UPLOAD_BYTES, putUpload, safeFileName, uploadTooLarge, verifyFileToken } from './files';
@@ -13,9 +13,9 @@ export const MAX_JSON_BYTES = 8 * 1024 * 1024;
 
 type AppEnv = { Bindings: Env; Variables: AuthVariables };
 
-/** HTTP status for an error code. Engine errors not listed here are 400. */
-export function statusFor(code: EngineErrorCode): 400 | 401 | 403 | 404 | 411 | 413 | 422 | 500 {
-  switch (code) {
+/** HTTP status for an error. `limit_exceeded` is 413 for a request too large to accept and 422 for every engine limit. Engine errors not listed here are 400. */
+export function statusFor(err: EngineError): 400 | 401 | 403 | 404 | 411 | 413 | 422 | 500 {
+  switch (err.code) {
     case 'invalid_input':
       return 422;
     case 'sprite_not_found':
@@ -23,7 +23,7 @@ export function statusFor(code: EngineErrorCode): 400 | 401 | 403 | 404 | 411 | 
     case 'not_found':
       return 404;
     case 'limit_exceeded':
-      return 413;
+      return (err.details as { what?: unknown } | undefined)?.what === REQUEST_SIZE_LIMIT ? 413 : 422;
     case 'unauthorized':
       return 401;
     case 'forbidden':
@@ -44,7 +44,7 @@ export function createV1(): Hono<AppEnv> {
   v1.onError((err, c) => {
     // The route pattern, not the path, goes in the log: a file path holds a download token.
     const e = publicError(err, c.req.routePath);
-    return c.json(e.toJSON(), statusFor(e.code));
+    return c.json(e.toJSON(), statusFor(e));
   });
   v1.notFound((c) => c.json(new EngineError('not_found', `No route ${c.req.method} ${c.req.path}.`).toJSON(), 404));
 
@@ -137,7 +137,7 @@ function declaredLength(req: Request): number | undefined {
 
 /** Reads a JSON body of at most `MAX_JSON_BYTES`. An empty body is `{}`. */
 async function readJson(c: Context<AppEnv>): Promise<unknown> {
-  const bytes = await readBody(c.req.raw, MAX_JSON_BYTES, () => new EngineError('limit_exceeded', `JSON request bodies may be at most ${MAX_JSON_BYTES} bytes.`, undefined, { max_bytes: MAX_JSON_BYTES }));
+  const bytes = await readBody(c.req.raw, MAX_JSON_BYTES, () => requestTooLarge(`JSON request bodies may be at most ${MAX_JSON_BYTES} bytes.`, MAX_JSON_BYTES));
   const text = new TextDecoder().decode(bytes);
   if (text.trim() === '') return {};
   try {

@@ -5,7 +5,7 @@
 //
 // A download token is `<base64url(path)>.<expires_at unix seconds>.<base64url(HMAC-SHA256)>`, where the HMAC (keyed with `FILE_URL_SECRET`) covers `path|expires_at`.
 
-import { EngineError } from './engine';
+import { EngineError, requestTooLarge } from './engine';
 import { base64UrlDecode, base64UrlEncode, randomId } from './encoding';
 
 /** Largest upload, in bytes (25 MB). */
@@ -228,5 +228,5 @@ function hmacKey(env: Pick<Env, 'FILE_URL_SECRET'>): Promise<CryptoKey> {
 
 /** The `limit_exceeded` error for an upload over `MAX_UPLOAD_BYTES`. */
 export function uploadTooLarge(): EngineError {
-  return new EngineError('limit_exceeded', `Uploads may be at most ${MAX_UPLOAD_BYTES} bytes (25 MB).`, undefined, { max_bytes: MAX_UPLOAD_BYTES });
+  return requestTooLarge(`Uploads may be at most ${MAX_UPLOAD_BYTES} bytes (25 MB).`, MAX_UPLOAD_BYTES);
 }

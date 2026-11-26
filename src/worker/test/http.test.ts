@@ -160,7 +160,7 @@ describe('HTTP API', () => {
     }
     expect((await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { json: { ops } }))).status).toBe(200);
     const exported = await fetchWorker(`/v1/sprites/${id}/export`, authed(TOKEN_A, { json: { format: 'svg' } }));
-    expect(exported.status).toBe(413);
+    expect(exported.status).toBe(422);
     expect(await exported.json()).toMatchObject({ code: 'limit_exceeded', details: { what: 'export bytes' } });
     const left = await env.FILES.list({ prefix: `exports/key_a/${id}/` });
     expect(left.objects).toHaveLength(0);
@@ -255,7 +255,7 @@ describe('HTTP API', () => {
     for (let i = 0; i < big.length; i += 0x8000) binary += String.fromCharCode(...big.subarray(i, i + 0x8000));
     const res = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: btoa(binary) } }));
     expect(res.status).toBe(413);
-    expect(await res.json()).toMatchObject({ code: 'limit_exceeded' });
+    expect(await res.json()).toMatchObject({ code: 'limit_exceeded', details: { what: 'request size', max_bytes: 256 * 1024 } });
 
     // Exactly 256 KB is allowed through to the engine (which then fails to decode zeros).
     const atLimit = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: btoa(binary.slice(0, -1)) } }));
@@ -265,7 +265,7 @@ describe('HTTP API', () => {
   it('upload_over_25mb_413', async () => {
     const res = await fetchWorker('/v1/uploads', authed(TOKEN_A, { body: new Uint8Array(25 * 1024 * 1024 + 1) }));
     expect(res.status).toBe(413);
-    expect(await res.json()).toMatchObject({ code: 'limit_exceeded' });
+    expect(await res.json()).toMatchObject({ code: 'limit_exceeded', details: { what: 'request size' } });
     // Refused from the declared length alone, before any of the body is read.
     let pulled = 0;
     const endless = new ReadableStream<Uint8Array>({
@@ -320,6 +320,21 @@ describe('HTTP API', () => {
     expect(mismatch.status).toBe(422);
     expect(await mismatch.json()).toMatchObject({ code: 'invalid_input' });
     expect((await env.FILES.list({ prefix: 'uploads/key_a/' })).objects.length).toBe(before);
+  });
+
+  it('engine_limits_are_422_and_request_size_is_413', async () => {
+    const id = await createSprite({ width: 128, height: 128 });
+    // An engine limit (a read region over 64x64): the request was fine, the content is not.
+    const region = await fetchWorker(`/v1/sprites/${id}/read`, authed(TOKEN_A, { json: { include: ['pixels'], pixels: { target: { layer: 'Layer 1' }, region: { x: 0, y: 0, w: 65, h: 1 } } } }));
+    expect(region.status).toBe(422);
+    expect(await region.json()).toMatchObject({ code: 'limit_exceeded' });
+    const frames = await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { json: { ops: Array.from({ length: 512 }, () => ({ op: 'add_frame' })) } }));
+    expect(frames.status).toBe(422);
+    expect(await frames.json()).toMatchObject({ code: 'limit_exceeded', details: { what: 'frames' } });
+    // A JSON body over 8 MB is a request too large to accept.
+    const big = await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { body: `{"ops":[],"label":"${'x'.repeat(8 * 1024 * 1024)}"}`, headers: { 'content-type': 'application/json' } }));
+    expect(big.status).toBe(413);
+    expect(await big.json()).toMatchObject({ code: 'limit_exceeded', details: { what: 'request size', max_bytes: 8 * 1024 * 1024 } });
   });
 
   it('invalid_op_422_with_op_index', async () => {
