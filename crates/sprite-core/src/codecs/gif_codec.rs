@@ -3,7 +3,7 @@ use crate::{
     canvas::CanvasBuffer,
     color::Rgba,
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind},
-    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError,
+    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, LIMIT_EXPORT_BYTES, validate_dimensions, SpriteError,
         MAX_CANVAS_DIM,
     },
     palette::Palette,
@@ -28,16 +28,40 @@ pub struct GifExportOptions {
 
 pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, SpriteError> {
     let seq = doc.playback_sequence(opts.tag_id)?;
-    encode_gif_frames(doc, &seq, opts.scale, opts.repeat_infinite)
+    encode_gif_frames(doc, &seq, opts.scale, opts.repeat_infinite, u64::MAX)
+}
+
+/// Output buffer that refuses to grow past `cap` bytes.
+struct CappedVec {
+    buf: Vec<u8>,
+    cap: u64,
+    exceeded: bool,
+}
+
+impl std::io::Write for CappedVec {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() as u64 + data.len() as u64 > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::other("GIF output over the byte limit"));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// Encodes `frames` (sprite frame indexes, played in this order) as an animated GIF. Frames are
-/// composited one at a time.
+/// composited one at a time. Encoding stops with `LimitExceeded` (`LIMIT_EXPORT_BYTES`) as soon as
+/// the output would pass `max_bytes`.
 pub fn encode_gif_frames(
     doc: &Document,
     frames: &[usize],
     scale: u32,
     repeat_infinite: bool,
+    max_bytes: u64,
 ) -> Result<Vec<u8>, SpriteError> {
     if frames.is_empty() {
         return Err(SpriteError::InvalidArgument {
@@ -105,8 +129,12 @@ pub fn encode_gif_frames(
         global_rgb.extend_from_slice(&[c.r, c.g, c.b]);
     }
 
-    let mut out = Vec::new();
-    {
+    let mut out = CappedVec {
+        buf: Vec::new(),
+        cap: max_bytes,
+        exceeded: false,
+    };
+    let result = (|| -> Result<(), SpriteError> {
         let mut encoder = Encoder::new(&mut out, out_w, out_h, &global_rgb)
             .map_err(|e| gif_err(format!("GIF init error: {e}")))?;
         if repeat_infinite {
@@ -144,8 +172,16 @@ pub fn encode_gif_frames(
                 .write_frame(&frame)
                 .map_err(|e| gif_err(format!("GIF frame encode error: {e}")))?;
         }
+        encoder
+            .into_inner()
+            .map_err(|e| gif_err(format!("GIF finish error: {e}")))?;
+        Ok(())
+    })();
+    if out.exceeded {
+        return Err(SpriteError::limit(LIMIT_EXPORT_BYTES, max_bytes, out.buf.len() as u64 + 1));
     }
-    Ok(out)
+    result?;
+    Ok(out.buf)
 }
 
 pub fn decode_gif(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {

@@ -6,7 +6,8 @@ pub fn export_svg(canvas: &CanvasBuffer, scale: u32) -> String {
     let scale = scale.max(1);
     let w = canvas.width();
     let h = canvas.height();
-    let mut svg = String::with_capacity((w * h * 16) as usize);
+    // Grow as needed: a large mostly empty frame must not reserve memory for every pixel.
+    let mut svg = String::with_capacity(256);
     let _ = writeln!(
         svg,
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {} {}\" width=\"{}\" height=\"{}\" shape-rendering=\"crispEdges\">",
@@ -45,5 +46,6 @@ pub fn export_svg(canvas: &CanvasBuffer, scale: u32) -> String {
         }
     }
     svg.push_str("</svg>\n");
+    svg.shrink_to_fit();
     svg
 }

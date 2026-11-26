@@ -4,6 +4,7 @@ use crate::{
     apply::apply_op,
     error::{EngineError, ErrorCode},
     export::{ExportFile, ExportOptions},
+    refs::MAX_NAME_CHARS,
     ops::{BlendModeSpec, DirectionSpec, Op},
     read::{ReadRequest, ReadResult},
     refs::{parse_hex_color, resolve_color, ColorRef},
@@ -68,7 +69,7 @@ pub struct CreateSpec {
     /// Fill the first frame of the bottom layer (renamed `"Background"`) with this color.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<ColorRef>,
-    /// Sprite name. Defaults to `"Sprite"`.
+    /// Sprite name, at most 256 characters. Defaults to `"Sprite"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -155,6 +156,55 @@ fn import_error(e: SpriteError) -> EngineError {
             ))
         }
         other => EngineError::from(other),
+    }
+}
+
+/// Cuts `text` to `MAX_NAME_CHARS` characters, warning when it changes.
+fn shorten(text: &mut String, what: &str, warnings: &mut Vec<String>) {
+    if text.chars().count() > MAX_NAME_CHARS {
+        let cut: String = text.chars().take(MAX_NAME_CHARS).collect();
+        warnings.push(format!("{what} '{}...' was longer than {MAX_NAME_CHARS} characters and was shortened", cut.chars().take(32).collect::<String>()));
+        *text = cut;
+    }
+}
+
+fn shorten_user_data(ud: &mut sprite_core::userdata::UserData, what: &str, warnings: &mut Vec<String>) {
+    if let Some(text) = ud.text.as_mut() {
+        shorten(text, &format!("User data text of {what}"), warnings);
+    }
+}
+
+/// Shortens names and user data text over `MAX_NAME_CHARS` in an imported sprite, so imported
+/// sprites follow the same limits as edits.
+fn shorten_long_text(doc: &mut Document, warnings: &mut Vec<String>) {
+    shorten(&mut doc.name, "Sprite name", warnings);
+    shorten_user_data(&mut doc.user_data, "the sprite", warnings);
+    let ids: Vec<LayerId> = doc.layers().iter().map(|l| l.id).collect();
+    for id in ids {
+        if let Some(layer) = doc.layer_mut(id) {
+            shorten(&mut layer.name, "Layer name", warnings);
+            let label = format!("layer '{}'", layer.name.chars().take(32).collect::<String>());
+            shorten_user_data(&mut layer.user_data, &label, warnings);
+            for cel in &mut layer.cels {
+                shorten_user_data(&mut cel.user_data, &format!("a cel of {label}"), warnings);
+            }
+        }
+    }
+    let tag_ids: Vec<u32> = doc.tags().iter().map(|t| t.id).collect();
+    for id in tag_ids {
+        if let Some(tag) = doc.tag_mut(id) {
+            shorten(&mut tag.name, "Tag name", warnings);
+            shorten_user_data(&mut tag.user_data, "a tag", warnings);
+        }
+    }
+    let slices: Vec<sprite_core::document::Slice> = doc.slices().to_vec();
+    for mut slice in slices {
+        let before = warnings.len();
+        shorten(&mut slice.name, "Slice name", warnings);
+        shorten_user_data(&mut slice.user_data, "a slice", warnings);
+        if warnings.len() != before {
+            let _ = doc.update_slice(slice);
+        }
     }
 }
 
@@ -291,6 +341,7 @@ impl Session {
             ColorModeSpec::Grayscale => ColorMode::Grayscale,
         };
         let name = spec.name.clone().unwrap_or_else(|| "Sprite".into());
+        crate::refs::check_name("Sprite name", &name)?;
         let mut doc = Document::new(name, spec.width, spec.height, mode)?;
         if let Some(palette) = &spec.palette {
             doc.palette = build_palette(palette)?;
@@ -336,7 +387,7 @@ impl Session {
     /// fail with `limit_exceeded`; unreadable files fail with `decode_failed`.
     pub fn import(bytes: &[u8], spec: &ImportSpec) -> Result<(Session, Vec<String>), EngineError> {
         let name = import_name(&spec.filename);
-        let (doc, warnings) = match &spec.format {
+        let (mut doc, mut warnings) = match &spec.format {
             ImportFormat::Auto => {
                 let filename = if spec.filename.is_empty() { "Imported" } else { spec.filename.as_str() };
                 let (mut doc, warnings) = import_any_document(filename, bytes).map_err(import_error)?;
@@ -379,6 +430,7 @@ impl Session {
                 (import_spritesheet_grid(&name, bytes, &opts).map_err(import_error)?, Vec::new())
             }
         };
+        shorten_long_text(&mut doc, &mut warnings);
         Ok((Self::from_document(doc).map_err(|e| {
             if e.code == ErrorCode::LimitExceeded { e } else { EngineError::new(ErrorCode::DecodeFailed, format!("Imported file is not a valid sprite: {}", e.message)) }
         })?, warnings))

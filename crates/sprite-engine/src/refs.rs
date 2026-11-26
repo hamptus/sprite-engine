@@ -68,6 +68,20 @@ pub enum FrameSel {
     All(String),
 }
 
+/// Longest layer, tag, slice, or sprite name, and longest user data text, in characters.
+pub const MAX_NAME_CHARS: usize = 256;
+
+/// Fails with `invalid_input` when `text` is longer than `MAX_NAME_CHARS` characters.
+pub fn check_name(what: &str, text: &str) -> Result<(), EngineError> {
+    let n = text.chars().count();
+    if n > MAX_NAME_CHARS {
+        return Err(EngineError::invalid(format!(
+            "{what} is {n} characters; the most is {MAX_NAME_CHARS}"
+        )));
+    }
+    Ok(())
+}
+
 /// The `{ id, name }` listing of every layer, attached to failed layer references.
 fn layer_listing(doc: &Document) -> serde_json::Value {
     let layers: Vec<serde_json::Value> = doc

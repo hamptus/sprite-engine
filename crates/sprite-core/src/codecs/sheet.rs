@@ -20,7 +20,7 @@ use crate::{
     canvas::CanvasBuffer,
     color::Rgba,
     document::{CelData, ColorMode, Document, FrameTag, LayerId, LayerKind, PlaybackDirection},
-    error::{validate_buffer_dimensions, SpriteError, LIMIT_EXPORT_PIXELS, LIMIT_SHEET_FRAMES},
+    error::{validate_buffer_dimensions, SpriteError, LIMIT_EXPORT_PIXELS, LIMIT_SHEET_FRAMES, MAX_BUFFER_DIM},
     userdata::{PropertyMap, PropertyValue, UserData},
 };
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,10 @@ pub const MAX_SHEET_FRAMES: usize = 8192;
 /// Most source pixels a sheet export may composite (frames times sprite area, counted once per
 /// rendering pass). This is the work of compositing 512 frames of a 1024x1024 sprite.
 pub const MAX_EXPORT_PIXELS: u64 = 512 * 1024 * 1024;
+/// Longest `filename_format`, in bytes.
+pub const MAX_FILENAME_FORMAT_BYTES: usize = 256;
+/// Longest expanded frame name, in bytes.
+pub const MAX_FRAME_NAME_BYTES: usize = 1024;
 
 /// How frames are arranged on the sheet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,12 +442,15 @@ fn layout(samples: &mut [Sample], opts: &SpritesheetExportOptions, cell_size: im
         }
         AtlasLayout::Packed => {
             let sizes: Vec<(u64, u64)> = samples.iter().map(&cell_size).collect();
-            let area: u64 = sizes.iter().map(|(w, h)| (w + sp) * (h + sp)).sum();
+            let area: u64 = sizes
+                .iter()
+                .map(|(w, h)| w.saturating_add(sp).saturating_mul(h.saturating_add(sp)))
+                .fold(0u64, |a, b| a.saturating_add(b));
             let widest = sizes.iter().map(|s| s.0).max().unwrap_or(1);
             let target = ((area as f64).sqrt().ceil() as u64).max(widest);
             let (mut x, mut y, mut shelf_h) = (bp, bp, 0u64);
             for (s, size) in samples.iter_mut().zip(sizes) {
-                if x > bp && x + size.0 > bp + target {
+                if x > bp && x.saturating_add(size.0) > bp.saturating_add(target) {
                     x = bp;
                     y = checked_add(&[y, shelf_h, sp]);
                     shelf_h = 0;
@@ -468,6 +475,23 @@ pub fn export_spritesheet(doc: &Document, opts: &SpritesheetExportOptions) -> Re
         AtlasLayout::Rows { columns: 0 } => return Err(invalid("Rows layout needs at least 1 column")),
         AtlasLayout::Columns { rows: 0 } => return Err(invalid("Columns layout needs at least 1 row")),
         _ => {}
+    }
+    for (what, n) in [
+        ("border_padding", opts.border_padding),
+        ("shape_padding", opts.shape_padding),
+        ("inner_padding", opts.inner_padding),
+    ] {
+        if n > MAX_BUFFER_DIM {
+            return Err(invalid(format!("{what} is {n}; the most is {MAX_BUFFER_DIM}")));
+        }
+    }
+    if let Some(f) = &opts.filename_format {
+        if f.len() > MAX_FILENAME_FORMAT_BYTES {
+            return Err(invalid(format!(
+                "filename_format is {} bytes; the most is {MAX_FILENAME_FORMAT_BYTES}",
+                f.len()
+            )));
+        }
     }
     let scale = opts.scale;
     let total = doc.frame_count();
@@ -569,6 +593,13 @@ pub fn export_spritesheet(doc: &Document, opts: &SpritesheetExportOptions) -> Re
                         duration: doc.frames()[frame].duration_ms,
                     },
                 );
+                if name.len() > MAX_FRAME_NAME_BYTES {
+                    return Err(invalid(format!(
+                        "Frame name '{}...' is {} bytes; names may be at most {MAX_FRAME_NAME_BYTES} bytes (use a shorter filename_format)",
+                        name.chars().take(32).collect::<String>(),
+                        name.len()
+                    )));
+                }
                 samples.push(Sample {
                     frame,
                     layer: layer_item,
@@ -900,7 +931,12 @@ pub fn blend_mode_name(mode: BlendMode) -> &'static str {
     }
 }
 
-fn rect_json(x: impl std::fmt::Display, y: impl std::fmt::Display, w: u32, h: u32) -> String {
+fn rect_json(
+    x: impl std::fmt::Display,
+    y: impl std::fmt::Display,
+    w: impl std::fmt::Display,
+    h: impl std::fmt::Display,
+) -> String {
     format!("{{ \"x\": {x}, \"y\": {y}, \"w\": {w}, \"h\": {h} }}")
 }
 
@@ -1014,7 +1050,8 @@ fn write_json(
     out.push_str("\n  ],\n");
 
     out.push_str("  \"slices\": [");
-    let s = scale as i32;
+    // Slice coordinates come from decoded files, so scale them in 64 bits.
+    let (s, su) = (scale as i64, scale as u64);
     // Aseprite reads slices into the reverse of their file order, which is the reverse of
     // document order, and lists them in that order.
     for (i, slice) in doc.slices().iter().rev().enumerate() {
@@ -1033,14 +1070,14 @@ fn write_json(
             let _ = write!(
                 out,
                 "{{ \"frame\": {frame}, \"bounds\": {}",
-                rect_json(key.x * s, key.y * s, key.width * scale, key.height * scale)
+                rect_json(key.x as i64 * s, key.y as i64 * s, key.width as u64 * su, key.height as u64 * su)
             );
             // Aseprite omits an empty center (a key in a slice whose other keys have one).
             if let Some((cx, cy, cw, ch)) = key.center.filter(|c| c.2 > 0 && c.3 > 0) {
-                let _ = write!(out, ", \"center\": {}", rect_json(cx * s, cy * s, cw * scale, ch * scale));
+                let _ = write!(out, ", \"center\": {}", rect_json(cx as i64 * s, cy as i64 * s, cw as u64 * su, ch as u64 * su));
             }
             if let Some((px, py)) = key.pivot {
-                let _ = write!(out, ", \"pivot\": {{ \"x\": {}, \"y\": {} }}", px * s, py * s);
+                let _ = write!(out, ", \"pivot\": {{ \"x\": {}, \"y\": {} }}", px as i64 * s, py as i64 * s);
             }
             out.push_str(" }");
         }

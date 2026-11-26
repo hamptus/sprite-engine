@@ -335,3 +335,17 @@ fn group_opacity_and_blend_mode_with_header_flag_2_warn_and_are_ignored() {
     );
     assert_eq!(decoded.composite_frame(0, false).get_pixel(0, 0), Rgba::new(10, 20, 30, 255));
 }
+
+#[test]
+fn gif_output_stops_at_the_byte_limit() {
+    use sprite_core::{codecs::gif_codec::encode_gif_frames, error::LIMIT_EXPORT_BYTES};
+    let mut doc = Document::new("g", 64, 64, ColorMode::Rgba).unwrap();
+    let layer = doc.layers()[0].id;
+    for i in 0..64 {
+        doc.set_cel_pixel(layer, 0, i, (i * 7) % 64, Rgba::new(i as u8 * 4, 255 - i as u8, 9, 255)).unwrap();
+    }
+    let full = encode_gif_frames(&doc, &[0, 0, 0], 2, true, u64::MAX).unwrap();
+    let err = encode_gif_frames(&doc, &[0, 0, 0], 2, true, full.len() as u64 - 1).unwrap_err();
+    assert!(matches!(err, SpriteError::LimitExceeded { what, .. } if what == LIMIT_EXPORT_BYTES), "{err:?}");
+    assert_eq!(encode_gif_frames(&doc, &[0, 0, 0], 2, true, full.len() as u64).unwrap(), full);
+}

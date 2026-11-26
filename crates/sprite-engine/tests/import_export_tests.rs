@@ -372,3 +372,121 @@ fn apply_palette_file_replaces_palette_as_one_step() {
     let format: PaletteFileFormat = serde_json::from_value(json!("pal")).unwrap();
     assert_eq!(format, PaletteFileFormat::Pal);
 }
+
+/// A 1024x1024 sprite with `frames` frames that all link one noisy cel.
+fn noisy(frames: usize) -> Session {
+    let mut doc = Document::new("noise", 1024, 1024, ColorMode::Rgba).unwrap();
+    let layer = doc.layers()[0].id;
+    let mut canvas = CanvasBuffer::new(1024, 1024).unwrap();
+    let mut seed = 0x2545_f491_u32;
+    for px in canvas.raw_rgba_mut().chunks_exact_mut(4) {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        px.copy_from_slice(&seed.to_le_bytes());
+        px[3] = 255;
+    }
+    doc.set_cel_image(layer, 0, std::sync::Arc::new(canvas)).unwrap();
+    for _ in 1..frames {
+        doc.add_frame(100).unwrap();
+    }
+    let all: Vec<usize> = (0..frames).collect();
+    doc.link_cels(layer, &all).unwrap();
+    Session::from_document(doc).unwrap()
+}
+
+#[test]
+fn svg_of_large_empty_frames_stays_small() {
+    let mut s = session(1024, 1024);
+    s.apply(&ops(json!([{ "op": "add_frame" }, { "op": "add_frame" }, { "op": "add_frame" }, { "op": "add_frame" }, { "op": "add_frame" }, { "op": "add_frame" }, { "op": "add_frame" }])), None).unwrap();
+    let files = export(&s, json!({ "format": "svg" })).unwrap();
+    assert_eq!(files.len(), 8);
+    for f in &files {
+        assert!(f.bytes.capacity() < 4096, "{} holds {} bytes", f.name, f.bytes.capacity());
+    }
+}
+
+#[test]
+fn noisy_exports_over_the_byte_budget_fail() {
+    let s = noisy(512);
+    let err = export(&s, json!({ "format": "png" })).unwrap_err();
+    assert_eq!(err.code, ErrorCode::LimitExceeded, "{err:?}");
+    assert_eq!(err.details.as_ref().unwrap()["what"], "export bytes");
+    assert!(err.message.contains("fewer frames"), "{}", err.message);
+    let err = export(&s, json!({ "format": "gif" })).unwrap_err();
+    assert_eq!(err.code, ErrorCode::LimitExceeded, "{err:?}");
+    // Within the budget the same sprite still exports.
+    let files = export(&s, json!({ "format": "png", "frames": [0, 1] })).unwrap();
+    assert_eq!(files.len(), 2);
+}
+
+#[test]
+fn long_filename_formats_are_rejected() {
+    let mut s = animated();
+    let long = "x".repeat(257);
+    let err = export(&s, json!({ "format": "sheet", "sheet": { "filename_format": long } })).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
+    let ok = "x".repeat(256);
+    export(&s, json!({ "format": "sheet", "sheet": { "filename_format": format!("{ok}{{frame}}") .chars().take(256).collect::<String>() } })).unwrap();
+    // A short format can still expand past the 1024-byte name cap.
+    let name = "\u{e9}".repeat(256);
+    s.apply(&ops(json!([{ "op": "rename_layer", "layer": "Layer 1", "name": name }])), None).unwrap();
+    let err = export(
+        &s,
+        json!({ "format": "sheet", "layers": [name], "sheet": { "filename_format": "{layer}{layer}{layer}" } }),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
+}
+
+#[test]
+fn names_are_capped_at_256_characters() {
+    let mut s = animated();
+    let ok = "n".repeat(256);
+    let long = "n".repeat(257);
+    s.apply(&ops(json!([{ "op": "add_layer", "name": ok }])), None).unwrap();
+    for op in [
+        json!({ "op": "add_layer", "name": long }),
+        json!({ "op": "rename_layer", "layer": "Layer 1", "name": long }),
+        json!({ "op": "add_tag", "name": long, "from": 0, "to": 0 }),
+        json!({ "op": "add_slice", "name": long, "bounds": { "x": 0, "y": 0, "w": 1, "h": 1 } }),
+        json!({ "op": "set_user_data", "object": { "kind": "sprite" }, "text": long }),
+    ] {
+        let err = s.apply(&ops(json!([op.clone()])), None).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{op}");
+    }
+    let spec: CreateSpec = serde_json::from_value(json!({ "width": 4, "height": 4, "name": long })).unwrap();
+    assert_eq!(Session::create(&spec).unwrap_err().code, ErrorCode::InvalidInput);
+
+    // Imports shorten long names with a warning instead of failing.
+    let mut doc = Document::new("w".repeat(300), 4, 4, ColorMode::Rgba).unwrap();
+    let layer = doc.layers()[0].id;
+    doc.rename_layer(layer, "L".repeat(300)).unwrap();
+    let bytes = encode_aseprite(&doc).unwrap();
+    let (imported, warnings) = import(&bytes, json!({ "format": "aseprite" })).unwrap();
+    assert_eq!(imported.document().layers()[0].name.chars().count(), 256);
+    assert!(warnings.iter().any(|w| w.contains("Layer name")), "{warnings:?}");
+}
+
+#[test]
+fn huge_sheet_paddings_fail_cleanly() {
+    let s = animated();
+    for layout in [json!("packed"), json!("horizontal"), json!({ "rows": { "columns": 2 } })] {
+        let err = export(&s, json!({ "format": "sheet", "sheet": { "layout": layout, "shape_padding": 4_000_000_000u32 } })).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{layout}");
+        let err = export(&s, json!({ "format": "sheet", "sheet": { "layout": layout, "shape_padding": 2048, "border_padding": 2048, "inner_padding": 2048 } })).unwrap_err();
+        assert_eq!(err.code, ErrorCode::LimitExceeded, "{layout}");
+    }
+}
+
+#[test]
+fn far_slice_coordinates_scale_without_overflow() {
+    use sprite_core::document::{Slice, SliceKey};
+    let mut doc = Document::new("far", 2, 2, ColorMode::Rgba).unwrap();
+    let key = SliceKey { x: i32::MAX - 1, y: i32::MIN + 1, width: u32::MAX / 2, height: 1, center: Some((i32::MAX, 0, u32::MAX, 1)), pivot: Some((i32::MIN, i32::MAX)) };
+    doc.add_slice(Slice { id: 0, name: "far".into(), color: Rgba::TRANSPARENT, key, key_frame: 0, later_keys: Vec::new(), user_data: Default::default() }).unwrap();
+    let s = Session::from_document(doc).unwrap();
+    let files = export(&s, json!({ "format": "sheet", "scale": 16 })).unwrap();
+    let meta: serde_json::Value = serde_json::from_slice(&files[1].bytes).unwrap();
+    assert_eq!(meta["meta"]["slices"][0]["keys"][0]["bounds"]["x"], (i32::MAX as i64 - 1) * 16);
+}

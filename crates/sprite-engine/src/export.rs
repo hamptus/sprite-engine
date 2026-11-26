@@ -16,7 +16,7 @@ use sprite_core::{
         svg_codec::export_svg,
     },
     document::{Document, LayerId},
-    error::{validate_buffer_dimensions, SpriteError},
+    error::{validate_buffer_dimensions, SpriteError, LIMIT_EXPORT_BYTES, MAX_EXPORT_BYTES},
 };
 
 /// Largest export scale factor.
@@ -168,7 +168,8 @@ pub struct ExportFile {
     pub bytes: Vec<u8>,
 }
 
-fn file(name: String, mime: &str, bytes: Vec<u8>) -> ExportFile {
+fn file(name: String, mime: &str, mut bytes: Vec<u8>) -> ExportFile {
+    bytes.shrink_to_fit();
     ExportFile {
         name,
         mime: mime.into(),
@@ -192,6 +193,26 @@ fn base_name(requested: Option<&str>, doc: &Document) -> String {
 /// Fails when a frame scaled by `scale` is wider or taller than the export buffer cap.
 fn check_scaled(doc: &Document, scale: u32) -> Result<(), EngineError> {
     validate_buffer_dimensions(doc.width() * scale, doc.height() * scale).map_err(EngineError::from)
+}
+
+/// The `limit_exceeded` error for an export whose files would pass `MAX_EXPORT_BYTES`.
+fn over_budget(requested: u64) -> EngineError {
+    EngineError::new(
+        ErrorCode::LimitExceeded,
+        format!(
+            "The export would be over {} MB; export fewer frames, one tag, a smaller scale, or a sprite sheet",
+            MAX_EXPORT_BYTES / (1024 * 1024)
+        ),
+    )
+    .with_details(serde_json::json!({ "what": LIMIT_EXPORT_BYTES, "limit": MAX_EXPORT_BYTES, "requested": requested }))
+}
+
+/// Fails when `total` output bytes are over the export budget.
+fn check_budget(total: u64) -> Result<(), EngineError> {
+    if total > MAX_EXPORT_BYTES {
+        return Err(over_budget(total));
+    }
+    Ok(())
 }
 
 fn is_all(sel: &FrameSel) -> bool {
@@ -241,18 +262,21 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, E
                 _ => ("svg", "image/svg+xml"),
             };
             let single = frames.len() == 1;
-            frames
-                .iter()
-                .map(|&f| {
-                    let canvas = view.composite_frame(f, false);
-                    let bytes = match opts.format {
-                        ExportFormat::Png => encode_png_canvas(&canvas, scale)?,
-                        _ => export_svg(&canvas, scale).into_bytes(),
-                    };
-                    let name = if single { format!("{base}.{ext}") } else { format!("{base}{f}.{ext}") };
-                    Ok(file(name, mime, bytes))
-                })
-                .collect()
+            let mut files = Vec::with_capacity(frames.len());
+            let mut total = 0u64;
+            for &f in &frames {
+                let canvas = view.composite_frame(f, false);
+                let bytes = match opts.format {
+                    ExportFormat::Png => encode_png_canvas(&canvas, scale)?,
+                    _ => export_svg(&canvas, scale).into_bytes(),
+                };
+                drop(canvas);
+                total += bytes.len() as u64;
+                check_budget(total)?;
+                let name = if single { format!("{base}.{ext}") } else { format!("{base}{f}.{ext}") };
+                files.push(file(name, mime, bytes));
+            }
+            Ok(files)
         }
         ExportFormat::Gif => {
             check_scaled(doc, scale)?;
@@ -264,7 +288,13 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, E
                 }
                 _ => frames,
             };
-            let bytes = encode_gif_frames(&view, &sequence, scale, true)?;
+            // Indexed pixels before compression: a GIF of noisy frames is about this large.
+            let estimate = sequence.len() as u64 * u64::from(doc.width() * scale) * u64::from(doc.height() * scale);
+            check_budget(estimate)?;
+            let bytes = encode_gif_frames(&view, &sequence, scale, true, MAX_EXPORT_BYTES).map_err(|e| match e {
+                SpriteError::LimitExceeded { what, requested, .. } if what == LIMIT_EXPORT_BYTES => over_budget(requested),
+                other => EngineError::from(other),
+            })?;
             Ok(vec![file(format!("{base}.gif"), "image/gif", bytes)])
         }
         ExportFormat::Sheet => {
@@ -316,6 +346,7 @@ pub fn export(doc: &Document, opts: &ExportOptions) -> Result<Vec<ExportFile>, E
                 SpriteError::InvalidArgument { message } => EngineError::new(ErrorCode::InvalidInput, message),
                 other => EngineError::from(other),
             })?;
+            check_budget(artifact.png_bytes.len() as u64 + artifact.metadata_json.len() as u64)?;
             Ok(vec![
                 file(image_name, "image/png", artifact.png_bytes),
                 file(format!("{base}.json"), "application/json", artifact.metadata_json.into_bytes()),

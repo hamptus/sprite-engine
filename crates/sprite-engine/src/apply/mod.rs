@@ -8,7 +8,7 @@ mod sprite;
 mod structure;
 mod transform;
 
-use crate::{error::EngineError, ops::Op, session::CreatedRef};
+use crate::{error::EngineError, ops::Op, refs::check_name, session::CreatedRef};
 use sprite_core::{
     document::{Document, LayerId},
     selection::SelectionMask,
@@ -18,6 +18,13 @@ use std::borrow::Cow;
 /// Applies one operation to `doc`, recording anything it creates in `created`. On error `doc` may
 /// be partly changed; callers apply batches to a copy and discard it on failure.
 pub(crate) fn apply_op(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Result<(), EngineError> {
+    match op {
+        Op::AddLayer { name, .. } | Op::RenameLayer { name, .. } => check_name("Layer name", name)?,
+        Op::AddTag { name, .. } => check_name("Tag name", name)?,
+        Op::AddSlice { name, .. } => check_name("Slice name", name)?,
+        Op::SetUserData { text: Some(text), .. } => check_name("User data text", text)?,
+        _ => {}
+    }
     match op {
         Op::Pixels { .. }
         | Op::PixelsGrid { .. }

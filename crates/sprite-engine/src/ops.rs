@@ -504,7 +504,7 @@ pub enum ColorDitherSpec {
 pub enum Op {
     /// Adds a layer. It becomes the topmost layer of its parent unless `index` is given.
     AddLayer {
-        /// Name of the new layer.
+        /// Name of the new layer, at most 256 characters.
         name: String,
         /// `"image"` (default), `"group"`, or `{ "tilemap": { "tile_width", "tile_height" } }`.
         #[serde(default)]
@@ -520,7 +520,7 @@ pub enum Op {
     RenameLayer {
         /// Layer id or exact name.
         layer: LayerRef,
-        /// New name.
+        /// New name, at most 256 characters.
         name: String,
     },
     /// Deletes a layer. Deleting a group deletes everything in it. The last image or tilemap
@@ -635,7 +635,7 @@ pub enum Op {
     },
     /// Adds an animation tag over an inclusive frame range. Tag names must be unique.
     AddTag {
-        /// Tag name.
+        /// Tag name, at most 256 characters.
         name: String,
         /// First frame of the tag.
         from: usize,
@@ -663,7 +663,7 @@ pub enum Op {
         /// `{ "kind": "cel", "layer", "frame" }`, `{ "kind": "tag", "name" }`,
         /// `{ "kind": "slice", "name" }`, or `{ "kind": "tileset", "id" }`.
         object: ObjectRef,
-        /// Text. An empty string clears it.
+        /// Text, at most 256 characters. An empty string clears it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
         /// Color. `"transparent"` clears it.
@@ -1170,7 +1170,7 @@ pub enum Op {
     /// Adds a named slice (a marked region, such as a hitbox or 9-slice). If a slice with this
     /// name exists, adds or replaces its key from `frame` on, so slices can animate.
     AddSlice {
-        /// Slice name.
+        /// Slice name, at most 256 characters.
         name: String,
         /// Slice rectangle in canvas pixels.
         bounds: Bounds,
