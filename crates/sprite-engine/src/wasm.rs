@@ -49,6 +49,14 @@ export interface WasmImport {
   warnings_json: string;
 }
 
+/** Result of `render`. */
+export interface WasmRenderResult {
+  /** The PNG file bytes. */
+  png: Uint8Array;
+  /** Serialized `RenderedImage` metadata: `{ width, height, scale, frames }`. */
+  meta_json: string;
+}
+
 /** One file produced by `export`. */
 export interface WasmExportFile {
   name: string;
@@ -162,10 +170,16 @@ impl WasmSession {
         ])
     }
 
-    /// Renders a PNG preview from a `PreviewOptions` JSON object.
-    pub fn render(&self, opts_json: &str) -> Result<Vec<u8>, JsValue> {
+    /// Renders a PNG preview from a `PreviewOptions` JSON object. Returns `{ png, meta_json }`,
+    /// where `meta_json` holds the image size, scale, and the frames shown in order.
+    #[wasm_bindgen(unchecked_return_type = "WasmRenderResult")]
+    pub fn render(&self, opts_json: &str) -> Result<JsValue, JsValue> {
         let opts: PreviewOptions = parse_input(opts_json).map_err(throw)?;
-        Ok(self.inner.render(&opts).map_err(throw)?.png)
+        let image = self.inner.render(&opts).map_err(throw)?;
+        object(&[
+            ("png", Uint8Array::from(image.png.as_slice()).into()),
+            ("meta_json", JsValue::from_str(&to_json(&image)?)),
+        ])
     }
 
     /// Reads structure, palette, or pixels from a `ReadRequest` JSON object. Returns a

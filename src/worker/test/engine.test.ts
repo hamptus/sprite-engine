@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest';
-import { EngineError, WasmSession, initEngine, parseEngineError } from '../engine';
+import { ERROR_CODES, EngineError, WasmSession, initEngine, parseEngineError, renderPreview } from '../engine';
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
@@ -73,9 +73,10 @@ describe('engine', () => {
     expect(out.undo_record).toBeInstanceOf(Uint8Array);
     expect(out.undo_record.length).toBeGreaterThan(0);
 
-    const png = session.render(JSON.stringify({}));
-    expect(png).toBeInstanceOf(Uint8Array);
-    expect([...png.slice(0, 8)]).toEqual(PNG_SIGNATURE);
+    const rendered = session.render(JSON.stringify({}));
+    expect(rendered.png).toBeInstanceOf(Uint8Array);
+    expect([...rendered.png.slice(0, 8)]).toEqual(PNG_SIGNATURE);
+    expect(JSON.parse(rendered.meta_json)).toMatchObject({ frames: [0], scale: expect.any(Number) });
 
     const saved = session.save();
     expect(saved).toBeInstanceOf(Uint8Array);
@@ -142,6 +143,47 @@ describe('engine', () => {
     expect(pixelRows(copy)).toEqual(pixelRows(session));
   });
 
+  it('renders a tag strip with metadata matching the PNG and the tag frames', () => {
+    using session = newSprite();
+    session.apply(
+      JSON.stringify([
+        { op: 'add_frame' },
+        { op: 'add_frame' },
+        { op: 'add_frame' },
+        { op: 'add_tag', name: 'walk', from: 1, to: 3 },
+        { op: 'rect', target: { layer: 'Layer 1', frame: 2 }, from: [4, 4], to: [9, 9], color: '#00ff00', filled: true },
+      ]),
+      null,
+    );
+    const preview = renderPreview(session, { frames: { tag: 'walk' }, layout: 'strip', scale: 4 });
+    expect([...preview.png.slice(0, 8)]).toEqual(PNG_SIGNATURE);
+    expect(preview.frames).toEqual([1, 2, 3]);
+    expect(preview.scale).toBe(4);
+    const view = new DataView(preview.png.buffer, preview.png.byteOffset);
+    expect(preview.width).toBe(view.getUint32(16));
+    expect(preview.height).toBe(view.getUint32(20));
+    expect(preview.width).toBeGreaterThanOrEqual(3 * 16 * 4);
+    expect(preview.height).toBeGreaterThanOrEqual(16 * 4);
+
+    const single = renderPreview(session, { frames: 2, scale: 2, frame_labels: false });
+    expect(single).toMatchObject({ frames: [2], scale: 2, width: 32, height: 32 });
+
+    const err = engineErrorFrom(() => renderPreview(session, { frames: { tag: 'run' } }));
+    expect(err.code).toBe('tag_not_found');
+  });
+
+  it('frees sessions explicitly when they are replaced', () => {
+    const first = newSprite();
+    const saved = first.save();
+    first.free();
+    const reloaded = WasmSession.load(saved);
+    const imported = WasmSession.import(reloaded.export('{"format":"png"}')[0].bytes, '{}');
+    reloaded.free();
+    expect(summaryOf(imported.session).width).toBe(16);
+    imported.session.free();
+    expect(() => imported.session.summary()).toThrow();
+  });
+
   it('applies a palette file as one undoable step', () => {
     const session = newSprite();
     const before = summaryOf(session).palette_size;
@@ -203,7 +245,7 @@ describe('engine', () => {
       expect(typeof err?.message, name).toBe('string');
     }
     expect(session.summary()).toBe(healthy);
-    expect([...session.render('{}').slice(0, 8)]).toEqual(PNG_SIGNATURE);
+    expect([...session.render('{}').png.slice(0, 8)]).toEqual(PNG_SIGNATURE);
   });
 
   it('parseEngineError handles strings, traps, and unknown values', () => {
@@ -220,6 +262,12 @@ describe('engine', () => {
     expect(trap.trapped).toBe(true);
     expect(fromJson.trapped).toBe(false);
     expect(JSON.parse(JSON.stringify(fromJson))).toEqual({ code: 'tag_not_found', message: 'No tag', op_index: 2, details: { tags: [] } });
+
+    const unknown = parseEngineError(JSON.stringify({ code: 'exploded', message: 'Boom', op_index: 1, details: { x: 1 } }));
+    expect(unknown).toMatchObject({ code: 'internal', message: 'Boom', opIndex: 1, details: { code: 'exploded', details: { x: 1 } } });
+    for (const code of ERROR_CODES) {
+      expect(parseEngineError(JSON.stringify({ code, message: 'm' })).code).toBe(code);
+    }
 
     expect(parseEngineError('plain text').code).toBe('internal');
     expect(parseEngineError('{"message":"no code"}').code).toBe('internal');

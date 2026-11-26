@@ -2,24 +2,36 @@
 // bundled into the Worker as a compiled module and is never served as a route.
 
 import wasmModule from './pkg/sprite_engine_bg.wasm';
-import { initSync } from './pkg/sprite_engine.js';
+import { initSync, type WasmSession } from './pkg/sprite_engine.js';
 
 export { WasmSession } from './pkg/sprite_engine.js';
-export type { WasmApplyResult, WasmExportFile, WasmImport, WasmRevertResult } from './pkg/sprite_engine.js';
+export type { WasmApplyResult, WasmExportFile, WasmImport, WasmRenderResult, WasmRevertResult } from './pkg/sprite_engine.js';
 
-/** Error codes the engine reports. `internal` also covers a WebAssembly trap. */
-export type EngineErrorCode =
-  | 'invalid_input'
-  | 'layer_not_found'
-  | 'layer_ambiguous'
-  | 'frame_out_of_range'
-  | 'tag_not_found'
-  | 'limit_exceeded'
-  | 'incompatible_layer'
-  | 'no_selection'
-  | 'decode_failed'
-  | 'history_empty'
-  | 'internal';
+/**
+ * Every error code a caller can see. The first group comes from the Rust engine (`ErrorCode`);
+ * Worker-level codes (such as `sprite_not_found` or `unauthorized`) are added to this list by the
+ * code that raises them. `internal` also covers a WebAssembly trap.
+ */
+export const ERROR_CODES = [
+  'invalid_input',
+  'layer_not_found',
+  'layer_ambiguous',
+  'frame_out_of_range',
+  'tag_not_found',
+  'limit_exceeded',
+  'incompatible_layer',
+  'no_selection',
+  'decode_failed',
+  'history_empty',
+  'internal',
+] as const;
+
+export type EngineErrorCode = (typeof ERROR_CODES)[number];
+
+/** True when `code` is one of `ERROR_CODES`. */
+export function isErrorCode(code: unknown): code is EngineErrorCode {
+  return typeof code === 'string' && (ERROR_CODES as readonly string[]).includes(code);
+}
 
 /** A structured engine failure. `message` says what went wrong and how to fix it. */
 export class EngineError extends Error {
@@ -91,5 +103,37 @@ function parseWire(text: string): EngineError | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const { code, message, op_index, details } = value as Record<string, unknown>;
   if (typeof code !== 'string' || typeof message !== 'string') return undefined;
-  return new EngineError(code as EngineErrorCode, message, typeof op_index === 'number' ? op_index : undefined, details ?? undefined);
+  const opIndex = typeof op_index === 'number' ? op_index : undefined;
+  if (!isErrorCode(code)) {
+    // An unknown code means the engine and this file disagree; keep what was sent for debugging.
+    return new EngineError('internal', message, opIndex, { code, ...(details != null && { details }) });
+  }
+  return new EngineError(code, message, opIndex, details ?? undefined);
+}
+
+/** Metadata of a rendered preview (the engine's `RenderedImage` without the PNG). */
+export interface RenderMeta {
+  /** Image width in pixels. */
+  width: number;
+  /** Image height in pixels. */
+  height: number;
+  /** Output pixels per sprite pixel. */
+  scale: number;
+  /** The frames shown, in the order they appear (a tag strip lists the tag's frames). */
+  frames: number[];
+}
+
+/** A rendered preview: PNG bytes plus parsed metadata. */
+export interface RenderedPreview extends RenderMeta {
+  png: Uint8Array;
+}
+
+/**
+ * Renders a preview with `PreviewOptions` (an object, serialized here) and parses its metadata.
+ * Throws whatever the engine throws; pass it to `parseEngineError`.
+ */
+export function renderPreview(session: WasmSession, opts: object = {}): RenderedPreview {
+  const { png, meta_json } = session.render(JSON.stringify(opts));
+  const meta = JSON.parse(meta_json) as RenderMeta;
+  return { png, width: meta.width, height: meta.height, scale: meta.scale, frames: meta.frames };
 }
