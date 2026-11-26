@@ -128,9 +128,18 @@ fn in_place(
         return Ok(());
     };
     edit(&mut block)?;
+    // Make room for the result first, so a re-base (which may split linked cels) happens
+    // before the source pixels are cleared.
+    if let Some(foot) = footprint(doc, &block) {
+        rebase_if_needed(doc, layer, frame, foot)?;
+    }
     match &selection {
         Some(sel) => clear_selected(doc, layer, frame, sel)?,
-        None => doc.clear_cel(layer, frame)?,
+        None => {
+            if doc.cel_image_buffer(layer, frame)?.is_some() {
+                doc.ensure_editable_cel_buffer(layer, frame)?.fill(Rgba::TRANSPARENT);
+            }
+        }
     }
     stamp(doc, layer, frame, &block)?;
     if selection.is_some() {
@@ -301,14 +310,9 @@ fn stamp(doc: &mut Document, layer: LayerId, frame: usize, block: &Block) -> Res
     if block.pixels.is_empty() {
         return Ok(());
     }
-    let (w, h) = (doc.width(), doc.height());
-    let (cx0, cx1) = visible_span(block.x, block.pixels.width(), w);
-    let (cy0, cy1) = visible_span(block.y, block.pixels.height(), h);
-    if cx0 >= cx1 || cy0 >= cy1 {
+    let Some(foot) = footprint(doc, block) else {
         return Ok(());
-    }
-    // Canvas rectangle the block covers, as [x0, x1) x [y0, y1).
-    let foot = (block.x + cx0, block.y + cy0, block.x + cx1, block.y + cy1);
+    };
     rebase_if_needed(doc, layer, frame, foot)?;
     let offset = cel_offset(doc, layer, frame);
     // Block position inside the cel buffer.
@@ -331,15 +335,31 @@ fn stamp(doc: &mut Document, layer: LayerId, frame: usize, block: &Block) -> Res
     Ok(())
 }
 
-/// Makes sure the cel's buffer covers the canvas rectangle `foot`. An empty cel just gets offset
-/// (0, 0); an offset buffer that misses part of `foot` is redrawn onto a canvas-aligned buffer
-/// (pixels it held off the canvas are dropped, as they could not be seen).
+/// The canvas rectangle a block covers, as `[x0, x1) x [y0, y1)`, or `None` when it is off the
+/// canvas or has no visible pixels.
+fn footprint(doc: &Document, block: &Block) -> Option<(i32, i32, i32, i32)> {
+    if block.pixels.is_empty() {
+        return None;
+    }
+    let (cx0, cx1) = visible_span(block.x, block.pixels.width(), doc.width());
+    let (cy0, cy1) = visible_span(block.y, block.pixels.height(), doc.height());
+    (cx0 < cx1 && cy0 < cy1).then_some((block.x + cx0, block.y + cy0, block.x + cx1, block.y + cy1))
+}
+
+/// Makes sure the cel's buffer covers the canvas rectangle `foot`, by moving the cel to offset
+/// (0, 0) and redrawing its image there when needed (pixels it held off the canvas are dropped,
+/// as they could not be seen).
+///
+/// Linked cels share one image. When every cel sharing it has the same offset, the shared image
+/// is re-based in place and all of them move to (0, 0), so the edit still reaches every link.
+/// When their offsets differ, re-basing the shared image would shift the others, so this frame
+/// gets its own re-based copy instead and the other links keep the old image and offsets.
+/// New images go through `Document::set_cel_image`, which enforces the cel bytes budget.
 fn rebase_if_needed(doc: &mut Document, layer: LayerId, frame: usize, foot: (i32, i32, i32, i32)) -> Result<(), EngineError> {
     let offset = cel_offset(doc, layer, frame);
     if offset == (0, 0) {
         return Ok(());
     }
-    let source = doc.resolve_cel_source_frame(layer, frame)?;
     let (w, h) = (doc.width(), doc.height());
     let rebased = match doc.cel_image_buffer(layer, frame)? {
         None => None,
@@ -358,17 +378,57 @@ fn rebase_if_needed(doc: &mut Document, layer: LayerId, frame: usize, foot: (i32
                     out.set_pixel(x, y, buf.get_pixel(x.saturating_sub(offset.0), y.saturating_sub(offset.1)));
                 }
             }
-            Some(out)
+            Some(Arc::new(out))
         }
     };
+    let source = doc.resolve_cel_source_frame(layer, frame)?;
+    let mut group = Vec::new();
+    for f in 0..doc.frame_count() {
+        if doc.resolve_cel_source_frame(layer, f)? == source {
+            group.push(f);
+        }
+    }
+    let same_offsets = group.iter().all(|&f| cel_offset(doc, layer, f) == offset);
+    if same_offsets {
+        if let Some(img) = rebased {
+            doc.set_cel_image(layer, source, img)?;
+        }
+        let l = doc.layer_mut(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
+        for f in group {
+            l.cels[f].x = 0;
+            l.cels[f].y = 0;
+        }
+        return Ok(());
+    }
+
+    // Split this frame off. The others keep the old image, under a source other than `frame`.
+    let others: Vec<usize> = group.iter().copied().filter(|&f| f != frame).collect();
+    let keeper = if frame == source { others[0] } else { source };
+    if frame == source {
+        let old = doc.layer(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?.cels[source].data.clone();
+        match old {
+            CelData::Image(img) => doc.set_cel_image(layer, keeper, img)?,
+            other => {
+                let l = doc.layer_mut(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
+                l.cels[keeper].data = other;
+            }
+        }
+    }
+    match rebased {
+        Some(img) => doc.set_cel_image(layer, frame, img)?,
+        None => {
+            let l = doc.layer_mut(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
+            l.cels[frame].data = CelData::Empty;
+        }
+    }
     let l = doc.layer_mut(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
-    if let Some(out) = rebased {
-        l.cels[source].data = CelData::Image(Arc::new(out));
+    for &f in &others {
+        if f != keeper {
+            // Point straight at the keeper, so no link runs through this frame.
+            l.cels[f].data = CelData::Linked { source_frame: keeper };
+        }
     }
-    // The pixels now sit at the canvas origin for this cel and the image it shares.
-    for f in [frame, source] {
-        l.cels[f].x = 0;
-        l.cels[f].y = 0;
-    }
+    l.cels[frame].x = 0;
+    l.cels[frame].y = 0;
     Ok(())
 }

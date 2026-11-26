@@ -1058,3 +1058,93 @@ fn effect_on_empty_cel_missed_by_selection_allocates_nothing() {
     assert!(s.document().cel_image_buffer(id, 0).unwrap().is_none());
     assert_eq!(s.summary().cel_bytes, 0);
 }
+
+/// Canvas row of the whole composite of `frame`, as opaque flags.
+fn composite_row(s: &Session, frame: usize) -> Vec<bool> {
+    let c = s.document().composite_frame(frame, false);
+    (0..c.width() as i32).map(|x| c.get_pixel(x, 0).a != 0).collect()
+}
+
+/// A 10x1 sprite with three frames linked to one image (red at buffer x 0..=2), at cel x offsets
+/// `offsets`.
+fn linked_strip(offsets: [i32; 3]) -> Session {
+    let mut s = session(10, 1);
+    apply(
+        &mut s,
+        json!([
+            { "op": "rect", "target": t(), "from": [0, 0], "to": [2, 0], "color": "#ff0000" },
+            { "op": "add_frame" },
+            { "op": "add_frame" },
+            { "op": "link_cels", "layer": "Layer 1", "frames": "all" }
+        ]),
+    )
+    .unwrap();
+    for (f, x) in offsets.iter().enumerate() {
+        apply(&mut s, json!([{ "op": "set_cel", "target": { "layer": "Layer 1", "frame": f }, "x": x, "y": 0 }])).unwrap();
+    }
+    s
+}
+
+fn row(on: &[i32]) -> Vec<bool> {
+    (0..10).map(|x| on.contains(&x)).collect()
+}
+
+#[test]
+fn rebase_of_linked_cels_with_different_offsets_splits_only_the_edited_frame() {
+    for edited in [0, 1] {
+        let mut s = linked_strip([2, 4, 6]);
+        let before: Vec<_> = (0..3).map(|f| composite_row(&s, f)).collect();
+        apply(&mut s, json!([{ "op": "move", "target": { "layer": "Layer 1", "frame": edited }, "dx": -5, "dy": 0 }])).unwrap();
+        for (f, was) in before.iter().enumerate() {
+            if f == edited {
+                // Red at canvas 2+2e..=4+2e, moved left by 5.
+                let start = 2 + 2 * f as i32 - 5;
+                let on: Vec<i32> = (start..start + 3).filter(|x| *x >= 0).collect();
+                assert_eq!(composite_row(&s, f), row(&on), "edited frame {f}");
+            } else {
+                assert_eq!(&composite_row(&s, f), was, "frame {f} untouched when editing {edited}");
+            }
+        }
+        // The untouched frames still share one image.
+        let id = layer_id(&s, "Layer 1");
+        let others: Vec<usize> = (0..3).filter(|f| *f != edited).collect();
+        let a = s.document().resolve_cel_source_frame(id, others[0]).unwrap();
+        let b = s.document().resolve_cel_source_frame(id, others[1]).unwrap();
+        assert_eq!(a, b);
+        assert_ne!(s.document().resolve_cel_source_frame(id, edited).unwrap(), a);
+    }
+}
+
+#[test]
+fn rebase_of_linked_cels_with_one_offset_reaches_every_link() {
+    let mut s = linked_strip([2, 2, 2]);
+    apply(&mut s, json!([{ "op": "move", "target": { "layer": "Layer 1", "frame": 1 }, "dx": -3, "dy": 0 }])).unwrap();
+    for f in 0..3 {
+        assert_eq!(composite_row(&s, f), row(&[0, 1]), "frame {f}: canvas 2..=4 moved left by 3");
+    }
+    let id = layer_id(&s, "Layer 1");
+    for f in 0..3 {
+        assert_eq!(s.document().resolve_cel_source_frame(id, f).unwrap(), 0, "frame {f} still linked");
+    }
+}
+
+#[test]
+fn rebase_split_respects_the_cel_budget() {
+    // Frames 0..=7 each count one 4 MB cel (32 MB, the cap); frame 8 is linked to frame 7.
+    for (edited, offset_frame) in [(8usize, 8usize), (7, 7)] {
+        let mut s = session(1024, 1024);
+        let mut ops = vec![json!({ "op": "pixels", "target": t(), "points": [[600, 0]], "color": "#ff0000" })];
+        ops.extend((0..7).map(|_| json!({ "op": "add_frame", "copy": true })));
+        ops.push(json!({ "op": "add_frame" }));
+        ops.push(json!({ "op": "link_cels", "layer": "Layer 1", "frames": [7, 8] }));
+        ops.push(json!({ "op": "set_cel", "target": { "layer": "Layer 1", "frame": offset_frame }, "x": 2, "y": 0 }));
+        apply(&mut s, Value::Array(ops)).unwrap();
+        let bytes = s.summary().cel_bytes;
+        assert_eq!(bytes, 32 * 1024 * 1024);
+        let saved = s.document().clone();
+        let err = apply(&mut s, json!([{ "op": "move", "target": { "layer": "Layer 1", "frame": edited }, "dx": -4, "dy": 0 }]))
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::LimitExceeded, "editing frame {edited}: {err:?}");
+        assert!(*s.document() == saved, "the document is unchanged");
+    }
+}

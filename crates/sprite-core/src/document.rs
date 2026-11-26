@@ -1593,6 +1593,35 @@ impl Document {
         }
     }
 
+    /// Replaces the data of exactly the cel at (`layer_id`, `frame`), with no link resolution,
+    /// by a canvas-sized image shared copy-on-write. Fails with a cel bytes limit error, changing
+    /// nothing, when the sprite's cel bytes (counted per cel, as `cel_pixel_bytes` does) would
+    /// pass `MAX_CEL_BYTES`. Lock and visibility are not checked; callers check them.
+    pub fn set_cel_image(&mut self, layer_id: LayerId, frame: usize, image: Arc<CanvasBuffer>) -> Result<(), SpriteError> {
+        if frame >= self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame,
+                total: self.frames.len(),
+            });
+        }
+        if image.width() != self.width || image.height() != self.height {
+            return Err(SpriteError::InvalidDimensions {
+                width: image.width(),
+                height: image.height(),
+            });
+        }
+        let current = self.cel_pixel_bytes();
+        let layer = self.layer(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if layer.kind != LayerKind::Image {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
+        let freed = cel_data_bytes(&layer.cels[frame].data);
+        check_cel_bytes(current.saturating_sub(freed).saturating_add(image.raw_rgba().len() as u64))?;
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        layer.cels[frame].data = CelData::Image(image);
+        Ok(())
+    }
+
     pub fn set_cel_pixel(
         &mut self,
         layer_id: LayerId,
