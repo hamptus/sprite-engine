@@ -1033,6 +1033,38 @@
         }
       ]
     },
+    "HistoryListing": {
+      "description": "A sprite's undo history, oldest step first. At most 100 steps are kept.",
+      "type": "object",
+      "required": [
+        "can_redo",
+        "can_undo",
+        "cursor",
+        "labels"
+      ],
+      "properties": {
+        "can_redo": {
+          "description": "True when `redo` would redo a step.",
+          "type": "boolean"
+        },
+        "can_undo": {
+          "description": "True when `undo` would undo a step.",
+          "type": "boolean"
+        },
+        "cursor": {
+          "description": "How many of `labels` are applied. `labels[cursor - 1]` is the step `undo` would undo, and `labels[cursor]` (when present) the step `redo` would redo.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "labels": {
+          "description": "The label of every stored step, oldest first: the `label` given to `apply_ops`, or one made from the operation names, such as `\"add_layer + 2 more\"`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
     "ImportFormat": {
       "description": "File format of an import.",
       "oneOf": [
@@ -4142,6 +4174,13 @@
           "enum": [
             "pixels"
           ]
+        },
+        {
+          "description": "The undo history: step labels, the cursor, and whether undo and redo are possible. The service fills this in from the history it stores; the engine keeps no history and returns none.",
+          "type": "string",
+          "enum": [
+            "history"
+          ]
         }
       ]
     },
@@ -4150,7 +4189,7 @@
       "type": "object",
       "properties": {
         "include": {
-          "description": "Parts to return: `\"structure\"`, `\"palette\"`, `\"pixels\"`. Defaults to `[\"structure\"]`. Pixels are also returned whenever `pixels` is given.",
+          "description": "Parts to return: `\"structure\"`, `\"palette\"`, `\"pixels\"`, `\"history\"`. Defaults to `[\"structure\"]`. Pixels are also returned whenever `pixels` is given.",
           "default": [
             "structure"
           ],
@@ -4177,6 +4216,17 @@
       "description": "The parts of the sprite that were asked for.",
       "type": "object",
       "properties": {
+        "history": {
+          "description": "The undo history, when `\"history\"` was included (added by the service).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/HistoryListing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "palette": {
           "description": "Palette colors as `#rrggbbaa`, by index, when `\"palette\"` was included.",
           "type": [

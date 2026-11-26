@@ -521,3 +521,13 @@ fn walk_cycle_strip_preview_is_compact() {
         assert!(after * 4 < before, "{opts}: {after} bytes is not much smaller than {before}");
     }
 }
+
+#[test]
+fn read_accepts_history_but_leaves_it_to_the_service() {
+    let s = session(4, 4);
+    let result = read(&s, json!({ "include": ["structure", "history"] })).unwrap();
+    assert!(result.summary.is_some());
+    assert!(result.history.is_none());
+    let text = serde_json::to_string(&result).unwrap();
+    assert!(!text.contains("history"), "{text}");
+}

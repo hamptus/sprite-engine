@@ -123,6 +123,8 @@ export interface ReadResult {
     hex_rows?: string[][];
     legend?: Record<string, string>;
   } | null;
+  /** With `include: ["history"]`: the stored undo steps. */
+  history?: HistoryListing | null;
 }
 
 /** Result of `apply` and `applyPaletteFile`. */
@@ -143,10 +145,12 @@ export interface UndoOutcome {
   summary: SpriteSummary;
 }
 
-/** Labels of the stored steps, oldest first. The first `cursor` can be undone; the rest redone. */
+/** `HistoryListing` from the engine schema: labels of the stored steps, oldest first. The first `cursor` can be undone; the rest redone. */
 export interface HistoryListing {
   labels: string[];
   cursor: number;
+  can_undo: boolean;
+  can_redo: boolean;
 }
 
 type RecordKind = 'undo' | 'redo';
@@ -268,9 +272,7 @@ export class SpriteSession extends DurableObject<Env> {
   /** The stored steps. `labels.slice(0, cursor)` can be undone, newest last; the rest redone. */
   async history(): Promise<HistoryListing> {
     this.requireSprite();
-    const cursor = this.cursor();
-    const rows = this.sql.exec<{ seq: number; label: string }>('SELECT seq, label FROM history ORDER BY seq').toArray();
-    return this.afterRead({ labels: rows.map((r) => r.label), cursor: rows.filter((r) => r.seq <= cursor).length });
+    return this.afterRead(this.historyListing());
   }
 
   /** Renders a PNG preview (`PreviewOptions`). */
@@ -279,10 +281,13 @@ export class SpriteSession extends DurableObject<Env> {
     return this.afterRead(this.engine(() => renderPreview(session, opts)));
   }
 
-  /** Reads structure, palette, or pixels (`ReadRequest`). */
+  /** Reads structure, palette, pixels, or undo history (`ReadRequest`). The engine reads the sprite; the history comes from storage. */
   async read(req: ReadRequest = {}): Promise<ReadResult> {
     const session = this.loadSession();
-    return this.afterRead(JSON.parse(this.engine(() => session.read(JSON.stringify(req)))) as ReadResult);
+    const result = JSON.parse(this.engine(() => session.read(JSON.stringify(req)))) as ReadResult;
+    // The engine has validated `include` by now, so it is an array of known part names.
+    if (Array.isArray(req.include) && req.include.includes('history')) result.history = this.historyListing();
+    return this.afterRead(result);
   }
 
   /**
@@ -646,6 +651,17 @@ export class SpriteSession extends DurableObject<Env> {
 
   private revision(): number {
     return Number(this.meta('revision') ?? 0);
+  }
+
+  private historyListing(): HistoryListing {
+    const cursor = this.cursor();
+    const rows = this.sql.exec<{ seq: number; label: string }>('SELECT seq, label FROM history ORDER BY seq').toArray();
+    return {
+      labels: rows.map((r) => r.label),
+      cursor: rows.filter((r) => r.seq <= cursor).length,
+      can_undo: Boolean(this.historyRow(cursor)?.has_undo),
+      can_redo: Boolean(this.historyRow(cursor + 1)?.has_redo),
+    };
   }
 
   private historyRow(seq: number): HistoryRow | undefined {

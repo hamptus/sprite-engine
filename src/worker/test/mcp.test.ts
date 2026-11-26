@@ -231,6 +231,18 @@ describe('MCP server', () => {
     expect(JSON.stringify(err)).not.toContain('exploded');
   });
 
+  it('read_sprite_returns_history', async () => {
+    const c = client();
+    const spriteId = await createSprite(c);
+    textOf(await c.callTool('apply_ops', { sprite_id: spriteId, ops: [{ op: 'add_layer', name: 'ink' }], label: 'add ink' }));
+    textOf(await c.callTool('apply_ops', { sprite_id: spriteId, ops: [{ op: 'add_layer', name: 'shade' }] }));
+    textOf(await c.callTool('undo', { sprite_id: spriteId }));
+    const read = JSON.parse(textOf(await c.callTool('read_sprite', { sprite_id: spriteId, include: ['history'] })));
+    expect(read).toEqual({ history: { labels: ['add ink', 'add_layer'], cursor: 1, can_undo: true, can_redo: true } });
+    const tools = await listTools();
+    expect(tools.find((t) => t.name === 'read_sprite')!.description).toMatch(/"history"/);
+  });
+
   it('unauthenticated_mcp_401', async () => {
     const body = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
     const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };

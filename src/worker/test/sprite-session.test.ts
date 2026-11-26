@@ -136,7 +136,7 @@ describe('SpriteSession', () => {
 
     const summary = await stub.summary();
     expect(summary).toEqual(out.result.summary);
-    expect(await stub.history()).toEqual({ labels: ['draw'], cursor: 1 });
+    expect(await stub.history()).toEqual({ labels: ['draw'], cursor: 1, can_undo: true, can_redo: false });
 
     const read = await stub.read({ include: ['pixels'], pixels: { target: { layer: 'ink' }, region: { x: 0, y: 0, w: 2, h: 1 } } });
     expect(read.pixels?.rows).toEqual(['ab']);
@@ -174,7 +174,7 @@ describe('SpriteSession', () => {
     expect(u2).toMatchObject({ undone: true, label: 'batch b' });
     expect(u2.summary).toEqual(summaryA);
     expect(await storedDoc(stub)).toEqual(afterA);
-    expect(await stub.history()).toEqual({ labels: ['batch a', 'batch b', 'batch c'], cursor: 1 });
+    expect(await stub.history()).toEqual({ labels: ['batch a', 'batch b', 'batch c'], cursor: 1, can_undo: true, can_redo: true });
 
     await evictDurableObject(stub);
     expect((await stub.redo()).label).toBe('batch b');
@@ -206,7 +206,7 @@ describe('SpriteSession', () => {
     const created = await stub.create(keyId, spriteId, { width: 4, height: 4 });
     expect(await stub.undo()).toEqual({ undone: false, reason: 'history_empty', summary: created });
     expect(await stub.redo()).toEqual({ undone: false, reason: 'nothing_to_redo', summary: created });
-    expect(await stub.history()).toEqual({ labels: [], cursor: 0 });
+    expect(await stub.history()).toEqual({ labels: [], cursor: 0, can_undo: false, can_redo: false });
   });
 
   it('new_edit_after_undo_discards_redo', async () => {
@@ -215,9 +215,9 @@ describe('SpriteSession', () => {
     await stub.apply([addLayer('a')], 'A');
     await stub.apply([addLayer('b')], 'B');
     await stub.undo();
-    expect(await stub.history()).toEqual({ labels: ['A', 'B'], cursor: 1 });
+    expect(await stub.history()).toEqual({ labels: ['A', 'B'], cursor: 1, can_undo: true, can_redo: true });
     await stub.apply([addLayer('c')], 'C');
-    expect(await stub.history()).toEqual({ labels: ['A', 'C'], cursor: 2 });
+    expect(await stub.history()).toEqual({ labels: ['A', 'C'], cursor: 2, can_undo: true, can_redo: false });
     expect((await stub.redo()).reason).toBe('nothing_to_redo');
     const names = (await stub.summary()).layers.map((l) => l.name);
     expect(names).toEqual(['Layer 1', 'a', 'c']);
@@ -516,7 +516,7 @@ describe('SpriteSession', () => {
     expect(err.code).toBe('layer_not_found');
     expect(err.opIndex).toBe(1);
     expect(await storedDoc(stub)).toEqual(before);
-    expect(await stub.history()).toEqual({ labels: [], cursor: 0 });
+    expect(await stub.history()).toEqual({ labels: [], cursor: 0, can_undo: false, can_redo: false });
     expect((await rejection(stub.create('k', 's', { width: 0, height: 4 }))).code).not.toBe('sprite_not_found');
   });
 
@@ -539,6 +539,24 @@ describe('SpriteSession', () => {
     expect(out.result.summary.palette_size).toBe(3);
     expect((await stub.history()).labels).toEqual(['import palette']);
     expect((await stub.undo()).undone).toBe(true);
+  });
+
+  it('read_includes_history_on_request', async () => {
+    const { keyId, spriteId, stub } = newSprite();
+    await stub.create(keyId, spriteId, { width: 4, height: 4 });
+    expect((await stub.read({ include: ['history'] })).history).toEqual({ labels: [], cursor: 0, can_undo: false, can_redo: false });
+    await stub.apply([addLayer('a')], 'first');
+    await stub.apply([addLayer('b'), addLayer('c')]);
+    await stub.undo();
+    const read = await stub.read({ include: ['structure', 'history'] });
+    expect(read.summary?.layers.map((l) => l.name)).toEqual(['Layer 1', 'a']);
+    expect(read.history).toEqual({ labels: ['first', 'add_layer + 1 more'], cursor: 1, can_undo: true, can_redo: true });
+    // Only when asked for.
+    expect((await stub.read({ include: ['structure'] })).history).toBeUndefined();
+    expect((await stub.read()).history).toBeUndefined();
+    // Survives eviction, like the history itself.
+    await evictDurableObject(stub);
+    expect((await stub.read({ include: ['history'] })).history).toEqual(read.history);
   });
 
   it('imported_nan_float_property_is_zeroed_and_survives_eviction', async () => {
@@ -656,7 +674,7 @@ describe('SpriteSession', () => {
       expect((await instance.summary()).layers.map((l) => l.name)).toEqual(['Layer 1', 'a']);
     });
     expect(await storedDoc(stub)).toEqual(before);
-    expect(await stub.history()).toEqual({ labels: ['A'], cursor: 1 });
+    expect(await stub.history()).toEqual({ labels: ['A'], cursor: 1, can_undo: true, can_redo: false });
   });
 });
 

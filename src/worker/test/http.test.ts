@@ -67,6 +67,8 @@ describe('HTTP API', () => {
     expect(await undo.json()).toMatchObject({ undone: true, label: 'draw' });
     const redo = await fetchWorker(`/v1/sprites/${sprite_id}/redo`, authed(TOKEN_A, { method: 'POST' }));
     expect(await redo.json()).toMatchObject({ undone: true, label: 'draw' });
+    const history = await fetchWorker(`/v1/sprites/${sprite_id}/read`, authed(TOKEN_A, { json: { include: ['history'] } }));
+    expect(await history.json()).toEqual({ history: { labels: ['draw'], cursor: 1, can_undo: true, can_redo: false } });
 
     const exported = await fetchWorker(`/v1/sprites/${sprite_id}/export`, authed(TOKEN_A, { json: { format: 'png' } }));
     expect(exported.status).toBe(200);

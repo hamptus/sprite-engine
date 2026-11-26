@@ -31,6 +31,10 @@ pub enum ReadInclude {
     Palette,
     /// Pixels of one region, as described by `pixels`.
     Pixels,
+    /// The undo history: step labels, the cursor, and whether undo and redo are possible. The
+    /// service fills this in from the history it stores; the engine keeps no history and returns
+    /// none.
+    History,
 }
 
 /// Which pixels to read.
@@ -53,7 +57,8 @@ pub struct PixelsRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRequest {
-    /// Parts to return: `"structure"`, `"palette"`, `"pixels"`. Defaults to `["structure"]`.
+    /// Parts to return: `"structure"`, `"palette"`, `"pixels"`, `"history"`. Defaults to
+    /// `["structure"]`.
     /// Pixels are also returned whenever `pixels` is given.
     #[serde(default = "default_include")]
     pub include: Vec<ReadInclude>,
@@ -111,6 +116,24 @@ pub struct ReadResult {
     /// The pixel region, when pixels were asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<PixelGrid>,
+    /// The undo history, when `"history"` was included (added by the service).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<HistoryListing>,
+}
+
+/// A sprite's undo history, oldest step first. At most 100 steps are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryListing {
+    /// The label of every stored step, oldest first: the `label` given to `apply_ops`, or one made
+    /// from the operation names, such as `"add_layer + 2 more"`.
+    pub labels: Vec<String>,
+    /// How many of `labels` are applied. `labels[cursor - 1]` is the step `undo` would undo, and
+    /// `labels[cursor]` (when present) the step `redo` would redo.
+    pub cursor: usize,
+    /// True when `undo` would undo a step.
+    pub can_undo: bool,
+    /// True when `redo` would redo a step.
+    pub can_redo: bool,
 }
 
 /// `#rrggbbaa` in lower case.
@@ -144,6 +167,7 @@ pub(crate) fn read(session: &Session, req: &ReadRequest) -> Result<ReadResult, E
         palette: with_palette.then(|| doc.palette.colors().iter().map(|&c| hex_rgba(c)).collect()),
         transparent_index: if with_palette { transparent_index(doc) } else { None },
         pixels,
+        history: None,
     })
 }
 
