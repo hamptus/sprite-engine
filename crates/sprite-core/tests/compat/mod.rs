@@ -7,9 +7,11 @@
 
 use sprite_core::{canvas::CanvasBuffer, codecs::png_atlas::decode_png_canvas};
 use std::{
+    io::Read,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
 };
 
 const DEFAULT_ASEPRITE: &str = "/Users/aaron/.local/bin/aseprite";
@@ -78,19 +80,69 @@ fn frame_number(path: &Path) -> Option<usize> {
     }
 }
 
+/// How long one Aseprite invocation may run before it is treated as hung: `$ASEPRITE_TIMEOUT_SECS`,
+/// default 60.
+pub fn aseprite_timeout() -> Duration {
+    let secs = std::env::var("ASEPRITE_TIMEOUT_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(60);
+    Duration::from_secs(secs)
+}
+
+/// Runs `cmd` (an Aseprite invocation) and collects its output like `Command::output`, but gives
+/// up after `aseprite_timeout()`: the child is killed through its own handle (no other process is
+/// touched) and the error names the hung command line.
+pub fn run_aseprite(cmd: Command) -> Result<Output, String> {
+    run_with_timeout(cmd, aseprite_timeout())
+}
+
+/// `run_aseprite` with an explicit limit.
+pub fn run_with_timeout(mut cmd: Command, limit: Duration) -> Result<Output, String> {
+    let line = format!("{:?}", cmd);
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to run {line}: {e}"))?;
+    // Drain both pipes on their own threads so a chatty child cannot block on a full pipe.
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if start.elapsed() >= limit => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "aseprite timed out after {}s and was stopped (set ASEPRITE_TIMEOUT_SECS to change the limit): {line}",
+                    limit.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => return Err(format!("failed to wait for {line}: {e}")),
+        }
+    };
+    Ok(Output { status, stdout: out.join().unwrap_or_default(), stderr: err.join().unwrap_or_default() })
+}
+
 /// Renders every frame of `file` with Aseprite (`-b <file> --save-as <tmp>/f{frame}.png`) and
 /// decodes the PNGs in frame order.
 pub fn aseprite_render_frames(file: &Path) -> Vec<CanvasBuffer> {
     let bin = aseprite_bin().expect("aseprite_render_frames called without aseprite");
     let dir = unique_temp_dir();
     let pattern = dir.join("f{frame}.png");
-    let output = Command::new(&bin)
-        .arg("-b")
-        .arg(file)
-        .arg("--save-as")
-        .arg(&pattern)
-        .output()
-        .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()));
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-b").arg(file).arg("--save-as").arg(&pattern);
+    let output = run_aseprite(cmd).unwrap_or_else(|e| panic!("{e}"));
     assert!(
         output.status.success(),
         "aseprite failed on {}: {}",
@@ -197,13 +249,9 @@ pub fn corpus() -> Vec<PathBuf> {
 /// stderr when Aseprite exits with an error.
 pub fn aseprite_resave(src: &Path, dst: &Path) -> Result<(), String> {
     let bin = aseprite_bin().expect("aseprite_resave called without aseprite");
-    let output = Command::new(&bin)
-        .arg("-b")
-        .arg(src)
-        .arg("--save-as")
-        .arg(dst)
-        .output()
-        .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-b").arg(src).arg("--save-as").arg(dst);
+    let output = run_aseprite(cmd)?;
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).into_owned());
     }

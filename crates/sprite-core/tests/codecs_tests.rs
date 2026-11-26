@@ -5,7 +5,7 @@ use sprite_core::{
         aseprite::{decode_aseprite, encode_aseprite},
         gif_codec::{decode_gif, encode_gif, GifExportOptions},
         png_atlas::{
-            decode_png_canvas, encode_png_canvas, export_spritesheet, import_spritesheet_grid,
+            decode_png_canvas, encode_png_canvas, encode_png_compact, export_spritesheet, import_spritesheet_grid,
             AtlasJsonFormat, AtlasLayout, SpritesheetExportOptions, SpritesheetImportOptions,
         },
         project::{load_project_bytes, save_project_bytes},
@@ -415,4 +415,41 @@ fn project_with_pixel_arrays_from_older_saves_still_loads() {
     std::io::Write::write_all(&mut enc, legacy.as_bytes()).unwrap();
     let loaded = load_project_bytes(&enc.finish().unwrap()).expect("load legacy project");
     assert_eq!(loaded.composite_frame(0, false).get_pixel(1, 1), Rgba::new(10, 20, 30, 255));
+}
+
+#[test]
+fn compact_png_decodes_to_the_same_pixels() {
+    // Few colors (with translucent and transparent ones): written as an indexed PNG.
+    let mut few = CanvasBuffer::new(40, 24).unwrap();
+    for y in 0..24 {
+        for x in 0..40 {
+            let c = match (x / 8 + y / 8) % 4 {
+                0 => Rgba::TRANSPARENT,
+                1 => Rgba::new(255, 0, 0, 255),
+                2 => Rgba::new(0, 128, 255, 100),
+                _ => Rgba::new(10, 20, 30, 255),
+            };
+            few.set_pixel(x, y, c);
+        }
+    }
+    let png = encode_png_compact(&few).unwrap();
+    assert_eq!(png[25], 3, "color type should be indexed");
+    assert_eq!(decode_png_canvas(&png).unwrap().raw_rgba(), few.raw_rgba());
+    assert!(png.len() < encode_png_canvas(&few, 1).unwrap().len());
+
+    // Exactly 256 colors stays indexed; 257 falls back to RGBA. Both decode exactly.
+    for (count, color_type) in [(256u32, 3u8), (257, 6)] {
+        let mut many = CanvasBuffer::new(count, 2).unwrap();
+        for x in 0..count {
+            many.set_pixel(x as i32, 0, Rgba::new((x % 256) as u8, (x / 256) as u8, 7, 255));
+            many.set_pixel(x as i32, 1, Rgba::new((x % 256) as u8, (x / 256) as u8, 7, 255));
+        }
+        let png = encode_png_compact(&many).unwrap();
+        assert_eq!(png[25], color_type, "{count} colors");
+        assert_eq!(decode_png_canvas(&png).unwrap().raw_rgba(), many.raw_rgba(), "{count} colors");
+    }
+
+    // A fully transparent canvas.
+    let blank = CanvasBuffer::new(3, 3).unwrap();
+    assert_eq!(decode_png_canvas(&encode_png_compact(&blank).unwrap()).unwrap().raw_rgba(), blank.raw_rgba());
 }

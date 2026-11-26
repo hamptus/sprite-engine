@@ -9,9 +9,11 @@ Callers are our own agent projects, authenticated with API keys. It is not a pub
 
 The engine code and WASM never leave the server. Callers send operations and get back images and files.
 
+Requirements: Node 22.18 or later (the scripts in `scripts/` are TypeScript that Node runs directly), plus Rust with the `wasm32-unknown-unknown` target and `wasm-pack` to build the engine.
+
 ## Local mode
 
-Local mode needs only Node and this repo: no Cloudflare account, no credentials, and no network. `wrangler dev` simulates the Durable Objects, their SQLite storage, and R2 on local disk (under `.wrangler/state`), and nothing in the Worker calls a remote API. Building the WASM needs Rust with the `wasm32-unknown-unknown` target and `wasm-pack`; `npm run dev` builds it first.
+Local mode needs only this repo and the toolchain above (Node, plus Rust and `wasm-pack` to build the engine): no Cloudflare account, no credentials, and no network. `wrangler dev` simulates the Durable Objects, their SQLite storage, and R2 on local disk (under `.wrangler/state`), and nothing in the Worker calls a remote API. `npm run dev` builds the WASM first.
 
 ```bash
 npm install
@@ -38,14 +40,14 @@ curl -X POST http://127.0.0.1:8787/v1/sprites \
 npm run smoke:local
 ```
 
-This builds the WASM, then `scripts/local-smoke.sh` starts `wrangler dev --local` on port 8799 with an empty environment (only `PATH`, `HOME`, and `WRANGLER_SEND_METRICS=false`, so no Cloudflare credentials), waits for `/api/health`, runs the walk-cycle session against it, and stops the server it started by its recorded process id. It reads its secrets from `.dev.vars.example` and keeps its state in a temporary directory, so it never reads or changes your `.dev.vars` or `.wrangler/state`. If port 8799 is taken, it stops with an error; pick another port with `SMOKE_PORT=8798 npm run smoke:local`.
+This builds the WASM, then `scripts/local-smoke.sh` starts `wrangler dev --local` on port 8799 (or, if that is taken, the first free port above it, which it prints) with an empty environment (only `PATH`, `HOME`, and `WRANGLER_SEND_METRICS=false`, so no Cloudflare credentials), waits for `/api/health`, runs the walk-cycle session against it, and stops the server it started by its recorded process id. It reads its secrets from `.dev.vars.example` and keeps its state in a temporary directory, so it never reads or changes your `.dev.vars` or `.wrangler/state`. To use one exact port, set `SMOKE_PORT=<port>`; then it stops with an error if that port is taken.
 
 ## API keys
 
 `API_KEYS` is a JSON object that maps a stable key id to the SHA-256 hex digest of its token, for example `{"agents":"<sha256>"}`. Sprites, uploads, and exports belong to the key id, so a token can be rotated without losing its sprites, and one key can never see another key's data. Make a key with:
 
 ```bash
-npx tsx scripts/new-api-key.ts agents   # or: node scripts/new-api-key.ts agents (Node 22.18 or later)
+node scripts/new-api-key.ts agents
 ```
 
 It prints the token (give it to the caller; it is shown once) and the hash (merge it into `API_KEYS`). Callers send `Authorization: Bearer <token>`. Exports already handed out stay downloadable until their links expire, even after a key is removed.
@@ -125,7 +127,7 @@ Three suites compare our output against a locally installed Aseprite 1.3.x, whic
 cargo test -p sprite-core --test compat_read --test compat_write --test compat_sheet
 ```
 
-They find Aseprite at `$ASEPRITE`, then `/Users/aaron/.local/bin/aseprite`, then `aseprite` on the `PATH`, and skip (pass) when it is missing, so CI without Aseprite still runs everything else. The fixtures in `crates/sprite-core/tests/fixtures` are committed. `compat_read` also reads a local corpus in place from `$SPRITE_COMPAT_CORPUS` when that directory exists.
+They find Aseprite at `$ASEPRITE`, then `/Users/aaron/.local/bin/aseprite`, then `aseprite` on the `PATH`, and skip (pass) when it is missing, so CI without Aseprite still runs everything else. Each Aseprite call is stopped after 60 seconds (`ASEPRITE_TIMEOUT_SECS` changes this) and the test fails naming the command. The fixtures in `crates/sprite-core/tests/fixtures` are committed. The suites also read a local corpus of real files in place (not committed) from `$SPRITE_COMPAT_CORPUS`, by default `/Users/aaron/code/janelda/assets/aseprite`, and skip it when the directory is missing.
 
 ## Deploy
 

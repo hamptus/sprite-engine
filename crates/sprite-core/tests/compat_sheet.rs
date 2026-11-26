@@ -197,17 +197,9 @@ fn aseprite_sheet(file: &Path, case: &Case) -> Result<(sprite_core::canvas::Canv
     let (pre, post) = case.aseprite_args();
     // Concurrent Aseprite instances can hang each other in batch mode, so tests take turns.
     let _turn = ASEPRITE_TURN.lock().unwrap_or_else(|e| e.into_inner());
-    let output = Command::new(&bin)
-        .arg("-b")
-        .args(&pre)
-        .arg(file)
-        .arg("--sheet")
-        .arg(&png)
-        .arg("--data")
-        .arg(&json)
-        .args(&post)
-        .output()
-        .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+    let mut cmd = Command::new(&bin);
+    cmd.arg("-b").args(&pre).arg(file).arg("--sheet").arg(&png).arg("--data").arg(&json).args(&post);
+    let output = compat::run_aseprite(cmd)?;
     if !output.status.success() {
         return Err(format!("aseprite failed: {}", String::from_utf8_lossy(&output.stderr)));
     }

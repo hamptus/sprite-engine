@@ -67,6 +67,93 @@ pub fn encode_png_canvas(canvas: &CanvasBuffer, scale: u32) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+/// RGBA previews up to this many pixels get adaptive filtering and the default deflate level;
+/// larger ones keep the fast settings, so a huge, noisy preview cannot cost seconds of CPU.
+const COMPACT_RGBA_MAX_PIXELS: u64 = 512 * 512;
+
+/// Encodes `canvas` as small as practical, for previews sent to a model on every call: an
+/// indexed (palette) PNG at the best deflate level when it has at most 256 distinct RGBA colors
+/// (cheap to compress, and typical for pixel art), otherwise RGBA. Decoded pixels are exactly the
+/// canvas's pixels either way. Exports keep using `encode_png_canvas`, so their bytes do not change.
+pub fn encode_png_compact(canvas: &CanvasBuffer) -> Result<Vec<u8>, SpriteError> {
+    let (w, h) = (canvas.width(), canvas.height());
+    let rgba = canvas.raw_rgba();
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, w, h);
+        encoder.set_depth(png::BitDepth::Eight);
+        let data = match palette_indices(rgba) {
+            Some((colors, indices)) => {
+                encoder.set_compression(png::Compression::Best);
+                encoder.set_color(png::ColorType::Indexed);
+                encoder.set_palette(colors.iter().flat_map(|c| [c[0], c[1], c[2]]).collect::<Vec<u8>>());
+                // tRNS may stop after the last translucent entry; entries past it are opaque.
+                let last_alpha = colors.iter().rposition(|c| c[3] != 255).map_or(0, |i| i + 1);
+                if last_alpha > 0 {
+                    encoder.set_trns(colors[..last_alpha].iter().map(|c| c[3]).collect::<Vec<u8>>());
+                }
+                // Palette images compress best unfiltered.
+                encoder.set_filter(png::FilterType::NoFilter);
+                encoder.set_adaptive_filter(png::AdaptiveFilterType::NonAdaptive);
+                std::borrow::Cow::Owned(indices)
+            }
+            None => {
+                encoder.set_color(png::ColorType::Rgba);
+                if u64::from(w) * u64::from(h) <= COMPACT_RGBA_MAX_PIXELS {
+                    encoder.set_compression(png::Compression::Default);
+                    encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+                } else {
+                    encoder.set_compression(png::Compression::Fast);
+                }
+                std::borrow::Cow::Borrowed(rgba)
+            }
+        };
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| png_err(format!("PNG header error: {e}")))?;
+        writer
+            .write_image_data(&data)
+            .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
+    }
+    Ok(out)
+}
+
+/// The distinct colors of `rgba` (in first-seen order) and each pixel's index into them, or `None`
+/// when there are more than 256 colors.
+fn palette_indices(rgba: &[u8]) -> Option<(Vec<[u8; 4]>, Vec<u8>)> {
+    let mut lookup: std::collections::HashMap<u32, u8> = std::collections::HashMap::new();
+    let mut colors: Vec<[u8; 4]> = Vec::new();
+    let mut indices = Vec::with_capacity(rgba.len() / 4);
+    let mut last: Option<(u32, u8)> = None;
+    for px in rgba.chunks_exact(4) {
+        let key = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        let index = match last {
+            Some((k, i)) if k == key => i,
+            _ => {
+                let i = match lookup.get(&key) {
+                    Some(&i) => i,
+                    None => {
+                        if colors.len() == 256 {
+                            return None;
+                        }
+                        let i = colors.len() as u8;
+                        colors.push([px[0], px[1], px[2], px[3]]);
+                        lookup.insert(key, i);
+                        i
+                    }
+                };
+                last = Some((key, i));
+                i
+            }
+        };
+        indices.push(index);
+    }
+    if colors.is_empty() {
+        colors.push([0, 0, 0, 0]);
+    }
+    Some((colors, indices))
+}
+
 /// Decodes a PNG into a buffer of at most `MAX_BUFFER_DIM` per side (sprite sheets can be wider
 /// than a sprite). `import_png_document` applies the tighter sprite cap.
 pub fn decode_png_canvas(bytes: &[u8]) -> Result<CanvasBuffer, SpriteError> {

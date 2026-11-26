@@ -501,3 +501,23 @@ fn examples_produce_expected_output() {
     // Cells of 128 px, label scale 3 (21 px band), two separators.
     assert_eq!((img.width, img.height), (3 * 128 + 2, 128 + 21));
 }
+
+#[test]
+fn walk_cycle_strip_preview_is_compact() {
+    let example: serde_json::Value =
+        serde_json::from_str(include_str!("examples/walk_cycle_ops.json")).unwrap();
+    let spec: CreateSpec = serde_json::from_value(example["create"].clone()).unwrap();
+    let mut s = Session::create(&spec).unwrap();
+    s.apply(&ops(example["ops"].clone()), None).unwrap();
+    for opts in [
+        json!({ "frames": { "tag": "walk" }, "layout": "strip", "scale": 4 }),
+        json!({ "frames": { "tag": "walk" }, "layout": "strip", "scale": 4, "frame_labels": false, "checkerboard": false }),
+    ] {
+        let (img, decoded) = preview(&s, opts.clone()).unwrap();
+        // The RGBA encoding used before (and still used by exports) of the same pixels.
+        let before = sprite_core::codecs::png_atlas::encode_png_canvas(&decoded, 1).unwrap().len();
+        let after = img.png.len();
+        println!("walk strip {opts}: {before} bytes as RGBA, {after} bytes compact");
+        assert!(after * 4 < before, "{opts}: {after} bytes is not much smaller than {before}");
+    }
+}

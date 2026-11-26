@@ -8,7 +8,7 @@
 use crate::{
     error::{EngineError, ErrorCode},
     ops::{
-        BrushShapeSpec, BrushSpec, DitherSpec, FillSample, GradientKindSpec, InkSpec, Op, Point, RectArea, ShadeDirection,
+        BrushShapeSpec, BrushSpec, DitherSpec, FillSample, GradientKindSpec, InkSpec, Op, Point, ShadeDirection,
         SymmetrySpec, TiledSpec,
     },
     refs::{resolve_color, resolve_frame, resolve_layer, ColorRef, Target},
@@ -258,7 +258,10 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
                     check_count("points", points.len(), MAX_POINTS)?;
                     points.iter().map(|p| clamp(*p)).filter(|&p| in_clip(stroke.clip, p)).collect()
                 }
-                (None, Some(RectArea { from, to })) => stroke.rect(doc, clamp(*from), clamp(*to), true)?,
+                (None, Some(area)) => {
+                    let (from, to) = area.corners();
+                    stroke.rect(doc, clamp(from), clamp(to), true)?
+                }
                 _ => return Err(EngineError::invalid("erase needs exactly one of `points` or `rect`")),
             };
             stroke.draw(doc, &pts, selection)

@@ -81,13 +81,15 @@ describe('MCP server', () => {
       const name = variant.properties.op.enum![0];
       const match = new RegExp(`\\b${name}\\(([^)]*)\\)`).exec(apply.description);
       expect(match, name).not.toBeNull();
-      const fields = match![1] === '' ? [] : match![1].split(', ');
+      // A field may carry a shape after a colon, as in `rect?: {x,y,w,h} | {from,to}`; compare names only.
+      const fields = match![1] === '' ? [] : match![1].split(', ').map((f) => f.split(':')[0]);
       const required = (variant.required ?? []).filter((f) => f !== 'op');
       const optional = Object.keys(variant.properties).filter((f) => f !== 'op' && !required.includes(f));
       expect([...fields].sort(), name).toEqual([...required, ...optional.map((f) => `${f}?`)].sort());
     }
     expect(apply.description).toContain('add_tag(name, from, to, color?, direction?, repeat?)');
     expect(apply.description).toContain('pixels_grid(target, x, y, rows, legend, brush?, ink?, symmetry?, tiled?)');
+    expect(apply.description).toContain('erase(target, points?, rect?: {x,y,w,h} | {from,to}, brush?, symmetry?, tiled?)');
     expect(apply.inputSchema.properties!.ops.items).toEqual({ type: 'object' });
   });
 

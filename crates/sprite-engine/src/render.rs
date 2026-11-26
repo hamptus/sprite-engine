@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use sprite_core::{
     blend::{blend_pixel, BlendMode},
     canvas::CanvasBuffer,
-    codecs::png_atlas::encode_png_canvas,
+    codecs::png_atlas::encode_png_compact,
     color::Rgba,
     document::{Document, LayerId},
 };
@@ -379,7 +379,7 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
         }
     }
 
-    let png = encode_png_canvas(&out, 1)?;
+    let png = encode_png_compact(&out)?;
     Ok(RenderedImage {
         png,
         width: out.width(),

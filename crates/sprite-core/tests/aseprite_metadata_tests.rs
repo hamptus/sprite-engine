@@ -565,14 +565,9 @@ fn aseprite_script_lines(bytes: &[u8], lua: &str) -> (Vec<String>, String) {
     std::fs::write(&file, bytes).unwrap();
     let script = dir.join("dump.lua");
     std::fs::write(&script, lua).unwrap();
-    let out = std::process::Command::new(compat::aseprite_bin().unwrap())
-        .arg("-b")
-        .arg("--script-param")
-        .arg(format!("file={}", file.display()))
-        .arg("--script")
-        .arg(&script)
-        .output()
-        .unwrap();
+    let mut cmd = std::process::Command::new(compat::aseprite_bin().unwrap());
+    cmd.arg("-b").arg("--script-param").arg(format!("file={}", file.display())).arg("--script").arg(&script);
+    let out = compat::run_aseprite(cmd).unwrap_or_else(|e| panic!("{e}"));
     let _ = std::fs::remove_dir_all(&dir);
     let stdout = String::from_utf8_lossy(&out.stdout).replace('\t', " ");
     let lines = stdout

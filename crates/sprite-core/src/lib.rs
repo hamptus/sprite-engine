@@ -1,4 +1,4 @@
-//! SpriteStudio pure-Rust core pixel art & animation engine.
+//! Pure-Rust pixel art and animation core for the sprite engine.
 
 pub mod blend;
 pub mod canvas;

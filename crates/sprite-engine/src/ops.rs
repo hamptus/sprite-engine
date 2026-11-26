@@ -343,11 +343,75 @@ pub enum DitherSpec {
 /// An inclusive rectangle between two corners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct RectArea {
+pub struct CornerRect {
     /// One corner `[x, y]`.
     pub from: Point,
     /// The opposite corner `[x, y]` (inclusive).
     pub to: Point,
+}
+
+/// A rectangle given either as `{ "x", "y", "w", "h" }` (top-left corner and size, the same
+/// shape as `read_sprite` regions and `select` rectangles) or as `{ "from": [x, y], "to": [x, y] }`
+/// (two inclusive corners).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged, try_from = "RectAreaWire")]
+pub enum RectArea {
+    /// Top-left corner and size.
+    Bounds(Bounds),
+    /// Two inclusive corners.
+    Corners(CornerRect),
+}
+
+impl RectArea {
+    /// The two inclusive corners. `w` and `h` must be at least 1; coordinates are computed in
+    /// 64-bit and saturate, so huge sizes cannot overflow.
+    pub fn corners(&self) -> (Point, Point) {
+        match *self {
+            RectArea::Corners(CornerRect { from, to }) => (from, to),
+            RectArea::Bounds(Bounds { x, y, w, h }) => {
+                let far = |start: i32, len: u32| (start as i64 + len as i64 - 1).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                ([x, y], [far(x, w), far(y, h)])
+            }
+        }
+    }
+}
+
+/// Every field either rectangle form may use, so a mix or a typo gets a clear message
+/// instead of serde's generic "did not match any variant".
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RectAreaWire {
+    x: Option<i32>,
+    y: Option<i32>,
+    w: Option<u32>,
+    h: Option<u32>,
+    from: Option<Point>,
+    to: Option<Point>,
+}
+
+impl TryFrom<RectAreaWire> for RectArea {
+    type Error = String;
+
+    fn try_from(r: RectAreaWire) -> Result<Self, String> {
+        let any_bounds = r.x.is_some() || r.y.is_some() || r.w.is_some() || r.h.is_some();
+        let any_corners = r.from.is_some() || r.to.is_some();
+        match (r.x, r.y, r.w, r.h, r.from, r.to) {
+            _ if any_bounds && any_corners => {
+                Err("a rectangle is either {x, y, w, h} or {from, to}, not both".to_string())
+            }
+            (Some(x), Some(y), Some(w), Some(h), None, None) => {
+                if w == 0 || h == 0 {
+                    Err(format!("a rectangle needs w and h of at least 1, got {w}x{h}"))
+                } else {
+                    Ok(RectArea::Bounds(Bounds { x, y, w, h }))
+                }
+            }
+            (None, None, None, None, Some(from), Some(to)) => Ok(RectArea::Corners(CornerRect { from, to })),
+            _ if any_corners => Err("a {from, to} rectangle needs both `from` and `to`".to_string()),
+            _ if any_bounds => Err("an {x, y, w, h} rectangle needs all of `x`, `y`, `w`, and `h`".to_string()),
+            _ => Err("a rectangle needs {x, y, w, h} or {from: [x, y], to: [x, y]}".to_string()),
+        }
+    }
 }
 
 /// A rectangle by its top-left corner and size, in canvas pixels.
@@ -923,7 +987,8 @@ pub enum Op {
         /// Pixels to erase, as `[x, y]`. At most 65536.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         points: Option<Vec<Point>>,
-        /// A filled rectangle to erase.
+        /// A filled rectangle to erase: `{ "x", "y", "w", "h" }` or `{ "from": [x, y], "to": [x, y] }`
+        /// (inclusive corners).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rect: Option<RectArea>,
         /// Brush tip. Defaults to a 1 px square.

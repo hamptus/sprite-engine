@@ -4,6 +4,9 @@
   "private": true,
   "type": "module",
   "description": "Headless agent-operated sprite engine (Rust + WASM) on Cloudflare Workers, exposed via MCP",
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "build:wasm": "wasm-pack build crates/sprite-engine --target web --release --out-dir ../../src/worker/pkg",
     "predev": "npm run build:wasm",

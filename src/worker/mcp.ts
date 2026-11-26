@@ -44,18 +44,37 @@ export function schemaOpNames(): string[] {
 }
 
 /** Fields listed first in signatures, in this order; the rest follow in schema order. */
-const FIELD_ORDER = ['target', 'layer', 'object', 'name', 'frames', 'x', 'y', 'from', 'to', 'control', 'points', 'at', 'rows', 'legend', 'color', 'colors', 'width', 'height'];
+const FIELD_ORDER = ['target', 'layer', 'object', 'name', 'frames', 'x', 'y', 'from', 'to', 'control', 'points', 'rect', 'at', 'rows', 'legend', 'color', 'colors', 'width', 'height'];
 
-/** A compact call signature for one op from its schema variant, such as `add_tag(name, from, to, color?, direction?, repeat?)`. Required fields are plain, optional ones end in `?`. */
+/** Shapes spelled out in signatures for fields whose type is one of these definitions, because a model cannot guess them from the field name. */
+const SHAPE_HINTS: Record<string, string> = { RectArea: '{x,y,w,h} | {from,to}' };
+
+type OpVariant = { required?: string[]; properties: Record<string, { enum?: string[]; $ref?: string; anyOf?: { $ref?: string }[] }> };
+
+/** The shape hint for a field, when its schema refers (directly or through `anyOf`, as optional fields do) to a definition in `SHAPE_HINTS`. */
+function shapeHint(field: OpVariant['properties'][string]): string | undefined {
+  const refs = [field.$ref, ...(field.anyOf ?? []).map((a) => a.$ref)].filter((r): r is string => typeof r === 'string');
+  for (const ref of refs) {
+    const hint = SHAPE_HINTS[ref.replace('#/definitions/', '')];
+    if (hint) return hint;
+  }
+  return undefined;
+}
+
+/** A compact call signature for one op from its schema variant, such as `add_tag(name, from, to, color?, direction?, repeat?)`. Required fields are plain, optional ones end in `?`, and fields with a non-obvious shape show it, as in `rect?: {x,y,w,h} | {from,to}`. */
 export function opSignature(name: string): string {
-  const variants = (definitions.Op as { oneOf: { required?: string[]; properties: Record<string, { enum?: string[] }> }[] }).oneOf;
+  const variants = (definitions.Op as { oneOf: OpVariant[] }).oneOf;
   const variant = variants.find((v) => v.properties.op?.enum?.[0] === name);
   if (!variant) return `${name}()`;
   const rank = (field: string) => (FIELD_ORDER.includes(field) ? FIELD_ORDER.indexOf(field) : FIELD_ORDER.length);
   const fields = Object.keys(variant.properties).filter((f) => f !== 'op');
   const required = new Set(variant.required ?? []);
   const ordered = (list: string[]) => [...list].sort((a, b) => rank(a) - rank(b));
-  const parts = [...ordered(fields.filter((f) => required.has(f))), ...ordered(fields.filter((f) => !required.has(f))).map((f) => `${f}?`)];
+  const label = (field: string, mark: string) => {
+    const hint = shapeHint(variant.properties[field]);
+    return hint ? `${field}${mark}: ${hint}` : `${field}${mark}`;
+  };
+  const parts = [...ordered(fields.filter((f) => required.has(f))).map((f) => label(f, '')), ...ordered(fields.filter((f) => !required.has(f))).map((f) => label(f, '?'))];
   return `${name}(${parts.join(', ')})`;
 }
 

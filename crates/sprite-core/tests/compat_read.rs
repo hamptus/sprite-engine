@@ -70,3 +70,20 @@ fn decoded_composite_matches_aseprite() {
     println!("compat_read: {} files checked", files.len());
     assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
 }
+
+#[test]
+fn hung_aseprite_call_is_stopped_and_named() {
+    // Stands in for a hung Aseprite: the helper must stop it by its own handle and say what hung.
+    let mut cmd = std::process::Command::new("sleep");
+    cmd.arg("30");
+    let start = std::time::Instant::now();
+    let err = compat::run_with_timeout(cmd, std::time::Duration::from_millis(300)).unwrap_err();
+    assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
+    assert!(err.contains("timed out") && err.contains("sleep"), "{err}");
+
+    let mut ok = std::process::Command::new("echo");
+    ok.arg("hi");
+    let out = compat::run_with_timeout(ok, std::time::Duration::from_secs(10)).unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+}

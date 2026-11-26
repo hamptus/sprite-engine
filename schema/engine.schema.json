@@ -415,6 +415,35 @@
         }
       ]
     },
+    "CornerRect": {
+      "description": "An inclusive rectangle between two corners.",
+      "type": "object",
+      "required": [
+        "from",
+        "to"
+      ],
+      "properties": {
+        "from": {
+          "description": "One corner `[x, y]`.",
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        },
+        "to": {
+          "description": "The opposite corner `[x, y]` (inclusive).",
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        }
+      },
+      "additionalProperties": false
+    },
     "CreateSpec": {
       "description": "Settings for a new sprite.",
       "type": "object",
@@ -2863,7 +2892,7 @@
               }
             },
             "rect": {
-              "description": "A filled rectangle to erase.",
+              "description": "A filled rectangle to erase: `{ \"x\", \"y\", \"w\", \"h\" }` or `{ \"from\": [x, y], \"to\": [x, y] }` (inclusive corners).",
               "anyOf": [
                 {
                   "$ref": "#/definitions/RectArea"
@@ -4192,33 +4221,17 @@
       }
     },
     "RectArea": {
-      "description": "An inclusive rectangle between two corners.",
-      "type": "object",
-      "required": [
-        "from",
-        "to"
-      ],
-      "properties": {
-        "from": {
-          "description": "One corner `[x, y]`.",
-          "type": "array",
-          "items": {
-            "type": "integer"
-          },
-          "maxItems": 2,
-          "minItems": 2
+      "description": "A rectangle given either as `{ \"x\", \"y\", \"w\", \"h\" }` (top-left corner and size, the same shape as `read_sprite` regions and `select` rectangles) or as `{ \"from\": [x, y], \"to\": [x, y] }` (two inclusive corners).",
+      "anyOf": [
+        {
+          "description": "Top-left corner and size.",
+          "$ref": "#/definitions/Bounds"
         },
-        "to": {
-          "description": "The opposite corner `[x, y]` (inclusive).",
-          "type": "array",
-          "items": {
-            "type": "integer"
-          },
-          "maxItems": 2,
-          "minItems": 2
+        {
+          "description": "Two inclusive corners.",
+          "$ref": "#/definitions/CornerRect"
         }
-      },
-      "additionalProperties": false
+      ]
     },
     "RenderedImage": {
       "description": "A rendered preview. Only the metadata is serialized; the PNG travels separately.",

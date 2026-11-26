@@ -1,6 +1,5 @@
 // Prints a new API token and the SHA-256 hash to store in the API_KEYS secret.
 //
-//   npx tsx scripts/new-api-key.ts [key_id]
 //   node scripts/new-api-key.ts [key_id]      (Node 22.18 or later runs TypeScript directly)
 //
 // Give the token to the caller and keep only the hash in API_KEYS. The token is shown once.

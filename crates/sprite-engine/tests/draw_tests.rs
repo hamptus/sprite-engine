@@ -515,6 +515,49 @@ fn erase_points_and_rect() {
 }
 
 #[test]
+fn erase_rect_accepts_bounds_and_corners() {
+    // The same 2x3 area as {x, y, w, h} and as inclusive {from, to} corners.
+    let forms = [json!({ "x": 1, "y": 0, "w": 2, "h": 3 }), json!({ "from": [1, 0], "to": [2, 2] })];
+    let mut results = Vec::new();
+    for rect in forms {
+        let mut s = session(4, 4);
+        apply(
+            &mut s,
+            json!([
+                { "op": "rect", "target": target(), "from": [0, 0], "to": [3, 3], "color": "#ff0000", "filled": true },
+                { "op": "erase", "target": target(), "rect": rect }
+            ]),
+        )
+        .unwrap();
+        results.push(painted(&s));
+    }
+    let erased: BTreeSet<_> = (0..3).flat_map(|y| (1..3).map(move |x| (x, y))).collect();
+    let expected: BTreeSet<_> = (0..4).flat_map(|y| (0..4).map(move |x| (x, y))).filter(|p| !erased.contains(p)).collect();
+    assert_eq!(results[0], expected);
+    assert_eq!(results[1], expected);
+
+    // Huge sizes saturate instead of overflowing.
+    let mut s = session(4, 4);
+    apply(&mut s, json!([{ "op": "erase", "target": target(), "rect": { "x": i32::MAX, "y": i32::MAX, "w": u32::MAX, "h": u32::MAX } }]))
+        .unwrap();
+
+    for (rect, needle) in [
+        (json!({ "x": 0, "y": 0, "w": 2, "h": 2, "from": [0, 0] }), "not both"),
+        (json!({ "x": 0, "y": 0, "w": 2 }), "needs all of"),
+        (json!({ "from": [0, 0] }), "needs both"),
+        (json!({ "x": 0, "y": 0, "w": 0, "h": 2 }), "at least 1"),
+        (json!({ "x": 0, "y": 0, "width": 2, "h": 2 }), "unknown field `width`"),
+        (json!({}), "needs {x, y, w, h} or {from"),
+    ] {
+        let ops = json!([{ "op": "erase", "target": target(), "rect": rect }]).to_string();
+        let err = sprite_engine::schema::parse_ops(&ops).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput, "{rect}");
+        assert_eq!(err.op_index, Some(0), "{rect}");
+        assert!(err.message.contains(needle), "{rect}: {}", err.message);
+    }
+}
+
+#[test]
 fn brush_sizes_and_shapes() {
     let mut s = session(8, 8);
     apply(

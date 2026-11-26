@@ -979,7 +979,7 @@ fn write_json(
     }
     out.push_str(if hash { "\n },\n" } else { "\n ],\n" });
     out.push_str(" \"meta\": {\n");
-    out.push_str("  \"app\": \"SpriteStudio\",\n");
+    out.push_str("  \"app\": \"sprite-engine\",\n");
     let _ = writeln!(out, "  \"version\": {},", js(crate::ENGINE_VERSION));
     let _ = writeln!(out, "  \"image\": {},", js(&opts.image_name));
     let _ = writeln!(out, "  \"format\": \"{}\",", if indexed { "I8" } else { "RGBA8888" });
