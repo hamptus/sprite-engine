@@ -1,0 +1,25 @@
+{
+  "description": "Edit the palette, convert to indexed with dithering and back, resize and scale the canvas, and mark slices.",
+  "create": { "width": 16, "height": 16, "palette": "db16" },
+  "ops": [
+    { "op": "gradient", "target": { "layer": "Layer 1" }, "from": [0, 0], "to": [15, 0], "colors": ["#140c1c", "#deeed6"] },
+    { "op": "set_palette", "preset": "pico-8" },
+    { "op": "set_palette_color", "index": 1, "color": "#29366f" },
+    { "op": "add_ramp", "from": "#000000", "to": "#ffffff", "steps": 4 },
+    { "op": "sort_palette", "by": "luminance" },
+    { "op": "set_color_mode", "mode": "indexed", "dither": "floyd_steinberg" },
+    { "op": "quantize_palette", "max_colors": 8 },
+    { "op": "set_palette", "colors": ["transparent", "#000000", "#5f574f", "#c2c3c7", "#fff1e8"] },
+    { "op": "set_color_mode", "mode": "rgba" },
+    { "op": "set_color_mode", "mode": "grayscale" },
+    { "op": "set_color_mode", "mode": "rgba" },
+    { "op": "set_color_mode", "mode": "indexed", "dither": "ordered" },
+    { "op": "set_color_mode", "mode": "rgba" },
+    { "op": "resize_canvas", "width": 20, "height": 20, "anchor": "center" },
+    { "op": "resize_canvas", "width": 18, "height": 18, "anchor": "bottom_left" },
+    { "op": "scale_sprite", "width": 36, "height": 36 },
+    { "op": "add_slice", "name": "hitbox", "bounds": { "x": 4, "y": 4, "w": 20, "h": 24 }, "pivot": [10, 24], "color": "#ff004d" },
+    { "op": "add_slice", "name": "panel", "bounds": { "x": 0, "y": 0, "w": 12, "h": 12 }, "center": { "x": 3, "y": 3, "w": 6, "h": 6 } },
+    { "op": "remove_slice", "name": "panel" }
+  ]
+}

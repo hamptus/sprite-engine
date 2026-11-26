@@ -110,6 +110,24 @@ pub struct SpriteSummary {
     pub palette_size: usize,
     /// Bytes of cel data the sprite holds, out of a 32 MB cap.
     pub cel_bytes: u64,
+    /// The active selection, or `None` when nothing is selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionSummary>,
+}
+
+/// Bounding box and size of the active selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SelectionSummary {
+    /// Left edge of the bounding box.
+    pub x: u32,
+    /// Top edge of the bounding box.
+    pub y: u32,
+    /// Bounding box width.
+    pub width: u32,
+    /// Bounding box height.
+    pub height: u32,
+    /// Number of selected pixels.
+    pub pixels: usize,
 }
 
 /// Something an operation created.
@@ -127,6 +145,10 @@ pub enum CreatedRef {
     Frame { index: usize },
     /// A new tag.
     Tag { id: u32, name: String },
+    /// A new slice.
+    Slice { id: u32, name: String },
+    /// Palette entries appended at indexes `first..first + count`.
+    PaletteEntries { first: usize, count: usize },
 }
 
 /// Result of a successful batch.
@@ -297,11 +319,21 @@ impl Session {
                 .collect(),
             palette_size: doc.palette.len(),
             cel_bytes: doc.cel_pixel_bytes(),
+            selection: doc.selection().and_then(|m| {
+                let (x, y, width, height) = m.bounds()?;
+                Some(SelectionSummary {
+                    x,
+                    y,
+                    width,
+                    height,
+                    pixels: m.selected_count(),
+                })
+            }),
         }
     }
 }
 
-fn build_palette(spec: &PaletteSpec) -> Result<Palette, EngineError> {
+pub(crate) fn build_palette(spec: &PaletteSpec) -> Result<Palette, EngineError> {
     match spec {
         PaletteSpec::Preset(name) => Palette::preset(name).ok_or_else(|| {
             EngineError::invalid(format!(

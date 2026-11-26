@@ -4,6 +4,7 @@ use crate::{
     color::Rgba,
     error::{check_cel_bytes, check_frames, check_layers, validate_dimensions, SpriteError},
     palette::Palette,
+    selection::SelectionMask,
     tilemap::{TileGrid, TileRef, Tileset},
     userdata::UserData,
 };
@@ -485,6 +486,11 @@ pub struct Document {
     /// Unrecognized `.aseprite` chunks, preserved for pass-through on save.
     #[serde(default)]
     pub unknown_chunks: Vec<RawChunk>,
+    /// The active selection in canvas pixels, never empty when present. Saved in projects (so
+    /// it survives a save and load and is part of undo) but not in `.aseprite` files. Changing
+    /// the canvas size clears it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<Arc<SelectionMask>>,
 }
 
 /// Bytes of a tilemap grid of `cols` x `rows` tile references.
@@ -564,6 +570,7 @@ impl Document {
             external_files: Vec::new(),
             unknown_chunks: Vec::new(),
             group_blend_valid: false,
+            selection: None,
         })
     }
 
@@ -653,6 +660,7 @@ impl Document {
             external_files: Vec::new(),
             unknown_chunks: Vec::new(),
             group_blend_valid: false,
+            selection: None,
         };
         doc.validate()?;
         Ok(doc)
@@ -693,6 +701,19 @@ impl Document {
             return Err(SpriteError::LayerNotFound {
                 layer_id: self.active_layer_id,
             });
+        }
+        if let Some(sel) = &self.selection {
+            if sel.width() != self.width || sel.height() != self.height {
+                return Err(SpriteError::InvalidArgument {
+                    message: format!(
+                        "Selection is {}x{} but the sprite is {}x{}",
+                        sel.width(),
+                        sel.height(),
+                        self.width,
+                        self.height
+                    ),
+                });
+            }
         }
 
         let expected_rgba_len = (self.width as usize)
@@ -822,6 +843,34 @@ impl Document {
             }
         }
 
+        Ok(())
+    }
+
+    /// The active selection, shared (cloning the `Arc` copies no mask). `None` when nothing is
+    /// selected.
+    pub fn selection(&self) -> Option<Arc<SelectionMask>> {
+        self.selection.clone()
+    }
+
+    /// Replaces the selection. An empty mask clears it. The mask must match the canvas size.
+    pub fn set_selection(&mut self, mask: Option<SelectionMask>) -> Result<(), SpriteError> {
+        match mask {
+            Some(m) if !m.is_empty() => {
+                if m.width() != self.width || m.height() != self.height {
+                    return Err(SpriteError::InvalidArgument {
+                        message: format!(
+                            "Selection is {}x{} but the sprite is {}x{}",
+                            m.width(),
+                            m.height(),
+                            self.width,
+                            self.height
+                        ),
+                    });
+                }
+                self.selection = Some(Arc::new(m));
+            }
+            _ => self.selection = None,
+        }
         Ok(())
     }
 
@@ -2116,6 +2165,7 @@ impl Document {
         }
         self.width = new_width;
         self.height = new_height;
+        self.selection = None;
         self.symmetry.x_axis = new_width as f32 * 0.5;
         self.symmetry.y_axis = new_height as f32 * 0.5;
         Ok(())
@@ -2188,6 +2238,7 @@ impl Document {
         }
         self.width = new_width;
         self.height = new_height;
+        self.selection = None;
         self.symmetry.x_axis = new_width as f32 * 0.5;
         self.symmetry.y_axis = new_height as f32 * 0.5;
         Ok(())

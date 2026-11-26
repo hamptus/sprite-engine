@@ -190,6 +190,21 @@ impl Palette {
         self.colors.len() - 1
     }
 
+    /// Inserts `color` at `idx` (at most `len`), shifting later entries up. Entry names stay with
+    /// their colors.
+    pub fn insert(&mut self, idx: usize, color: Rgba) -> Result<(), SpriteError> {
+        if idx > self.colors.len() {
+            return Err(SpriteError::PaletteError {
+                message: format!("Palette index {idx} out of bounds (len {})", self.colors.len()),
+            });
+        }
+        self.colors.insert(idx, color);
+        if !self.names.is_empty() {
+            self.names.insert(idx.min(self.names.len()), None);
+        }
+        Ok(())
+    }
+
     pub fn remove(&mut self, idx: usize) -> Result<Rgba, SpriteError> {
         if self.colors.len() <= 1 {
             return Err(SpriteError::PaletteError {

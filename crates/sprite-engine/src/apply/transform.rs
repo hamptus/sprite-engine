@@ -1,0 +1,319 @@
+//! Transforms: move, copy, flip, rotate, scale, and clear the selected pixels of a cel (or the
+//! whole cel when nothing is selected).
+//!
+//! A transform lifts the selected pixels into a block (canvas coordinates), transforms the block
+//! and a matching mask image, then draws the block back over the cel. Blocks are at most
+//! `MAX_BUFFER_DIM` (2048) pixels on a side: `scale` rejects anything larger, and RotSprite in
+//! `sprite_core::transform` lowers its upscale passes so its working buffer stays within
+//! 2048 x 2048 (16 MB), whatever the selection size.
+
+use super::{cel_offset, draw::drawable, mask_in_buffer};
+use crate::{
+    error::{EngineError, ErrorCode},
+    ops::{FlipAxis, Op, RotationSpec},
+    refs::{resolve_frame, resolve_layer, Target},
+};
+use sprite_core::{
+    blend::{blend_pixel, BlendMode},
+    canvas::CanvasBuffer,
+    color::Rgba,
+    document::{Document, LayerId, LayerKind},
+    error::MAX_BUFFER_DIM,
+    selection::SelectionMask,
+    transform::{FloatingSelection, RotationAlgorithm},
+};
+
+/// Offsets are clamped to this magnitude; anything further is off any canvas.
+const SHIFT_LIMIT: i32 = 8192;
+
+pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
+    match op {
+        Op::Move { target, dx, dy } => {
+            let (dx, dy) = (clamp_shift(*dx), clamp_shift(*dy));
+            in_place(doc, target, |b| {
+                b.x = b.x.saturating_add(dx);
+                b.y = b.y.saturating_add(dy);
+                Ok(())
+            })
+        }
+        Op::Flip { target, axis } => in_place(doc, target, |b| {
+            match axis {
+                FlipAxis::Horizontal => b.each(CanvasBuffer::flip_horizontal),
+                FlipAxis::Vertical => b.each(CanvasBuffer::flip_vertical),
+            }
+            Ok(())
+        }),
+        Op::Rotate {
+            target,
+            degrees,
+            algorithm,
+        } => {
+            if !degrees.is_finite() {
+                return Err(EngineError::invalid(format!("degrees must be a finite number, got {degrees}")));
+            }
+            let turn = degrees.rem_euclid(360.0);
+            let quarters = (turn / 90.0).round();
+            let algorithm = match algorithm {
+                RotationSpec::Rotsprite => RotationAlgorithm::RotSprite,
+                RotationSpec::Nearest => RotationAlgorithm::NearestNeighbor,
+            };
+            in_place(doc, target, |b| {
+                if (turn - quarters * 90.0).abs() < 1e-3 {
+                    b.quarter_turns(quarters as u32 % 4);
+                } else {
+                    b.rotate(turn, algorithm);
+                }
+                Ok(())
+            })
+        }
+        Op::Scale { target, sx, sy } => {
+            for (name, v) in [("sx", sx), ("sy", sy)] {
+                if !v.is_finite() || *v <= 0.0 {
+                    return Err(EngineError::invalid(format!("{name} must be a number more than 0, got {v}")));
+                }
+            }
+            in_place(doc, target, |b| b.scale(*sx, *sy))
+        }
+        Op::CopyTo { target, to, dx, dy } => {
+            let (src_layer, src_frame) = readable(doc, target)?;
+            let (dst_layer, dst_frame) = drawable(doc, to)?;
+            let selection = doc.selection();
+            let Some(mut block) = lift(doc, src_layer, src_frame, selection.as_deref())? else {
+                return Ok(());
+            };
+            block.x = block.x.saturating_add(clamp_shift(*dx));
+            block.y = block.y.saturating_add(clamp_shift(*dy));
+            stamp(doc, dst_layer, dst_frame, &block)
+        }
+        Op::Clear { target } => {
+            let (layer, frame) = drawable(doc, target)?;
+            match doc.selection() {
+                Some(sel) => clear_selected(doc, layer, frame, &sel),
+                None => Ok(doc.clear_cel(layer, frame)?),
+            }
+        }
+        other => Err(EngineError::internal(format!("'{}' is not a transform operation", other.name()))),
+    }
+}
+
+fn clamp_shift(v: i32) -> i32 {
+    v.clamp(-SHIFT_LIMIT, SHIFT_LIMIT)
+}
+
+/// Checks that a target is an image cel that can be read (it may be hidden or locked).
+fn readable(doc: &Document, target: &Target) -> Result<(LayerId, usize), EngineError> {
+    let layer = resolve_layer(doc, &target.layer)?;
+    let frame = resolve_frame(doc, target.frame)?;
+    let l = doc.layer(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
+    if l.kind != LayerKind::Image {
+        return Err(EngineError::new(
+            ErrorCode::IncompatibleLayer,
+            format!("Layer '{}' is not an image layer; only image cels can be copied", l.name),
+        ));
+    }
+    Ok((layer, frame))
+}
+
+/// Lifts the selected pixels (or the whole cel), clears them, transforms the block with `edit`,
+/// draws it back, and moves the selection along with it.
+fn in_place(
+    doc: &mut Document,
+    target: &Target,
+    edit: impl FnOnce(&mut Block) -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let (layer, frame) = drawable(doc, target)?;
+    let selection = doc.selection();
+    let Some(mut block) = lift(doc, layer, frame, selection.as_deref())? else {
+        return Ok(());
+    };
+    edit(&mut block)?;
+    match &selection {
+        Some(sel) => clear_selected(doc, layer, frame, sel)?,
+        None => doc.clear_cel(layer, frame)?,
+    }
+    stamp(doc, layer, frame, &block)?;
+    if selection.is_some() {
+        let moved = block.selection(doc.width(), doc.height());
+        doc.set_selection(Some(moved))?;
+    }
+    Ok(())
+}
+
+/// Pixels lifted off a cel. `(x, y)` is the canvas position of the block's top-left pixel.
+struct Block {
+    x: i32,
+    y: i32,
+    pixels: CanvasBuffer,
+    /// Opaque where the block was selected; `None` when the whole cel was lifted.
+    mask: Option<CanvasBuffer>,
+}
+
+impl Block {
+    /// Applies an in-place buffer edit to the pixels and the mask.
+    fn each(&mut self, f: impl Fn(&mut CanvasBuffer)) {
+        f(&mut self.pixels);
+        if let Some(m) = &mut self.mask {
+            f(m);
+        }
+    }
+
+    /// Exact clockwise quarter turns around the block's center.
+    fn quarter_turns(&mut self, quarters: u32) {
+        let (w, h) = (self.pixels.width() as i32, self.pixels.height() as i32);
+        match quarters {
+            1 => self.each(CanvasBuffer::rotate_90_cw),
+            2 => self.each(CanvasBuffer::rotate_180),
+            3 => self.each(CanvasBuffer::rotate_90_ccw),
+            _ => return,
+        }
+        if quarters % 2 == 1 {
+            self.x = self.x.saturating_add((w - h).div_euclid(2));
+            self.y = self.y.saturating_add((h - w).div_euclid(2));
+        }
+    }
+
+    /// Resampled clockwise rotation by `degrees` around the block's center.
+    fn rotate(&mut self, degrees: f32, algorithm: RotationAlgorithm) {
+        let render = |src: &CanvasBuffer| {
+            let mut floating = FloatingSelection::from_buffer(0, 0, src.clone());
+            floating.rotate(degrees, algorithm);
+            floating.rendered_buffer()
+        };
+        let rendered = render(&self.pixels);
+        let pad_x = (rendered.width() as i32 - self.pixels.width() as i32) / 2;
+        let pad_y = (rendered.height() as i32 - self.pixels.height() as i32) / 2;
+        self.mask = self.mask.as_ref().map(render);
+        self.pixels = rendered;
+        self.x = self.x.saturating_sub(pad_x);
+        self.y = self.y.saturating_sub(pad_y);
+    }
+
+    /// Nearest neighbor scale, keeping the top-left corner in place.
+    fn scale(&mut self, sx: f32, sy: f32) -> Result<(), EngineError> {
+        let size = |len: u32, f: f32| ((len as f64 * f as f64).round().max(1.0)).min(u32::MAX as f64) as u32;
+        let (w, h) = (size(self.pixels.width(), sx), size(self.pixels.height(), sy));
+        if w > MAX_BUFFER_DIM || h > MAX_BUFFER_DIM {
+            let requested = w.max(h);
+            return Err(EngineError::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "Scaling this {}x{} block gives {w}x{h}, over the limit of {MAX_BUFFER_DIM} pixels per side; use a smaller factor or select less",
+                    self.pixels.width(),
+                    self.pixels.height()
+                ),
+            )
+            .with_details(serde_json::json!({ "what": "scaled size", "limit": MAX_BUFFER_DIM, "requested": requested })));
+        }
+        self.pixels = self.pixels.scale_nearest(w, h)?;
+        if let Some(m) = &self.mask {
+            self.mask = Some(m.scale_nearest(w, h)?);
+        }
+        Ok(())
+    }
+
+    /// The block's mask as a canvas selection (cut off at the canvas edges).
+    fn selection(&self, width: u32, height: u32) -> SelectionMask {
+        let mut out = SelectionMask::new(width, height);
+        let Some(mask) = &self.mask else {
+            return out;
+        };
+        let (lx0, lx1) = visible_span(self.x, mask.width(), width);
+        let (ly0, ly1) = visible_span(self.y, mask.height(), height);
+        for ly in ly0..ly1 {
+            for lx in lx0..lx1 {
+                if mask.get_pixel(lx, ly).a != 0 {
+                    out.set(self.x + lx, self.y + ly, true);
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The range of block indexes `0..len` that land on `0..canvas` when the block starts at `start`.
+fn visible_span(start: i32, len: u32, canvas: u32) -> (i32, i32) {
+    let lo = (-(start as i64)).clamp(0, len as i64);
+    let hi = (canvas as i64 - start as i64).clamp(lo, len as i64);
+    (lo as i32, hi as i32)
+}
+
+/// Copies the selected pixels of a cel (or the whole cel) into a block. `None` when there is
+/// nothing to lift: no selection and an empty cel.
+fn lift(doc: &Document, layer: LayerId, frame: usize, selection: Option<&SelectionMask>) -> Result<Option<Block>, EngineError> {
+    let buf = doc.cel_image_buffer(layer, frame)?;
+    let offset = cel_offset(doc, layer, frame);
+    let (x, y, w, h) = match (selection, buf) {
+        (Some(sel), _) => {
+            let Some((x, y, w, h)) = sel.bounds() else {
+                return Ok(None);
+            };
+            (x as i32, y as i32, w, h)
+        }
+        (None, Some(buf)) => (offset.0, offset.1, buf.width(), buf.height()),
+        (None, None) => return Ok(None),
+    };
+    let mut pixels = CanvasBuffer::new(w, h)?;
+    let mut mask = match selection {
+        Some(_) => Some(CanvasBuffer::new(w, h)?),
+        None => None,
+    };
+    for ly in 0..h as i32 {
+        for lx in 0..w as i32 {
+            let (cx, cy) = (x + lx, y + ly);
+            if let Some(m) = &mut mask {
+                if !selection.is_some_and(|s| s.contains(cx, cy)) {
+                    continue;
+                }
+                m.set_pixel(lx, ly, Rgba::WHITE);
+            }
+            if let Some(buf) = buf {
+                pixels.set_pixel(lx, ly, buf.get_pixel(cx.saturating_sub(offset.0), cy.saturating_sub(offset.1)));
+            }
+        }
+    }
+    Ok(Some(Block { x, y, pixels, mask }))
+}
+
+/// Erases the selected pixels of a cel.
+fn clear_selected(doc: &mut Document, layer: LayerId, frame: usize, selection: &SelectionMask) -> Result<(), EngineError> {
+    if doc.cel_image_buffer(layer, frame)?.is_none() {
+        return Ok(());
+    }
+    let offset = cel_offset(doc, layer, frame);
+    let buf = doc.ensure_editable_cel_buffer(layer, frame)?;
+    let mask = mask_in_buffer(selection, offset, buf.width(), buf.height());
+    for y in 0..buf.height() as i32 {
+        for x in 0..buf.width() as i32 {
+            if mask.contains(x, y) {
+                buf.set_pixel(x, y, Rgba::TRANSPARENT);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Draws a block over a cel (normal blending; transparent block pixels leave the cel as is).
+fn stamp(doc: &mut Document, layer: LayerId, frame: usize, block: &Block) -> Result<(), EngineError> {
+    if block.pixels.is_empty() {
+        return Ok(());
+    }
+    let offset = cel_offset(doc, layer, frame);
+    // Block position inside the cel buffer.
+    let (bx, by) = (block.x.saturating_sub(offset.0), block.y.saturating_sub(offset.1));
+    let buf = doc.ensure_editable_cel_buffer(layer, frame)?;
+    let (lx0, lx1) = visible_span(bx, block.pixels.width(), buf.width());
+    let (ly0, ly1) = visible_span(by, block.pixels.height(), buf.height());
+    for ly in ly0..ly1 {
+        for lx in lx0..lx1 {
+            let src = block.pixels.get_pixel(lx, ly);
+            if src.a == 0 {
+                continue;
+            }
+            let (x, y) = (bx + lx, by + ly);
+            let dst = buf.get_pixel(x, y);
+            buf.set_pixel(x, y, blend_pixel(dst, src, BlendMode::Normal, 255));
+        }
+    }
+    doc.coerce_cel(layer, frame);
+    Ok(())
+}

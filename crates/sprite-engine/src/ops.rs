@@ -1,7 +1,10 @@
 //! The operations an agent sends to the engine. Each `Op` is one JSON object with an `"op"` field
 //! naming the operation; unknown fields are rejected so typos fail loudly.
 
-use crate::refs::{ColorRef, FrameSel, LayerRef, Target};
+use crate::{
+    refs::{ColorRef, FrameSel, LayerRef, Target},
+    session::ColorModeSpec,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sprite_core::{blend::BlendMode, document::PlaybackDirection};
@@ -323,6 +326,174 @@ pub struct RectArea {
     pub from: Point,
     /// The opposite corner `[x, y]` (inclusive).
     pub to: Point,
+}
+
+/// A rectangle by its top-left corner and size, in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    /// Left edge (x of the first column).
+    pub x: i32,
+    /// Top edge (y of the first row).
+    pub y: i32,
+    /// Width in pixels, at least 1.
+    pub w: u32,
+    /// Height in pixels, at least 1.
+    pub h: u32,
+}
+
+/// The area a `select` operation picks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum SelectShape {
+    /// A rectangle: `{ "rect": { "x", "y", "w", "h" } }`.
+    Rect(Bounds),
+    /// The ellipse inscribed in a rectangle: pixels whose centers are inside it.
+    Ellipse(Bounds),
+    /// A closed polygon through 3..=1024 points `[x, y]` (on pixel centers, even-odd rule).
+    Polygon {
+        /// Vertices `[x, y]`.
+        points: Vec<Point>,
+    },
+    /// Pixels of one cel that match the color at `at` (magic wand).
+    Color {
+        /// The image cel to sample.
+        target: Target,
+        /// Pixel whose color is matched `[x, y]`. Must be on the canvas.
+        at: Point,
+        /// Largest per-channel difference (alpha included) that still matches, 0..=255.
+        /// Defaults to 0 (exact).
+        #[serde(default)]
+        tolerance: u8,
+        /// `true` (default) selects only the connected area (4-way); `false` selects every
+        /// matching pixel of the cel.
+        #[serde(default = "default_true")]
+        contiguous: bool,
+    },
+    /// The whole canvas.
+    All,
+}
+
+/// How a new selection combines with the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectModeSpec {
+    /// Replace the current selection (the default).
+    #[default]
+    Replace,
+    /// Add to it.
+    Add,
+    /// Remove from it.
+    Subtract,
+    /// Keep only pixels in both.
+    Intersect,
+}
+
+/// Mirror direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FlipAxis {
+    /// Mirror left and right.
+    Horizontal,
+    /// Mirror top and bottom.
+    Vertical,
+}
+
+/// How pixels are resampled when rotating by an angle that is not a multiple of 90 degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RotationSpec {
+    /// RotSprite (the default): smooth edges for pixel art, no new colors.
+    #[default]
+    Rotsprite,
+    /// Plain nearest neighbor sampling.
+    Nearest,
+}
+
+/// Which neighbors make a pixel part of an outline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineMatrixSpec {
+    /// The 4 side neighbors (the default): no diagonal corners.
+    #[default]
+    Cross,
+    /// All 8 neighbors, diagonals included.
+    Square,
+}
+
+/// Where an outline is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlinePlace {
+    /// On transparent pixels next to the shape (the default).
+    #[default]
+    Outside,
+    /// On the shape's own edge pixels (those next to a transparent pixel or the canvas edge).
+    Inside,
+}
+
+/// A 3x3 convolution filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ConvolvePreset {
+    /// Soft blur (alpha aware, transparent pixels can become partly opaque).
+    Blur,
+    /// Sharpen edges.
+    Sharpen,
+    /// Raised relief.
+    Emboss,
+    /// Edge detection.
+    Edge,
+}
+
+/// Palette sort key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteSortSpec {
+    /// Hue, then brightness.
+    Hue,
+    /// Perceived brightness, dark to light.
+    Luminance,
+    /// Saturation, then brightness.
+    Saturation,
+}
+
+/// Where the old image sits on a resized canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorSpec {
+    /// Keep the top-left corner in place.
+    TopLeft,
+    /// Centered horizontally, top edge in place.
+    Top,
+    /// Keep the top-right corner in place.
+    TopRight,
+    /// Left edge in place, centered vertically.
+    Left,
+    /// Centered (the default). An odd difference puts the extra pixel on the right or bottom.
+    #[default]
+    Center,
+    /// Right edge in place, centered vertically.
+    Right,
+    /// Keep the bottom-left corner in place.
+    BottomLeft,
+    /// Centered horizontally, bottom edge in place.
+    Bottom,
+    /// Keep the bottom-right corner in place.
+    BottomRight,
+}
+
+/// How colors are reduced when converting to indexed mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ColorDitherSpec {
+    /// Each pixel becomes the nearest palette color (the default).
+    #[default]
+    None,
+    /// Ordered 8x8 Bayer pattern between nearby palette colors.
+    Ordered,
+    /// Floyd-Steinberg error diffusion.
+    FloydSteinberg,
 }
 
 /// One edit to the sprite. A batch of operations applies atomically: if any fails, none apply.
@@ -697,8 +868,8 @@ pub enum Op {
         #[serde(default)]
         sample: FillSample,
     },
-    /// Fills the whole cel with a two-color gradient from `from` (first color) to `to` (second
-    /// color).
+    /// Fills the cel with a two-color gradient from `from` (first color) to `to` (second color).
+    /// While something is selected only the selection is filled.
     Gradient {
         /// The image cel to draw on.
         target: Target,
@@ -714,7 +885,8 @@ pub enum Op {
         /// `"none"` (default, smooth), `"bayer2"`, `"bayer4"`, `"bayer8"`, or `"checker"`.
         #[serde(default)]
         dither: DitherSpec,
-        /// Only fill the current selection. Fails with `no_selection` when nothing is selected.
+        /// Require a selection: fails with `no_selection` when nothing is selected. (An active
+        /// selection always limits the gradient, with or without this.)
         #[serde(default)]
         selection_only: bool,
     },
@@ -737,6 +909,287 @@ pub enum Op {
         /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tiled: Option<TiledSpec>,
+    },
+    /// Selects pixels. While something is selected, every drawing operation, effect, and
+    /// transform only touches selected pixels. The selection is saved with the sprite and is
+    /// part of undo; changing the canvas size clears it.
+    Select {
+        /// `{ "rect": {x, y, w, h} }`, `{ "ellipse": {x, y, w, h} }`, `{ "polygon": { "points" } }`,
+        /// `{ "color": { "target", "at", "tolerance", "contiguous" } }`, or `"all"`.
+        shape: SelectShape,
+        /// `"replace"` (default), `"add"`, `"subtract"`, or `"intersect"`.
+        #[serde(default)]
+        mode: SelectModeSpec,
+    },
+    /// Clears the selection, so operations affect whole cels again.
+    Deselect {},
+    /// Selects everything that was not selected (everything, when nothing was).
+    InvertSelection {},
+    /// Grows the selection by `px` pixels in each of the four side directions (a diamond).
+    /// Fails with `no_selection` when nothing is selected.
+    GrowSelection {
+        /// Pixels to grow by.
+        px: u16,
+    },
+    /// Shrinks the selection by `px` pixels from every unselected pixel and from the canvas
+    /// edge. Fails with `no_selection` when nothing is selected.
+    ShrinkSelection {
+        /// Pixels to shrink by.
+        px: u16,
+    },
+    /// Moves the selected pixels (or the whole cel when nothing is selected) by `dx`, `dy`. The
+    /// source is cleared, moved pixels are drawn over what is below them, and the selection
+    /// moves too. Pixels moved off the canvas are lost.
+    Move {
+        /// The image cel to edit.
+        target: Target,
+        /// Pixels to move right (negative is left).
+        dx: i32,
+        /// Pixels to move down (negative is up).
+        dy: i32,
+    },
+    /// Copies the selected pixels (or the whole cel) of `target` onto the cel `to`, shifted by
+    /// `dx`, `dy`, drawn over what is there. The source and the selection stay.
+    CopyTo {
+        /// The cel to copy from (any image layer).
+        target: Target,
+        /// The image cel to paste onto. May be the same cel.
+        to: Target,
+        /// Pixels to shift right. Defaults to 0.
+        #[serde(default)]
+        dx: i32,
+        /// Pixels to shift down. Defaults to 0.
+        #[serde(default)]
+        dy: i32,
+    },
+    /// Mirrors the selected pixels within the selection's bounding box (or the whole cel).
+    Flip {
+        /// The image cel to edit.
+        target: Target,
+        /// `"horizontal"` (left and right swap) or `"vertical"` (top and bottom swap).
+        axis: FlipAxis,
+    },
+    /// Rotates the selected pixels (or the whole cel) clockwise around the center of the
+    /// selection's bounding box (or the canvas). Multiples of 90 degrees are exact; other angles
+    /// are resampled. The selection rotates with the pixels.
+    Rotate {
+        /// The image cel to edit.
+        target: Target,
+        /// Clockwise angle in degrees; negative turns counterclockwise.
+        degrees: f32,
+        /// `"rotsprite"` (default) or `"nearest"`. Ignored for multiples of 90 degrees.
+        #[serde(default)]
+        algorithm: RotationSpec,
+    },
+    /// Scales the selected pixels (or the whole cel) by `sx`, `sy` with nearest neighbor
+    /// sampling, keeping the top-left corner of the selection's bounding box (or the canvas) in
+    /// place. The scaled block may be at most 2048 pixels on each side.
+    Scale {
+        /// The image cel to edit.
+        target: Target,
+        /// Horizontal factor, such as 2 or 0.5. Must be more than 0.
+        sx: f32,
+        /// Vertical factor. Must be more than 0.
+        sy: f32,
+    },
+    /// Erases the selected pixels, or empties the whole cel when nothing is selected.
+    Clear {
+        /// The image cel to edit.
+        target: Target,
+    },
+    /// Draws an outline around the opaque shapes of a cel.
+    Outline {
+        /// The image cel to edit.
+        target: Target,
+        /// Outline color.
+        color: ColorRef,
+        /// `"cross"` (default, 4 side neighbors) or `"square"` (8 neighbors).
+        #[serde(default)]
+        matrix: OutlineMatrixSpec,
+        /// `"outside"` (default) or `"inside"`.
+        #[serde(default)]
+        place: OutlinePlace,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Adjusts brightness and contrast of opaque pixels.
+    BrightnessContrast {
+        /// The image cel to edit.
+        target: Target,
+        /// -100..=100. Defaults to 0.
+        #[serde(default)]
+        brightness: i16,
+        /// -100..=100. Defaults to 0.
+        #[serde(default)]
+        contrast: i16,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Shifts hue, saturation, and value of opaque pixels.
+    Hsv {
+        /// The image cel to edit.
+        target: Target,
+        /// Hue shift in degrees, -180..=180. Defaults to 0.
+        #[serde(default)]
+        hue: f32,
+        /// Saturation change, -1..=1 (added to the 0..1 saturation). Defaults to 0.
+        #[serde(default)]
+        saturation: f32,
+        /// Value (brightness) change, -1..=1. Defaults to 0.
+        #[serde(default)]
+        value: f32,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Inverts the colors of opaque pixels (alpha stays).
+    Invert {
+        /// The image cel to edit.
+        target: Target,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Replaces one color with another. Matching pixels (alpha included) become exactly `to`.
+    ReplaceColor {
+        /// The image cel to edit.
+        target: Target,
+        /// Color to find. `"transparent"` matches empty pixels.
+        from: ColorRef,
+        /// Replacement color.
+        to: ColorRef,
+        /// Largest per-channel difference (alpha included) that still matches, 0..=255.
+        /// Defaults to 0 (exact).
+        #[serde(default)]
+        tolerance: u8,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Applies a 3x3 filter.
+    Convolve {
+        /// The image cel to edit.
+        target: Target,
+        /// `"blur"`, `"sharpen"`, `"emboss"`, or `"edge"`.
+        preset: ConvolvePreset,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Removes stray pixels with a 3x3 median filter over opaque pixels.
+    Despeckle {
+        /// The image cel to edit.
+        target: Target,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Replaces the palette with a list of colors or a preset. Give exactly one. In indexed mode
+    /// pixels keep their palette index (so they take the new color at that index), and a
+    /// transparent entry is added at index 0 when the first color is opaque.
+    SetPalette {
+        /// 1 to 256 colors.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        colors: Option<Vec<ColorRef>>,
+        /// Preset name: `"endesga-32"`, `"pico-8"`, `"sweetie-16"`, `"db16"`, `"db32"`,
+        /// `"gameboy"`, or `"grayscale-16"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<String>,
+    },
+    /// Changes one palette entry. In indexed mode every pixel using that index changes color.
+    SetPaletteColor {
+        /// Palette index, starting at 0.
+        index: u8,
+        /// New color.
+        color: ColorRef,
+    },
+    /// Sorts the palette. In indexed mode the transparent entry stays at index 0. The sprite
+    /// looks the same afterwards.
+    SortPalette {
+        /// `"hue"`, `"luminance"`, or `"saturation"`.
+        by: PaletteSortSpec,
+    },
+    /// Appends `steps` colors blending from `from` to `to`, both included. The palette may hold
+    /// at most 256 colors.
+    AddRamp {
+        /// First color of the ramp.
+        from: ColorRef,
+        /// Last color of the ramp.
+        to: ColorRef,
+        /// Number of colors to add, 2..=256.
+        steps: u16,
+    },
+    /// Replaces the palette with at most `max_colors` colors picked from the sprite's pixels
+    /// (median cut). In indexed mode pixels are remapped to the new palette and index 0 stays
+    /// transparent (counted in `max_colors`).
+    QuantizePalette {
+        /// 2..=256 (3..=256 in indexed mode).
+        max_colors: u16,
+    },
+    /// Changes the canvas size without scaling. Content is placed by `anchor`; pixels outside
+    /// the new canvas are cut off. Clears the selection.
+    ResizeCanvas {
+        /// New width, 1..=1024.
+        width: u32,
+        /// New height, 1..=1024.
+        height: u32,
+        /// `"center"` (default), `"top_left"`, `"top"`, `"top_right"`, `"left"`, `"right"`,
+        /// `"bottom_left"`, `"bottom"`, or `"bottom_right"`.
+        #[serde(default)]
+        anchor: AnchorSpec,
+    },
+    /// Scales the whole sprite (every cel and slice) with nearest neighbor sampling. Clears the
+    /// selection.
+    ScaleSprite {
+        /// New width, 1..=1024.
+        width: u32,
+        /// New height, 1..=1024.
+        height: u32,
+    },
+    /// Converts the sprite to another color mode. To indexed, pixels map to the nearest palette
+    /// color (optionally dithered) and a transparent entry is added at index 0 when the first
+    /// palette color is opaque. Back to RGBA, pixels keep their colors exactly.
+    SetColorMode {
+        /// `"rgba"`, `"indexed"`, or `"grayscale"`.
+        mode: ColorModeSpec,
+        /// `"none"` (default), `"ordered"`, or `"floyd_steinberg"`. Only for `"indexed"`.
+        #[serde(default)]
+        dither: ColorDitherSpec,
+    },
+    /// Adds a named slice (a marked region, such as a hitbox or 9-slice). If a slice with this
+    /// name exists, adds or replaces its key from `frame` on, so slices can animate.
+    AddSlice {
+        /// Slice name.
+        name: String,
+        /// Slice rectangle in canvas pixels.
+        bounds: Bounds,
+        /// 9-slice center, relative to the slice's top-left corner; must fit inside it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center: Option<Bounds>,
+        /// Pivot point `[x, y]`, relative to the slice's top-left corner.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pivot: Option<Point>,
+        /// First frame this key applies to. Defaults to 0.
+        #[serde(default)]
+        frame: usize,
+        /// Slice color shown in Aseprite. Defaults to blue for a new slice; an existing slice
+        /// keeps its color unless this is given.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<ColorRef>,
+    },
+    /// Removes every slice with this name.
+    RemoveSlice {
+        /// Slice name.
+        name: String,
     },
 }
 
@@ -772,6 +1225,34 @@ impl Op {
             Op::Fill { .. } => "fill",
             Op::Gradient { .. } => "gradient",
             Op::Erase { .. } => "erase",
+            Op::Select { .. } => "select",
+            Op::Deselect {} => "deselect",
+            Op::InvertSelection {} => "invert_selection",
+            Op::GrowSelection { .. } => "grow_selection",
+            Op::ShrinkSelection { .. } => "shrink_selection",
+            Op::Move { .. } => "move",
+            Op::CopyTo { .. } => "copy_to",
+            Op::Flip { .. } => "flip",
+            Op::Rotate { .. } => "rotate",
+            Op::Scale { .. } => "scale",
+            Op::Clear { .. } => "clear",
+            Op::Outline { .. } => "outline",
+            Op::BrightnessContrast { .. } => "brightness_contrast",
+            Op::Hsv { .. } => "hsv",
+            Op::Invert { .. } => "invert",
+            Op::ReplaceColor { .. } => "replace_color",
+            Op::Convolve { .. } => "convolve",
+            Op::Despeckle { .. } => "despeckle",
+            Op::SetPalette { .. } => "set_palette",
+            Op::SetPaletteColor { .. } => "set_palette_color",
+            Op::SortPalette { .. } => "sort_palette",
+            Op::AddRamp { .. } => "add_ramp",
+            Op::QuantizePalette { .. } => "quantize_palette",
+            Op::ResizeCanvas { .. } => "resize_canvas",
+            Op::ScaleSprite { .. } => "scale_sprite",
+            Op::SetColorMode { .. } => "set_color_mode",
+            Op::AddSlice { .. } => "add_slice",
+            Op::RemoveSlice { .. } => "remove_slice",
         }
     }
 }

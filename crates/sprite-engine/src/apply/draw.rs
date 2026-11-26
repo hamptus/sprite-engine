@@ -48,7 +48,7 @@ const MAX_DAB_WORK: u64 = 32 * 1024 * 1024;
 const MAX_OUTLINE_BITMAP: u64 = 8 * 1024 * 1024;
 
 /// Applies one drawing operation. `selection`, when present and not empty, masks every
-/// operation except a gradient with `selection_only: false`.
+/// operation (the gradient included, whatever `selection_only` says).
 pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMask>) -> Result<(), EngineError> {
     let selection = selection.filter(|m| !m.is_empty());
     match op {
@@ -217,16 +217,13 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             selection_only,
         } => {
             let (layer, frame) = drawable(doc, target)?;
-            let mask = if *selection_only {
-                Some(selection.ok_or_else(|| {
-                    EngineError::new(
-                        ErrorCode::NoSelection,
-                        "gradient has selection_only: true but nothing is selected; select an area first or set selection_only to false",
-                    )
-                })?)
-            } else {
-                None
-            };
+            if *selection_only && selection.is_none() {
+                return Err(EngineError::new(
+                    ErrorCode::NoSelection,
+                    "gradient has selection_only: true but nothing is selected; select an area first or set selection_only to false",
+                ));
+            }
+            let mask = selection;
             let opts = GradientOptions {
                 kind: match kind {
                     GradientKindSpec::Linear => GradientKind::Linear,
@@ -357,7 +354,7 @@ fn grid_points(
 }
 
 /// Checks that a target is an editable image cel and returns its layer and frame.
-fn drawable(doc: &Document, target: &Target) -> Result<(LayerId, usize), EngineError> {
+pub(super) fn drawable(doc: &Document, target: &Target) -> Result<(LayerId, usize), EngineError> {
     let id = resolve_layer(doc, &target.layer)?;
     let frame = resolve_frame(doc, target.frame)?;
     let layer = doc.layer(id).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;

@@ -1,0 +1,23 @@
+{
+  "description": "Build a sword, copy it to a second layer, then move, flip, rotate, scale, and clear selected parts.",
+  "create": { "width": 32, "height": 32, "palette": "endesga-32" },
+  "ops": [
+    { "op": "add_layer", "name": "copy" },
+    { "op": "line", "target": { "layer": "Layer 1" }, "from": [8, 4], "to": [8, 18], "color": "#c0cbdc" },
+    { "op": "rect", "target": { "layer": "Layer 1" }, "from": [6, 19], "to": [10, 19], "color": "#733e39", "filled": true },
+    { "op": "line", "target": { "layer": "Layer 1" }, "from": [8, 20], "to": [8, 23], "color": "#3e2731" },
+    { "op": "select", "shape": { "rect": { "x": 6, "y": 4, "w": 5, "h": 20 } } },
+    { "op": "copy_to", "target": { "layer": "Layer 1" }, "to": { "layer": "copy" }, "dx": 12, "dy": 0 },
+    { "op": "move", "target": { "layer": "Layer 1" }, "dx": 2, "dy": 2 },
+    { "op": "flip", "target": { "layer": "Layer 1" }, "axis": "vertical" },
+    { "op": "rotate", "target": { "layer": "Layer 1" }, "degrees": 45, "algorithm": "rotsprite" },
+    { "op": "deselect" },
+    { "op": "rotate", "target": { "layer": "copy" }, "degrees": 90 },
+    { "op": "flip", "target": { "layer": "copy" }, "axis": "horizontal" },
+    { "op": "scale", "target": { "layer": "copy" }, "sx": 0.5, "sy": 0.5 },
+    { "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": 4, "h": 4 } } },
+    { "op": "clear", "target": { "layer": "copy" } },
+    { "op": "deselect" },
+    { "op": "rotate", "target": { "layer": "copy" }, "degrees": -30, "algorithm": "nearest" }
+  ]
+}

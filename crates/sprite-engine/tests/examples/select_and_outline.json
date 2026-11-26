@@ -1,0 +1,28 @@
+{
+  "description": "Draw a slime, select it by color, grow the selection, and outline it; then tint the outline frames of a tag with effects.",
+  "create": { "width": 16, "height": 16, "palette": "pico-8" },
+  "ops": [
+    { "op": "ellipse", "target": { "layer": "Layer 1" }, "from": [3, 6], "to": [12, 13], "color": "#00e436", "filled": true },
+    { "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[6, 9], [9, 9]], "color": "#000000" },
+    { "op": "select", "shape": { "color": { "target": { "layer": "Layer 1" }, "at": [7, 11], "tolerance": 0, "contiguous": true } } },
+    { "op": "select", "shape": { "rect": { "x": 6, "y": 9, "w": 4, "h": 1 } }, "mode": "add" },
+    { "op": "grow_selection", "px": 1 },
+    { "op": "outline", "target": { "layer": "Layer 1" }, "color": "#1d2b53", "matrix": "cross", "place": "outside" },
+    { "op": "shrink_selection", "px": 1 },
+    { "op": "invert_selection" },
+    { "op": "deselect" },
+    { "op": "select", "shape": { "ellipse": { "x": 4, "y": 4, "w": 8, "h": 8 } } },
+    { "op": "select", "shape": { "polygon": { "points": [[0, 0], [15, 0], [8, 8]] } }, "mode": "subtract" },
+    { "op": "select", "shape": "all", "mode": "intersect" },
+    { "op": "hsv", "target": { "layer": "Layer 1" }, "hue": 20.0, "saturation": 0.1, "value": 0.0 },
+    { "op": "deselect" },
+    { "op": "add_frame", "copy": true },
+    { "op": "add_frame", "copy": true },
+    { "op": "add_tag", "name": "hurt", "from": 1, "to": 2 },
+    { "op": "brightness_contrast", "target": { "layer": "Layer 1" }, "brightness": 20, "contrast": 10, "frames": { "tag": "hurt" } },
+    { "op": "replace_color", "target": { "layer": "Layer 1", "frame": 1 }, "from": "#1d2b53", "to": "#ff004d", "tolerance": 8 },
+    { "op": "invert", "target": { "layer": "Layer 1" }, "frames": [2] },
+    { "op": "convolve", "target": { "layer": "Layer 1" }, "preset": "sharpen", "frames": { "from": 0, "to": 0 } },
+    { "op": "despeckle", "target": { "layer": "Layer 1" }, "frames": "all" }
+  ]
+}

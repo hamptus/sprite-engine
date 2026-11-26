@@ -1,5 +1,5 @@
-use crate::canvas::CanvasBuffer;
-use serde::{Deserialize, Serialize};
+use crate::{canvas::CanvasBuffer, error::MAX_BUFFER_DIM};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -11,7 +11,9 @@ pub enum SelectionMode {
     Intersect,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A per-pixel selection. Serialized compactly as `{ "width", "height", "bits" }`, where `bits`
+/// is a hex string packing four pixels per character (row major, first pixel in the high bit).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectionMask {
     width: u32,
     height: u32,
@@ -165,28 +167,36 @@ impl SelectionMask {
         self.combine(&incoming, mode);
     }
 
+    /// Selects the pixels whose centers are inside the polygon (even-odd rule), with vertices on
+    /// pixel centers. Each row intersects the edges once and sweeps the sorted crossings, so the
+    /// cost is rows x (edges + width) rather than pixels x edges.
     pub fn select_lasso(&mut self, polygon: &[(i32, i32)], mode: SelectionMode) {
         if polygon.len() < 3 {
             return;
         }
         let mut incoming = vec![false; self.mask.len()];
+        let mut crossings: Vec<f32> = Vec::with_capacity(polygon.len());
         for py in 0..self.height as i32 {
             let yf = py as f32 + 0.5;
+            crossings.clear();
+            let mut j = polygon.len() - 1;
+            for i in 0..polygon.len() {
+                let (xi, yi) = (polygon[i].0 as f32 + 0.5, polygon[i].1 as f32 + 0.5);
+                let (xj, yj) = (polygon[j].0 as f32 + 0.5, polygon[j].1 as f32 + 0.5);
+                if (yi > yf) != (yj > yf) {
+                    crossings.push((xj - xi) * (yf - yi) / (yj - yi) + xi);
+                }
+                j = i;
+            }
+            crossings.sort_unstable_by(f32::total_cmp);
+            // A pixel is inside when an odd number of crossings lie strictly right of its center.
+            let mut passed = 0usize;
             for px in 0..self.width as i32 {
                 let xf = px as f32 + 0.5;
-                let mut inside = false;
-                let mut j = polygon.len() - 1;
-                for i in 0..polygon.len() {
-                    let (xi, yi) = (polygon[i].0 as f32 + 0.5, polygon[i].1 as f32 + 0.5);
-                    let (xj, yj) = (polygon[j].0 as f32 + 0.5, polygon[j].1 as f32 + 0.5);
-                    if ((yi > yf) != (yj > yf))
-                        && (xf < (xj - xi) * (yf - yi) / (yj - yi) + xi)
-                    {
-                        inside = !inside;
-                    }
-                    j = i;
+                while passed < crossings.len() && crossings[passed] <= xf {
+                    passed += 1;
                 }
-                if inside {
+                if (crossings.len() - passed) % 2 == 1 {
                     incoming[(py as usize) * (self.width as usize) + (px as usize)] = true;
                 }
             }
@@ -241,48 +251,63 @@ impl SelectionMask {
         self.combine(&incoming, mode);
     }
 
+    /// Grows the selection by `radius` pixels in the 4-connected (diamond) sense: a pixel becomes
+    /// selected when its city-block distance to a selected pixel is at most `radius`. Runs in
+    /// time proportional to the mask size whatever the radius.
     pub fn expand(&mut self, radius: u32) {
-        for _ in 0..radius {
-            let prev = self.mask.clone();
-            for y in 0..self.height as i32 {
-                for x in 0..self.width as i32 {
-                    let idx = (y as usize) * (self.width as usize) + (x as usize);
-                    if prev[idx] {
-                        continue;
-                    }
-                    for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-                        if self.in_bounds(nx, ny)
-                            && prev[(ny as usize) * (self.width as usize) + (nx as usize)]
-                        {
-                            self.mask[idx] = true;
-                            break;
-                        }
-                    }
-                }
-            }
+        if radius == 0 || self.is_empty() {
+            return;
+        }
+        let dist = self.city_block_distance(true);
+        for (cur, d) in self.mask.iter_mut().zip(dist) {
+            *cur = d <= radius;
         }
     }
 
+    /// Shrinks the selection by `radius` pixels: a selected pixel stays selected only when its
+    /// city-block distance to an unselected pixel, or to the outside of the mask, is more than
+    /// `radius`.
     pub fn contract(&mut self, radius: u32) {
-        for _ in 0..radius {
-            let prev = self.mask.clone();
-            for y in 0..self.height as i32 {
-                for x in 0..self.width as i32 {
-                    let idx = (y as usize) * (self.width as usize) + (x as usize);
-                    if !prev[idx] {
-                        continue;
-                    }
-                    for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] {
-                        if !self.in_bounds(nx, ny)
-                            || !prev[(ny as usize) * (self.width as usize) + (nx as usize)]
-                        {
-                            self.mask[idx] = false;
-                            break;
-                        }
-                    }
+        if radius == 0 {
+            return;
+        }
+        let dist = self.city_block_distance(false);
+        let (w, h) = (self.width as usize, self.height as usize);
+        for (idx, (cur, d)) in self.mask.iter_mut().zip(dist).enumerate() {
+            let (x, y) = (idx % w, idx / w);
+            let to_edge = (x + 1).min(y + 1).min(w - x).min(h - y) as u32;
+            *cur = *cur && d.min(to_edge) > radius;
+        }
+    }
+
+    /// City-block distance from each pixel to the nearest pixel whose selected state is
+    /// `selected` (`u32::MAX` when there is none), by the two-pass chamfer transform.
+    fn city_block_distance(&self, selected: bool) -> Vec<u32> {
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut d: Vec<u32> = self.mask.iter().map(|&m| if m == selected { 0 } else { u32::MAX }).collect();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if x > 0 {
+                    d[i] = d[i].min(d[i - 1].saturating_add(1));
+                }
+                if y > 0 {
+                    d[i] = d[i].min(d[i - w].saturating_add(1));
                 }
             }
         }
+        for y in (0..h).rev() {
+            for x in (0..w).rev() {
+                let i = y * w + x;
+                if x + 1 < w {
+                    d[i] = d[i].min(d[i + 1].saturating_add(1));
+                }
+                if y + 1 < h {
+                    d[i] = d[i].min(d[i + w].saturating_add(1));
+                }
+            }
+        }
+        d
     }
 
     pub fn outline_border(&mut self, width: u32) {
@@ -316,5 +341,65 @@ impl SelectionMask {
             }
         }
         segments
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MaskRepr<S> {
+    width: u32,
+    height: u32,
+    bits: S,
+}
+
+const HEX: &[u8; 16] = b"0123456789abcdef";
+
+impl Serialize for SelectionMask {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let bits: String = self
+            .mask
+            .chunks(4)
+            .map(|nib| {
+                let v = nib.iter().enumerate().fold(0usize, |acc, (i, &b)| acc | (usize::from(b) << (3 - i)));
+                HEX[v] as char
+            })
+            .collect();
+        MaskRepr {
+            width: self.width,
+            height: self.height,
+            bits,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SelectionMask {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let repr = MaskRepr::<String>::deserialize(deserializer)?;
+        let (w, h) = (repr.width, repr.height);
+        if w == 0 || h == 0 || w > MAX_BUFFER_DIM || h > MAX_BUFFER_DIM {
+            return Err(D::Error::custom(format!("invalid selection size {w}x{h}")));
+        }
+        let len = w as usize * h as usize;
+        if repr.bits.len() != len.div_ceil(4) {
+            return Err(D::Error::custom("selection bits do not match its size"));
+        }
+        let mut mask = Vec::with_capacity(len);
+        for c in repr.bits.bytes() {
+            let v = (c as char)
+                .to_digit(16)
+                .ok_or_else(|| D::Error::custom("selection bits must be hex digits"))?;
+            for i in 0..4 {
+                if mask.len() < len {
+                    mask.push(v & (8 >> i) != 0);
+                }
+            }
+        }
+        Ok(Self {
+            width: w,
+            height: h,
+            mask,
+        })
     }
 }
