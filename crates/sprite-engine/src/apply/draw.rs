@@ -41,6 +41,11 @@ const MAX_SHAPE_PIXELS: u64 = 2_097_152;
 const MAX_BRUSH_SIZE: u8 = 64;
 /// Most colors in a shading ramp.
 const MAX_RAMP_COLORS: usize = 256;
+/// Most pixel writes one operation may attempt: points x brush footprint x symmetry images.
+const MAX_DAB_WORK: u64 = 32 * 1024 * 1024;
+/// Most canvas-window cells used to de-duplicate a polygon outline in a bitmap; larger windows
+/// (possible only with diagonal document symmetry) fall back to sorting the capped point list.
+const MAX_OUTLINE_BITMAP: u64 = 8 * 1024 * 1024;
 
 /// Applies one drawing operation. `selection`, when present and not empty, masks every
 /// operation except a gradient with `selection_only: false`.
@@ -74,6 +79,8 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
         } => {
             let groups = grid_points(rows, legend, *x, *y)?;
             let base = Stroke::new(doc, target, None, *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            // The budget covers the whole grid, not each color separately.
+            base.check_work(groups.values().map(Vec::len).sum())?;
             for (ch, pts) in groups {
                 let color = resolve_color(doc, &legend[&ch])?;
                 let mut stroke = base.clone();
@@ -150,7 +157,7 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
                 check_area("polygon", intersect(bounds(&vertices), stroke.clip))?;
                 polygon_points_in(&vertices, stroke.clip)
             } else {
-                stroke.outline(&vertices)
+                stroke.outline(doc, &vertices)?
             };
             stroke.draw(doc, &pts, selection)
         }
@@ -324,6 +331,7 @@ fn grid_points(
     check_count("grid rows", rows.len(), MAX_GRID_SIDE)?;
     let (x, y) = clamp([x, y]);
     let mut groups: BTreeMap<char, Vec<(i32, i32)>> = BTreeMap::new();
+    let mut cells = 0usize;
     for (row, text) in rows.iter().enumerate() {
         check_count("grid row characters", text.chars().count(), MAX_GRID_SIDE)?;
         for (col, ch) in text.chars().enumerate() {
@@ -340,6 +348,8 @@ fn grid_points(
             // Bounded by MAX_GRID_SIDE, so this cannot overflow.
             let px = (x + col as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
             let py = (y + row as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
+            cells += 1;
+            check_count("grid cells (characters other than '.' and space)", cells, MAX_POINTS)?;
             groups.entry(ch).or_default().push((px, py));
         }
     }
@@ -397,6 +407,8 @@ struct Stroke {
     tiled: TiledMode,
     /// Shape points outside this window cannot reach the cel.
     clip: ClipRect,
+    /// Pixel writes per point: brush footprint size times symmetry image count.
+    work_per_point: u64,
 }
 
 impl Stroke {
@@ -486,10 +498,12 @@ impl Stroke {
         Ok(Stroke {
             layer,
             frame,
-            params,
             symmetry,
             tiled,
             clip: (x_lo, y_lo, x_hi, y_hi),
+            work_per_point: (params.brush.footprint_offsets().len() as u64)
+                << (u32::from(symmetry.horizontal) + u32::from(symmetry.vertical) + u32::from(symmetry.diagonal)),
+            params,
         })
     }
 
@@ -517,24 +531,81 @@ impl Stroke {
         Ok(rect_points(area.0, area.1, area.2, area.3, true))
     }
 
-    /// The closed outline through `vertices`, inside the clip.
-    fn outline(&self, vertices: &[(i32, i32)]) -> Vec<(i32, i32)> {
-        let mut pts = Vec::new();
-        if vertices.len() == 1 {
-            pts.push(vertices[0]);
+    /// The closed outline through `vertices`, inside the clip. The total edge length is
+    /// capped first. Points on wrapped axes are wrapped into the canvas as they are generated
+    /// (exact, because wrapping commutes with half-pixel mirrors, the brush footprint, and the
+    /// cel offset) and de-duplicated in a bitmap over the window, so memory stays window sized.
+    fn outline(&self, doc: &Document, vertices: &[(i32, i32)]) -> Result<Vec<(i32, i32)>, EngineError> {
+        let edges = match vertices.len() {
+            1 => 0,
+            2 => 1,
+            n => n,
+        };
+        let edge = |i: usize| (vertices[i], vertices[(i + 1) % vertices.len()]);
+        let total: u64 = (0..edges)
+            .map(|i| {
+                let (a, b) = edge(i);
+                u64::from((a.0 - b.0).unsigned_abs().max((a.1 - b.1).unsigned_abs())) + 1
+            })
+            .sum();
+        if total > MAX_SHAPE_PIXELS {
+            return Err(limit_error("polygon outline pixels", MAX_SHAPE_PIXELS, total));
         }
-        let edges = if vertices.len() == 2 { 1 } else { vertices.len() };
-        for i in 0..edges {
-            let (a, b) = (vertices[i], vertices[(i + 1) % vertices.len()]);
-            pts.extend(bresenham_line(a.0, a.1, b.0, b.1).into_iter().filter(|&p| in_clip(self.clip, p)));
+        let (w, h) = (doc.width() as i32, doc.height() as i32);
+        let (wrap_x, wrap_y) = (self.tiled.wraps_x(), self.tiled.wraps_y());
+        let (x_lo, x_hi) = if wrap_x { (0, w - 1) } else { (self.clip.0, self.clip.2) };
+        let (y_lo, y_hi) = if wrap_y { (0, h - 1) } else { (self.clip.1, self.clip.3) };
+        let window = (x_lo, y_lo, x_hi, y_hi);
+        let wrap = |(x, y): (i32, i32)| {
+            (if wrap_x { x.rem_euclid(w) } else { x }, if wrap_y { y.rem_euclid(h) } else { y })
+        };
+        let all = std::iter::once(vertices[0])
+            .filter(|_| edges == 0)
+            .chain((0..edges).flat_map(|i| {
+                let (a, b) = edge(i);
+                bresenham_line(a.0, a.1, b.0, b.1)
+            }))
+            .map(wrap)
+            .filter(|&p| in_clip(window, p));
+        let ww = (i64::from(x_hi) - i64::from(x_lo) + 1).max(0) as u64;
+        let wh = (i64::from(y_hi) - i64::from(y_lo) + 1).max(0) as u64;
+        if ww * wh > MAX_OUTLINE_BITMAP {
+            let mut pts: Vec<(i32, i32)> = all.collect();
+            pts.sort_unstable();
+            pts.dedup();
+            return Ok(pts);
         }
-        pts.sort_unstable();
-        pts.dedup();
-        pts
+        let (ww, wh) = (ww as usize, wh as usize);
+        let mut seen = vec![false; ww * wh];
+        for (x, y) in all {
+            seen[(y - y_lo) as usize * ww + (x - x_lo) as usize] = true;
+        }
+        Ok((0..wh)
+            .flat_map(|row| (0..ww).map(move |col| (row, col)))
+            .filter(|&(row, col)| seen[row * ww + col])
+            .map(|(row, col)| (x_lo + col as i32, y_lo + row as i32))
+            .collect())
+    }
+
+    /// Rejects drawing `points` points when the pixel writes (points x brush footprint x
+    /// symmetry images) would exceed `MAX_DAB_WORK`.
+    fn check_work(&self, points: usize) -> Result<(), EngineError> {
+        let work = (points as u64).saturating_mul(self.work_per_point);
+        if work > MAX_DAB_WORK {
+            return Err(EngineError::new(
+                ErrorCode::LimitExceeded,
+                format!(
+                    "This drawing needs {work} pixel writes (points x brush footprint x symmetry copies), over the limit of {MAX_DAB_WORK}; use a smaller brush or split the shape into smaller operations"
+                ),
+            )
+            .with_details(serde_json::json!({ "what": "brush pixel writes", "limit": MAX_DAB_WORK, "requested": work })));
+        }
+        Ok(())
     }
 
     /// Stamps the brush at every point with this stroke's symmetry and tiling.
     fn draw(&self, doc: &mut Document, pts: &[(i32, i32)], selection: Option<&SelectionMask>) -> Result<(), EngineError> {
+        self.check_work(pts.len())?;
         let saved = (doc.symmetry, doc.tiled_mode);
         doc.symmetry = self.symmetry;
         doc.tiled_mode = self.tiled;

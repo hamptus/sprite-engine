@@ -1,12 +1,16 @@
 use serde_json::{json, Value};
-use sprite_core::{color::Rgba, document::LayerId, tools::ellipse_points};
+use sprite_core::{
+    color::Rgba,
+    document::LayerId,
+    tools::{contour_polygon_points, ellipse_points},
+};
 use sprite_engine::{
     error::ErrorCode,
     ops::Op,
     session::{CreateSpec, Session},
     EngineError,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
 fn session(width: u32, height: u32) -> Session {
     Session::create(&serde_json::from_value(json!({ "width": width, "height": height })).unwrap()).unwrap()
@@ -153,8 +157,8 @@ fn polygon_and_curve_draw() {
         json!([{ "op": "polygon", "target": target(), "points": [[1, 1], [10, 1], [1, 10]], "color": "#ff0000", "filled": true }]),
     )
     .unwrap();
-    let filled = painted(&s);
-    assert!(filled.contains(&(3, 3)) && !filled.contains(&(9, 9)));
+    let expected: BTreeSet<_> = contour_polygon_points(&[(1, 1), (10, 1), (1, 10)]).into_iter().collect();
+    assert_eq!(painted(&s), expected);
 
     let mut outline = session(12, 12);
     apply(
@@ -498,10 +502,10 @@ fn erase_points_and_rect() {
         ]),
     )
     .unwrap();
-    let painted = painted(&s);
-    assert!(!painted.contains(&(0, 0)) && !painted.contains(&(2, 2)) && !painted.contains(&(3, 3)));
-    assert!(!painted.contains(&(2, 0)) && !painted.contains(&(3, 0)), "2 px brush covers x 2..=3");
-    assert!(painted.contains(&(1, 1)) && painted.contains(&(0, 3)));
+    // Erased: (0, 0); the rect clipped to x 2..=3, y 2..=3; the 2 px brush at (3, 0) covers x 2..=3, y -1..=0.
+    let erased: BTreeSet<_> = [(0, 0), (2, 2), (3, 2), (2, 3), (3, 3), (2, 0), (3, 0)].into_iter().collect();
+    let expected: BTreeSet<_> = (0..4).flat_map(|y| (0..4).map(move |x| (x, y))).filter(|p| !erased.contains(p)).collect();
+    assert_eq!(painted(&s), expected);
     for bad in [
         json!({ "op": "erase", "target": target() }),
         json!({ "op": "erase", "target": target(), "points": [[0, 0]], "rect": { "from": [0, 0], "to": [1, 1] } }),
@@ -519,14 +523,27 @@ fn brush_sizes_and_shapes() {
     )
     .unwrap();
     assert_eq!(painted(&s).len(), 9);
+    // Exact circle footprints around (4, 4): offsets run from -size/2 to size - 1 - size/2.
+    let square = |lo: i32, hi: i32| -> BTreeSet<(i32, i32)> { (lo..=hi).flat_map(|y| (lo..=hi).map(move |x| (x, y))).collect() };
+    let without = |set: BTreeSet<(i32, i32)>, corners: [(i32, i32); 4]| -> BTreeSet<(i32, i32)> {
+        set.into_iter().filter(|p| !corners.contains(p)).collect()
+    };
+    let cases = [
+        (2, square(3, 4)),
+        (3, square(3, 5)),
+        (4, without(square(2, 5), [(2, 2), (5, 2), (2, 5), (5, 5)])),
+        (5, without(square(2, 6), [(2, 2), (6, 2), (2, 6), (6, 6)])),
+    ];
+    for (size, expected) in cases {
+        let mut c = session(10, 10);
+        apply(
+            &mut c,
+            json!([{ "op": "pixels", "target": target(), "points": [[4, 4]], "color": "#ff0000", "brush": { "size": size, "shape": "circle" } }]),
+        )
+        .unwrap();
+        assert_eq!(painted(&c), expected, "circle size {size}");
+    }
     let mut c = session(8, 8);
-    apply(
-        &mut c,
-        json!([{ "op": "pixels", "target": target(), "points": [[3, 3]], "color": "#ff0000", "brush": { "size": 4, "shape": "circle" } }]),
-    )
-    .unwrap();
-    let n = painted(&c).len();
-    assert!(n > 4 && n < 16, "circle brush covers part of its square: {n}");
     for size in [0, 65] {
         let err = apply(
             &mut c,
@@ -610,4 +627,91 @@ fn draw_ops_round_trip_through_json() {
     for name in ["pixels_grid", "lock_alpha", "bayer4", "selection_only", "axis_x"] {
         assert!(schema.contains(name), "schema mentions {name}");
     }
+}
+
+#[test]
+fn dab_work_over_budget_is_rejected_quickly() {
+    let mut s = session(1024, 1024);
+    let started = Instant::now();
+    for op in [
+        json!({ "op": "rect", "target": target(), "from": [0, 0], "to": [1023, 1023], "color": "#ff0000", "filled": true,
+                "brush": { "size": 64 } }),
+        json!({ "op": "rect", "target": target(), "from": [0, 0], "to": [1023, 1023], "color": "#ff0000", "filled": true,
+                "brush": { "size": 3 }, "symmetry": { "horizontal": true, "vertical": true } }),
+        json!({ "op": "pixels", "target": target(), "points": vec![[500, 500]; 65_536], "color": "#ff0000",
+                "brush": { "size": 64 } }),
+    ] {
+        let err = apply(&mut s, json!([op])).unwrap_err();
+        assert_eq!(err.code, ErrorCode::LimitExceeded);
+        assert!(err.message.contains("smaller brush"), "{}", err.message);
+    }
+    assert!(started.elapsed().as_secs_f32() < 2.0, "rejections took {:?}", started.elapsed());
+    assert!(painted(&s).is_empty());
+
+    // Just under the budget: a full-canvas filled rect with a 5 px square brush (about 26.7M writes).
+    apply(
+        &mut s,
+        json!([{ "op": "rect", "target": target(), "from": [0, 0], "to": [1023, 1023], "color": "#ff0000", "filled": true,
+                 "brush": { "size": 5 } }]),
+    )
+    .unwrap();
+    assert_eq!(px(&s, "Layer 1", 0, 0, 0), RED);
+    assert_eq!(px(&s, "Layer 1", 0, 1023, 1023), RED);
+}
+
+#[test]
+fn pixels_grid_cell_count_is_capped() {
+    let mut s = session(16, 16);
+    let over: Vec<String> = (0..257).map(|_| "#".repeat(256)).collect();
+    let err = apply(
+        &mut s,
+        json!([{ "op": "pixels_grid", "target": target(), "x": 0, "y": 0, "rows": over, "legend": { "#": "#ff0000" } }]),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::LimitExceeded);
+
+    // Dots and spaces do not count, and exactly 65536 cells is allowed.
+    let mut rows: Vec<String> = (0..256).map(|_| "#".repeat(256)).collect();
+    rows.push(".".repeat(2048));
+    rows.push(" ".repeat(2048));
+    apply(
+        &mut s,
+        json!([{ "op": "pixels_grid", "target": target(), "x": 0, "y": 0, "rows": rows, "legend": { "#": "#ff0000" } }]),
+    )
+    .unwrap();
+    assert_eq!(painted(&s).len(), 256);
+}
+
+#[test]
+fn tiled_polygon_outline_is_capped_and_wrapped() {
+    let mut s = session(8, 8);
+    let zigzag: Vec<[i32; 2]> = (0..1024).map(|i| if i % 2 == 0 { [-4096, -4096] } else { [4096, 4096] }).collect();
+    let started = Instant::now();
+    let err = apply(
+        &mut s,
+        json!([{ "op": "polygon", "target": target(), "points": zigzag, "color": "#ff0000", "tiled": "both" }]),
+    )
+    .unwrap_err();
+    assert_eq!(err.code, ErrorCode::LimitExceeded);
+    assert!(started.elapsed().as_secs_f32() < 1.0, "rejection took {:?}", started.elapsed());
+
+    // A large outline under the cap wraps into the canvas: edges at x, y = +-4000 land on row 0 and column 0.
+    apply(
+        &mut s,
+        json!([{ "op": "polygon", "target": target(), "points": [[-4000, -4000], [4000, -4000], [4000, 4000], [-4000, 4000]],
+                 "color": "#ff0000", "tiled": "both" }]),
+    )
+    .unwrap();
+    let expected: BTreeSet<_> = (0..8).flat_map(|i| [(i, 0), (0, i)]).collect();
+    assert_eq!(painted(&s), expected);
+
+    let mut line = session(8, 8);
+    apply(
+        &mut line,
+        json!([{ "op": "polygon", "target": target(), "points": [[0, 3], [15, 3]], "color": "#ff0000", "tiled": "x",
+                 "symmetry": { "vertical": true } }]),
+    )
+    .unwrap();
+    let expected: BTreeSet<_> = (0..8).flat_map(|x| [(x, 3), (x, 4)]).collect();
+    assert_eq!(painted(&line), expected, "wrapping before mirroring matches mirroring before wrapping");
 }
