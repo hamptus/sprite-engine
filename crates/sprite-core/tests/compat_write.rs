@@ -42,12 +42,9 @@ fn metadata(doc: &Document) -> Metadata {
             tileset.name, tileset.user_data, tileset.tile_user_data
         ));
     }
-    // Aseprite 1.3.18 reverses the slice order every time it loads and re-saves a file (its own
-    // files included), so slices are compared as a sorted set.
-    let mut slices = dbg_all(doc.slices().iter().map(|s| {
+    let slices = dbg_all(doc.slices().iter().map(|s| {
         (&s.name, s.color, &s.key, s.key_frame, &s.later_keys, &s.user_data)
     }));
-    slices.sort();
     Metadata {
         layer_names: doc.layers().iter().map(|l| l.name.clone()).collect(),
         durations: doc.frames().iter().map(|f| f.duration_ms).collect(),
@@ -100,7 +97,12 @@ fn check_file(path: &Path) -> Option<String> {
                 match decode_aseprite(name, &resaved_bytes) {
                     Err(e) => problems.push(format!("decode of re-saved file failed: {e:?}")),
                     Ok(resaved) => {
-                        let (want, got) = (metadata(&doc), metadata(&resaved));
+                        // Aseprite 1.3.18 reverses the slice order every time it loads and
+                        // re-saves a file (its own files included), so the re-saved slices must be
+                        // exactly ours reversed.
+                        let mut want = metadata(&doc);
+                        want.slices.reverse();
+                        let got = metadata(&resaved);
                         if want != got {
                             problems.push(format!(
                                 "metadata changed by aseprite re-save:\n      ours    {want:?}\n      resaved {got:?}"

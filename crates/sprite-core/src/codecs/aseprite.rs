@@ -799,10 +799,12 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                 lw.u16(depth);
                 lw.u16(0);
                 lw.u16(0);
-                // Aseprite writes groups with blend mode Normal and opacity 0.
+                // Aseprite writes groups with blend mode Normal and opacity 0. With header flag 2
+                // the opacity is declared valid, so write 255 there to keep groups visible for
+                // readers that honor the flag.
                 if layer.kind == LayerKind::Group {
                     lw.u16(BlendMode::Normal.to_aseprite_id());
-                    lw.u8(0);
+                    lw.u8(if doc.group_blend_valid { 255 } else { 0 });
                 } else {
                     lw.u16(layer.blend_mode.to_aseprite_id());
                     lw.u8(layer.opacity);
@@ -1474,6 +1476,14 @@ fn decode_impl(
                     let parent_id = parent_stack.last().map(|&(_, id)| id);
                     let id = alloc_id();
 
+                    if layer_type == 1
+                        && (header_flags & HEADER_FLAG_GROUP_BLEND) != 0
+                        && (blend_id != 0 || (raw_opacity != 0 && raw_opacity != 255))
+                    {
+                        warnings.push(format!(
+                            "Group layer '{layer_name}' has blend mode {blend_id} and opacity {raw_opacity}; group opacity and blend mode are ignored, as in Aseprite 1.3.18"
+                        ));
+                    }
                     let kind = match layer_type {
                         1 => {
                             parent_stack.push((child_level, id));

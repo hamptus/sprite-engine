@@ -309,3 +309,31 @@ fn linked_cels_fixture_decodes_frames_1_to_3_as_linked_cels() {
         );
     }
 }
+
+#[test]
+fn group_opacity_and_blend_mode_with_header_flag_2_warn_and_are_ignored() {
+    let mut doc = Document::new("Groups", 4, 4, ColorMode::Rgba).unwrap();
+    let group = doc.add_group_layer("GroupUnderTest", None).unwrap();
+    let child = doc.add_image_layer("child", Some(group)).unwrap();
+    doc.set_cel_pixel(child, 0, 0, 0, Rgba::new(10, 20, 30, 255)).unwrap();
+    doc.group_blend_valid = true;
+    let mut bytes = encode_aseprite(&doc).unwrap();
+
+    // Layer chunk: ... blend mode (u16), opacity (u8), 3 reserved bytes, name length (u16), name.
+    let name = b"GroupUnderTest";
+    let name_at = bytes.windows(name.len()).position(|w| w == name).unwrap();
+    let opacity_at = name_at - 2 - 3 - 1;
+    assert_eq!(bytes[opacity_at], 255, "flag 2 files store opaque groups");
+    bytes[opacity_at] = 128;
+    bytes[opacity_at - 2] = 1; // Multiply
+
+    let (decoded, warnings) =
+        sprite_core::codecs::aseprite::decode_aseprite_with_warnings("groups", &bytes).unwrap();
+    let g = decoded.layers().iter().find(|l| l.name == "GroupUnderTest").unwrap();
+    assert_eq!((g.opacity, g.blend_mode), (255, BlendMode::Normal));
+    assert!(
+        warnings.iter().any(|w| w.contains("GroupUnderTest") && w.contains("ignored")),
+        "{warnings:?}"
+    );
+    assert_eq!(decoded.composite_frame(0, false).get_pixel(0, 0), Rgba::new(10, 20, 30, 255));
+}

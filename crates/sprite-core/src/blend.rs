@@ -266,6 +266,11 @@ fn unit_to_u8(v: f64) -> u8 {
     (v * 255.0).clamp(0.0, 255.0) as u8
 }
 
+/// Hue, Saturation, Color and Luminosity in f64, truncated back to 8 bits.
+///
+/// Known, accepted deviation: Hue and Saturation can differ from Aseprite 1.3.18 by 1 on one
+/// channel for rare inputs whose exact result lands on an integer (measured: 2 and 37 of 65,536
+/// random opaque pairs). Color and Luminosity matched all 65,536 pairs.
 fn non_separable(b: [u8; 3], s: [u8; 3], mode: BlendMode) -> [u8; 3] {
     let b = b.map(|v| v as f64 / 255.0);
     let s = s.map(|v| v as f64 / 255.0);
@@ -280,13 +285,15 @@ fn non_separable(b: [u8; 3], s: [u8; 3], mode: BlendMode) -> [u8; 3] {
 
 /// Aseprite's normal (source-over) compositing on straight-alpha pixels in 8-bit integer math.
 fn blend_normal(dst: Rgba, src: Rgba, opacity: u8) -> Rgba {
-    if dst.a == 0 {
-        return Rgba::new(src.r, src.g, src.b, mul_un8(src.a, opacity));
-    }
-    if src.a == 0 {
+    let sa = mul_un8(src.a, opacity);
+    // An invisible source leaves the backdrop bytes untouched, so no (r, g, b, 0) leftovers.
+    if sa == 0 {
         return dst;
     }
-    let sa = mul_un8(src.a, opacity) as i32;
+    if dst.a == 0 {
+        return Rgba::new(src.r, src.g, src.b, sa);
+    }
+    let sa = sa as i32;
     let ba = dst.a as i32;
     let ra = sa + ba - mul_un8(dst.a, sa as u8) as i32;
     if ra == 0 {

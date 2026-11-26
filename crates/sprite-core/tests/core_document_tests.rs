@@ -496,3 +496,45 @@ fn layer_and_cel_opacity_combine_with_mul_un8() {
     doc.set_cel_properties(top, 0, Some(200), None, None).unwrap();
     assert_eq!(doc.composite_frame(0, false).get_pixel(0, 0), Rgba::new(157, 157, 157, 255));
 }
+
+#[test]
+fn transparent_source_leaves_transparent_backdrop_untouched() {
+    // Exact bytes matter: a stray (r, g, b, 0) changes the encoded cel data.
+    let dst = Rgba::new(1, 2, 3, 0);
+    for mode in BlendMode::ALL {
+        for (src, opacity) in [
+            (Rgba::new(200, 100, 50, 0), 255),
+            (Rgba::new(200, 100, 50, 255), 0),
+            (Rgba::new(200, 100, 50, 1), 1),
+        ] {
+            assert_eq!(blend_pixel(dst, src, mode, opacity), dst, "{mode:?} {src:?} {opacity}");
+        }
+    }
+}
+
+#[test]
+fn color_dodge_with_full_white_saturates() {
+    let out = blend_pixel(Rgba::new(100, 0, 7, 255), Rgba::new(255, 255, 255, 255), BlendMode::ColorDodge, 255);
+    assert_eq!(out, Rgba::new(255, 0, 255, 255));
+}
+
+#[test]
+fn color_burn_with_black_goes_black_except_white_backdrop() {
+    let out = blend_pixel(Rgba::new(100, 255, 0, 255), Rgba::new(0, 0, 0, 255), BlendMode::ColorBurn, 255);
+    assert_eq!(out, Rgba::new(0, 255, 0, 255));
+}
+
+#[test]
+fn divide_by_zero_source_saturates_except_black_backdrop() {
+    let out = blend_pixel(Rgba::new(0, 100, 255, 255), Rgba::new(0, 0, 0, 255), BlendMode::Divide, 255);
+    assert_eq!(out, Rgba::new(0, 255, 255, 255));
+}
+
+#[test]
+fn soft_light_at_source_0_128_and_255() {
+    let dst = Rgba::new(40, 100, 0, 255);
+    for (s, want) in [(0, Rgba::new(6, 39, 0, 255)), (128, Rgba::new(40, 100, 0, 255)), (255, Rgba::new(100, 160, 0, 255))] {
+        let out = blend_pixel(dst, Rgba::new(s, s, s, 255), BlendMode::SoftLight, 255);
+        assert_eq!(out, want, "source {s}");
+    }
+}
