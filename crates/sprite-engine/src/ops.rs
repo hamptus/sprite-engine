@@ -1106,6 +1106,8 @@ pub enum Op {
         preset: Option<String>,
     },
     /// Changes one palette entry. In indexed mode every pixel using that index changes color.
+    /// Pixels are matched to indexes by color, so if this color appears twice in the palette,
+    /// pixels are treated as using the first of the two.
     SetPaletteColor {
         /// Palette index, starting at 0.
         index: u8,

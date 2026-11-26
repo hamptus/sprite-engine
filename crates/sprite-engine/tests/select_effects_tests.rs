@@ -911,3 +911,150 @@ fn offset_cels_use_canvas_coordinates() {
     let buf = s.document().cel_image_buffer(id, 0).unwrap().unwrap();
     assert_eq!((buf.get_pixel(0, 0), buf.get_pixel(0, 1), buf.get_pixel(1, 1)), (Rgba::TRANSPARENT, cyan, cyan));
 }
+
+/// What a layer shows at canvas pixel (x, y) on frame 0, cel offset included.
+fn canvas_px(s: &Session, layer: &str, x: i32, y: i32) -> Rgba {
+    let id = layer_id(s, layer);
+    let cel = s.document().cel(id, 0).unwrap();
+    match s.document().cel_image_buffer(id, 0).unwrap() {
+        Some(buf) => buf.get_pixel(x - cel.x, y - cel.y),
+        None => Rgba::TRANSPARENT,
+    }
+}
+
+fn canvas_row(s: &Session, layer: &str, width: i32) -> Vec<bool> {
+    (0..width).map(|x| canvas_px(s, layer, x, 0).a != 0).collect()
+}
+
+/// An 8x1 sprite whose "Layer 1" shows red at canvas x 2..=7 through a cel offset of 2.
+fn offset_strip() -> Session {
+    let mut s = session(8, 1);
+    apply(
+        &mut s,
+        json!([
+            { "op": "rect", "target": t(), "from": [0, 0], "to": [5, 0], "color": "#ff0000" },
+            { "op": "set_cel", "target": t(), "x": 2, "y": 0 }
+        ]),
+    )
+    .unwrap();
+    assert_eq!(canvas_row(&s, "Layer 1", 8), [false, false, true, true, true, true, true, true]);
+    s
+}
+
+#[test]
+fn offset_cel_moved_toward_origin_keeps_every_pixel() {
+    let mut s = offset_strip();
+    apply(&mut s, json!([{ "op": "move", "target": t(), "dx": -2, "dy": 0 }])).unwrap();
+    assert_eq!(canvas_row(&s, "Layer 1", 8), [true, true, true, true, true, true, false, false]);
+    assert_eq!(canvas_px(&s, "Layer 1", 0, 0), RED);
+
+    // With a selection: the selected part moves past the buffer's left edge.
+    let mut s = offset_strip();
+    apply(
+        &mut s,
+        json!([{ "op": "select", "shape": { "rect": { "x": 2, "y": 0, "w": 2, "h": 1 } } },
+               { "op": "move", "target": t(), "dx": -2, "dy": 0 }]),
+    )
+    .unwrap();
+    assert_eq!(canvas_row(&s, "Layer 1", 8), [true, true, false, false, true, true, true, true]);
+    assert_eq!(selected(&s), rect_set(0, 0, 1, 0));
+}
+
+#[test]
+fn offset_cel_rotated_and_scaled_past_buffer_edge() {
+    let mut s = offset_strip();
+    apply(
+        &mut s,
+        json!([{ "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": 4, "h": 1 } } },
+               { "op": "rotate", "target": t(), "degrees": 180 }]),
+    )
+    .unwrap();
+    assert_eq!(canvas_row(&s, "Layer 1", 8), [true, true, false, false, true, true, true, true]);
+
+    let mut s = offset_strip();
+    apply(
+        &mut s,
+        json!([{ "op": "pixels", "target": t(), "points": [[7, 0]], "color": "#0000ff" },
+               { "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": 3, "h": 1 } } },
+               { "op": "scale", "target": t(), "sx": 2, "sy": 1 }]),
+    )
+    .unwrap();
+    // Canvas x 0..=2 held [T, T, R]; doubled to x 0..=5 it is [T, T, T, T, R, R] over the rest.
+    assert_eq!(canvas_row(&s, "Layer 1", 8), [false, false, false, true, true, true, true, true]);
+    assert_eq!(canvas_px(&s, "Layer 1", 7, 0), BLUE);
+}
+
+#[test]
+fn copy_to_into_offset_cel() {
+    let mut s = session(8, 1);
+    apply(
+        &mut s,
+        json!([
+            { "op": "add_layer", "name": "dst" },
+            { "op": "pixels", "target": { "layer": "dst" }, "points": [[0, 0]], "color": "#0000ff" },
+            { "op": "set_cel", "target": { "layer": "dst" }, "x": 3, "y": 0 },
+            { "op": "pixels", "target": t(), "points": [[0, 0]], "color": "#ff0000" },
+            { "op": "copy_to", "target": t(), "to": { "layer": "dst" } }
+        ]),
+    )
+    .unwrap();
+    assert_eq!(canvas_px(&s, "dst", 0, 0), RED);
+    assert_eq!(canvas_px(&s, "dst", 3, 0), BLUE, "the cel's own pixel stays where it showed");
+    assert_eq!(canvas_row(&s, "dst", 8), [true, false, false, true, false, false, false, false]);
+}
+
+#[test]
+fn chained_quarter_turns_do_not_drift() {
+    let start = || {
+        let mut s = session(10, 10);
+        apply(
+            &mut s,
+            json!([
+                { "op": "pixels", "target": t(), "points": [[3, 3]], "color": "#ff0000" },
+                { "op": "pixels", "target": t(), "points": [[5, 4]], "color": "#00ff00" },
+                { "op": "select", "shape": { "rect": { "x": 3, "y": 3, "w": 3, "h": 2 } } }
+            ]),
+        )
+        .unwrap();
+        s
+    };
+    let rot = |s: &mut Session, d: i32| apply(s, json!([{ "op": "rotate", "target": t(), "degrees": d }])).unwrap();
+    let state = |s: &Session| (pixels_of(s, "Layer 1", 0), selected(s));
+    let initial = state(&start());
+
+    let mut s = start();
+    for _ in 0..4 {
+        rot(&mut s, 90);
+    }
+    assert_eq!(state(&s), initial, "four quarter turns return exactly");
+
+    let mut s = start();
+    rot(&mut s, 90);
+    rot(&mut s, -90);
+    assert_eq!(state(&s), initial, "90 then -90 returns exactly");
+
+    let mut twice = start();
+    rot(&mut twice, 90);
+    rot(&mut twice, 90);
+    let mut half = start();
+    rot(&mut half, 180);
+    assert_eq!(state(&twice), state(&half), "90 + 90 equals 180");
+}
+
+#[test]
+fn effect_on_empty_cel_missed_by_selection_allocates_nothing() {
+    let mut s = session(8, 1);
+    apply(
+        &mut s,
+        json!([
+            { "op": "add_layer", "name": "e" },
+            { "op": "set_cel", "target": { "layer": "e" }, "x": 8, "y": 0 },
+            { "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": 8, "h": 1 } } },
+            { "op": "replace_color", "target": { "layer": "e" }, "from": "transparent", "to": "#ff0000" }
+        ]),
+    )
+    .unwrap();
+    let id = layer_id(&s, "e");
+    assert!(s.document().cel_image_buffer(id, 0).unwrap().is_none());
+    assert_eq!(s.summary().cel_bytes, 0);
+}

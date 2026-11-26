@@ -1061,6 +1061,8 @@ impl Document {
         };
         let mode = self.color_mode;
         let palette = self.palette.clone();
+        // Pixel art repeats few colors, so each distinct color is looked up once.
+        let mut cache: std::collections::HashMap<[u8; 3], [u8; 3]> = std::collections::HashMap::new();
         if let Some(layer) = self.layer_mut(layer_id) {
             if let Some(cel) = layer.cels.get_mut(src_frame) {
                 if let CelData::Image(buf) = &mut cel.data {
@@ -1073,12 +1075,15 @@ impl Document {
                             ColorMode::Rgba => src,
                             ColorMode::Grayscale => src.to_grayscale(),
                             ColorMode::Indexed { transparent_index } => {
-                                let idx = palette.nearest_color_index(
-                                    Rgba::new(src.r, src.g, src.b, 255),
-                                    Some(transparent_index as usize),
-                                );
-                                let c = palette.get(idx).unwrap_or(src);
-                                Rgba::new(c.r, c.g, c.b, src.a)
+                                let c = *cache.entry([src.r, src.g, src.b]).or_insert_with(|| {
+                                    let idx = palette.nearest_color_index(
+                                        Rgba::new(src.r, src.g, src.b, 255),
+                                        Some(transparent_index as usize),
+                                    );
+                                    let c = palette.get(idx).unwrap_or(src);
+                                    [c.r, c.g, c.b]
+                                });
+                                Rgba::new(c[0], c[1], c[2], src.a)
                             }
                         };
                         chunk[0] = coerced.r;

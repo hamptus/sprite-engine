@@ -17,11 +17,12 @@ use sprite_core::{
     blend::{blend_pixel, BlendMode},
     canvas::CanvasBuffer,
     color::Rgba,
-    document::{Document, LayerId, LayerKind},
+    document::{CelData, Document, LayerId, LayerKind},
     error::MAX_BUFFER_DIM,
     selection::SelectionMask,
     transform::{FloatingSelection, RotationAlgorithm},
 };
+use std::sync::Arc;
 
 /// Offsets are clamped to this magnitude; anything further is off any canvas.
 const SHIFT_LIMIT: i32 = 8192;
@@ -167,8 +168,9 @@ impl Block {
             _ => return,
         }
         if quarters % 2 == 1 {
-            self.x = self.x.saturating_add((w - h).div_euclid(2));
-            self.y = self.y.saturating_add((h - w).div_euclid(2));
+            // Truncating division is odd, so the two offsets cancel over repeated turns.
+            self.x = self.x.saturating_add((w - h) / 2);
+            self.y = self.y.saturating_add((h - w) / 2);
         }
     }
 
@@ -293,10 +295,21 @@ fn clear_selected(doc: &mut Document, layer: LayerId, frame: usize, selection: &
 }
 
 /// Draws a block over a cel (normal blending; transparent block pixels leave the cel as is).
+/// Clipping is to the canvas: a cel whose buffer is offset so that it does not cover the
+/// block's on-canvas area is first moved onto a buffer at (0, 0), keeping its visible pixels.
 fn stamp(doc: &mut Document, layer: LayerId, frame: usize, block: &Block) -> Result<(), EngineError> {
     if block.pixels.is_empty() {
         return Ok(());
     }
+    let (w, h) = (doc.width(), doc.height());
+    let (cx0, cx1) = visible_span(block.x, block.pixels.width(), w);
+    let (cy0, cy1) = visible_span(block.y, block.pixels.height(), h);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return Ok(());
+    }
+    // Canvas rectangle the block covers, as [x0, x1) x [y0, y1).
+    let foot = (block.x + cx0, block.y + cy0, block.x + cx1, block.y + cy1);
+    rebase_if_needed(doc, layer, frame, foot)?;
     let offset = cel_offset(doc, layer, frame);
     // Block position inside the cel buffer.
     let (bx, by) = (block.x.saturating_sub(offset.0), block.y.saturating_sub(offset.1));
@@ -315,5 +328,47 @@ fn stamp(doc: &mut Document, layer: LayerId, frame: usize, block: &Block) -> Res
         }
     }
     doc.coerce_cel(layer, frame);
+    Ok(())
+}
+
+/// Makes sure the cel's buffer covers the canvas rectangle `foot`. An empty cel just gets offset
+/// (0, 0); an offset buffer that misses part of `foot` is redrawn onto a canvas-aligned buffer
+/// (pixels it held off the canvas are dropped, as they could not be seen).
+fn rebase_if_needed(doc: &mut Document, layer: LayerId, frame: usize, foot: (i32, i32, i32, i32)) -> Result<(), EngineError> {
+    let offset = cel_offset(doc, layer, frame);
+    if offset == (0, 0) {
+        return Ok(());
+    }
+    let source = doc.resolve_cel_source_frame(layer, frame)?;
+    let (w, h) = (doc.width(), doc.height());
+    let rebased = match doc.cel_image_buffer(layer, frame)? {
+        None => None,
+        Some(buf) => {
+            let (ox, oy) = (i64::from(offset.0), i64::from(offset.1));
+            let covered = ox <= i64::from(foot.0)
+                && oy <= i64::from(foot.1)
+                && ox + i64::from(buf.width()) >= i64::from(foot.2)
+                && oy + i64::from(buf.height()) >= i64::from(foot.3);
+            if covered {
+                return Ok(());
+            }
+            let mut out = CanvasBuffer::new(w, h)?;
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    out.set_pixel(x, y, buf.get_pixel(x.saturating_sub(offset.0), y.saturating_sub(offset.1)));
+                }
+            }
+            Some(out)
+        }
+    };
+    let l = doc.layer_mut(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
+    if let Some(out) = rebased {
+        l.cels[source].data = CelData::Image(Arc::new(out));
+    }
+    // The pixels now sit at the canvas origin for this cel and the image it shares.
+    for f in [frame, source] {
+        l.cels[f].x = 0;
+        l.cels[f].y = 0;
+    }
     Ok(())
 }

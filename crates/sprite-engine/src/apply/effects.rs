@@ -150,12 +150,13 @@ fn run(doc: &mut Document, target: &Target, frames: Option<&FrameSel>, effect: &
             continue;
         }
         let offset = cel_offset(doc, layer, f);
-        let buf = doc.ensure_editable_cel_buffer(layer, f)?;
-        let mask = selection.as_deref().map(|s| mask_in_buffer(s, offset, buf.width(), buf.height()));
+        // Cel buffers are canvas sized, so the mask can be built before touching the cel.
+        let mask = selection.as_deref().map(|s| mask_in_buffer(s, offset, doc.width(), doc.height()));
         if mask.as_ref().is_some_and(|m| m.is_empty()) {
             // The selection misses this (offset) cel; core would read an empty mask as "no mask".
             continue;
         }
+        let buf = doc.ensure_editable_cel_buffer(layer, f)?;
         apply_to_buffer(buf, effect, mask.as_deref());
         doc.coerce_cel(layer, f);
     }
