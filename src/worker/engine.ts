@@ -5,7 +5,7 @@ import wasmModule from './pkg/sprite_engine_bg.wasm';
 import { initSync, memory_bytes, type WasmSession } from './pkg/sprite_engine.js';
 
 export { WasmSession } from './pkg/sprite_engine.js';
-export type { WasmApplyResult, WasmExportFile, WasmImport, WasmRenderResult, WasmRevertResult } from './pkg/sprite_engine.js';
+export type { WasmApplyResult, WasmExportFile, WasmImport, WasmRenderResult, WasmRevertResult, WasmStreamedFile } from './pkg/sprite_engine.js';
 
 /**
  * Every error code a caller can see. The first group comes from the Rust engine (`ErrorCode`);

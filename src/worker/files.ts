@@ -114,12 +114,60 @@ export class ExportWriter {
     private readonly spriteId: string,
   ) {}
 
-  /** Stores one file and returns its metadata. */
+  /** Stores one whole file and returns its metadata. */
   async put(file: { name: string; mime: string; bytes: Uint8Array }): Promise<StoredExportFile> {
-    const name = uniqueName(safeFileName(file.name), this.used);
-    const path = `${exportPrefix(this.keyId)}${this.spriteId}/${this.exportId}/${name}`;
-    await this.env.FILES.put(path, file.bytes, { httpMetadata: { contentType: file.mime }, customMetadata: { key_id: this.keyId, sprite_id: this.spriteId } });
-    const stored = { name, mime: file.mime, size: file.bytes.byteLength, path };
+    const { name, path } = this.place(file.name);
+    await this.env.FILES.put(path, file.bytes, this.options(file.mime));
+    return this.record({ name, mime: file.mime, size: file.bytes.byteLength, path });
+  }
+
+  /**
+   * Stores a file of exactly `size` bytes read from `nextPiece` (which returns undefined at the end), streaming each piece to R2 as it is made, so the file is never held whole. A piece count that does not add up to `size` fails the write.
+   */
+  async putPieces(file: { name: string; mime: string; size: number }, nextPiece: () => Uint8Array | undefined): Promise<StoredExportFile> {
+    const { name, path } = this.place(file.name);
+    const { readable, writable } = new FixedLengthStream(file.size);
+    const put = this.env.FILES.put(path, readable, this.options(file.mime));
+    const writer = writable.getWriter();
+    let pieceFailed = false;
+    const make = (): Uint8Array | undefined => {
+      try {
+        return nextPiece();
+      } catch (e) {
+        pieceFailed = true;
+        throw e;
+      }
+    };
+    const write = (async () => {
+      try {
+        for (let piece = make(); piece; piece = make()) await writer.write(piece);
+        await writer.close();
+      } catch (e) {
+        // Fail the R2 write too, or it would wait forever for the rest of the file.
+        await writer.abort(e).catch(() => {});
+        throw e;
+      }
+    })();
+    // If R2 fails first, stop making pieces nobody reads.
+    put.catch((e: unknown) => writer.abort(e).catch(() => {}));
+    const [stored, written] = await Promise.allSettled([put, write]);
+    // Report the cause: a piece that could not be made, else R2 itself.
+    if (written.status === 'rejected' && pieceFailed) throw written.reason;
+    if (stored.status === 'rejected') throw stored.reason;
+    if (written.status === 'rejected') throw written.reason;
+    return this.record({ name, mime: file.mime, size: file.size, path });
+  }
+
+  private place(requested: string): { name: string; path: string } {
+    const name = uniqueName(safeFileName(requested), this.used);
+    return { name, path: `${exportPrefix(this.keyId)}${this.spriteId}/${this.exportId}/${name}` };
+  }
+
+  private options(mime: string): R2PutOptions {
+    return { httpMetadata: { contentType: mime }, customMetadata: { key_id: this.keyId, sprite_id: this.spriteId } };
+  }
+
+  private record(stored: StoredExportFile): StoredExportFile {
     this.stored.push(stored);
     return stored;
   }

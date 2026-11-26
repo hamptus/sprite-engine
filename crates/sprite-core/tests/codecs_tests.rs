@@ -496,3 +496,22 @@ fn compact_png_decodes_to_the_same_pixels() {
     let blank = CanvasBuffer::new(3, 3).unwrap();
     assert_eq!(decode_png_canvas(&encode_png_compact(&blank).unwrap()).unwrap().raw_rgba(), blank.raw_rgba());
 }
+
+#[test]
+fn svg_is_measured_exactly_before_it_is_built() {
+    let mut canvas = CanvasBuffer::new(37, 11).unwrap();
+    let mut seed = 5u32;
+    for y in 0..11 {
+        for x in 0..37 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            let a = [0u8, 128, 255, 255][(seed >> 20) as usize % 4];
+            canvas.set_pixel(x, y, Rgba::new((seed >> 8) as u8 & 0xf0, 7, 200, a));
+        }
+    }
+    for scale in [1, 3] {
+        let svg = export_svg(&canvas, scale);
+        assert_eq!(sprite_core::codecs::svg_codec::svg_len(&canvas, scale), svg.len());
+        assert_eq!(svg.capacity(), svg.len(), "allocated once at its exact size");
+        assert!(svg.ends_with("</svg>\n"));
+    }
+}

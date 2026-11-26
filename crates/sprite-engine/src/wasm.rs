@@ -13,7 +13,8 @@
 //! instance, because a trap can leave Rust state half updated.
 
 use crate::error::EngineError;
-use crate::export::{ExportFile, ExportJob, ExportOptions};
+use crate::export::{ExportFile, ExportJob, ExportOptions, FileBody, SVG_PIECE_BYTES};
+use sprite_core::codecs::svg_codec::SvgPieces;
 use crate::read::ReadRequest;
 use crate::record::UndoRecord;
 use crate::render::PreviewOptions;
@@ -62,6 +63,15 @@ export interface WasmExportFile {
   name: string;
   mime: string;
   bytes: Uint8Array;
+}
+
+/** One file from `WasmExport.next`. Without `bytes`, read it with `WasmExport.piece`. */
+export interface WasmStreamedFile {
+  name: string;
+  mime: string;
+  /** Size of the whole file in bytes. */
+  size: number;
+  bytes?: Uint8Array;
 }
 "#;
 
@@ -116,17 +126,44 @@ fn export_file(file: ExportFile) -> Result<JsValue, JsValue> {
 #[wasm_bindgen]
 pub struct WasmExport {
     job: ExportJob,
+    /// The SVG the last `next` returned without bytes, read with `piece`.
+    pieces: Option<SvgPieces>,
 }
 
 #[wasm_bindgen]
 impl WasmExport {
-    /// The next `{ name, mime, bytes }` file, or `undefined` when the export is complete. Fails
-    /// with `limit_exceeded` once the files so far pass the export budget.
-    #[wasm_bindgen(unchecked_return_type = "WasmExportFile | undefined")]
+    /// The next file as `{ name, mime, size, bytes? }`, or `undefined` when the export is
+    /// complete. Without `bytes` (a large SVG), read the file with `piece` until it returns
+    /// `undefined`; the pieces add up to `size` bytes. Fails with `limit_exceeded` once the files
+    /// so far pass the export budget.
+    #[wasm_bindgen(unchecked_return_type = "WasmStreamedFile | undefined")]
     pub fn next(&mut self) -> Result<JsValue, JsValue> {
-        match self.job.next_file().map_err(throw)? {
-            Some(file) => export_file(file),
-            None => Ok(JsValue::UNDEFINED),
+        self.pieces = None;
+        let Some(file) = self.job.next_streamed().map_err(throw)? else {
+            return Ok(JsValue::UNDEFINED);
+        };
+        let mut fields = vec![
+            ("name", JsValue::from_str(&file.name)),
+            ("mime", JsValue::from_str(&file.mime)),
+            ("size", JsValue::from_f64(file.size as f64)),
+        ];
+        match file.body {
+            FileBody::Bytes(bytes) => fields.push(("bytes", Uint8Array::from(bytes.as_slice()).into())),
+            FileBody::Svg(pieces) => self.pieces = Some(pieces),
+        }
+        object(&fields)
+    }
+
+    /// The next piece (about 1 MiB) of the file the last `next` returned without bytes, or
+    /// `undefined` once it is complete.
+    #[wasm_bindgen(unchecked_return_type = "Uint8Array | undefined")]
+    pub fn piece(&mut self) -> JsValue {
+        match self.pieces.as_mut().and_then(|p| p.next_piece(SVG_PIECE_BYTES)) {
+            Some(piece) => Uint8Array::from(piece.as_bytes()).into(),
+            None => {
+                self.pieces = None;
+                JsValue::UNDEFINED
+            }
         }
     }
 }
@@ -244,6 +281,7 @@ impl WasmSession {
         let opts: ExportOptions = parse_input(opts_json).map_err(throw)?;
         Ok(WasmExport {
             job: self.inner.export_job(&opts).map_err(throw)?,
+            pieces: None,
         })
     }
 

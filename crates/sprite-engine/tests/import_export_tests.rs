@@ -554,3 +554,26 @@ fn import_refuses_projects_and_json() {
     // Loading a saved project, the storage path, still works.
     assert!(Session::load(&project).is_ok());
 }
+
+#[test]
+fn streamed_svg_pieces_join_to_the_whole_file() {
+    use sprite_engine::export::{FileBody, SVG_PIECE_BYTES};
+    let s = noisy(2);
+    let opts: ExportOptions = serde_json::from_value(json!({ "format": "svg", "frames": [0] })).unwrap();
+    let whole = s.export(&opts).unwrap().remove(0);
+    let mut job = s.export_job(&opts).unwrap();
+    let file = job.next_streamed().unwrap().unwrap();
+    assert_eq!(file.size, whole.bytes.len() as u64);
+    let FileBody::Svg(mut pieces) = file.body else { panic!("an SVG streams in pieces") };
+    let mut joined = Vec::new();
+    let mut count = 0;
+    while let Some(piece) = pieces.next_piece(SVG_PIECE_BYTES) {
+        // A piece passes the target by at most one row of rectangles.
+        assert!(piece.len() < SVG_PIECE_BYTES + 1024 * 80, "{}", piece.len());
+        joined.extend_from_slice(piece.as_bytes());
+        count += 1;
+    }
+    assert!(count > 10, "{count} pieces");
+    assert_eq!(joined, whole.bytes);
+    assert!(pieces.next_piece(SVG_PIECE_BYTES).is_none());
+}

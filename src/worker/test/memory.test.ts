@@ -84,6 +84,19 @@ describe('engine memory', () => {
     const files = loaded.export(JSON.stringify({ format: 'sheet', frames: { from: 0, to: 3 }, sheet: { layout: { rows: { columns: 2 } } } }));
     expect(files.map((f) => f.name)).toEqual(['Sprite.png', 'Sprite.json']);
     mark('exported');
+
+    // One SVG of a noisy frame is about 60 MB (one rect per pixel run). It streams out in pieces,
+    // so it never sits whole in engine memory.
+    const job = loaded.export_job(JSON.stringify({ format: 'svg', frames: [3] }));
+    const svg = job.next()!;
+    expect(svg.bytes).toBeUndefined();
+    let streamed = 0;
+    for (let piece = job.piece(); piece; piece = job.piece()) streamed += piece.byteLength;
+    expect(streamed).toBe(svg.size);
+    expect(svg.size).toBeGreaterThan(50 * MIB);
+    expect(job.next()).toBeUndefined();
+    job.free();
+    mark('svg_streamed');
     loaded.free();
 
     const peak = wasmMemoryBytes();

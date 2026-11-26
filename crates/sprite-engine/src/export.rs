@@ -13,7 +13,7 @@ use sprite_core::{
         gif_codec::encode_gif_frames,
         png_atlas::{encode_png_canvas, export_spritesheet, AtlasJsonFormat, AtlasLayout, SpritesheetExportOptions},
         sheet::export_view,
-        svg_codec::export_svg,
+        svg_codec::{svg_len, SvgPieces},
     },
     document::{Document, LayerId},
     error::{validate_buffer_dimensions, SpriteError, LIMIT_EXPORT_BYTES, MAX_EXPORT_BYTES},
@@ -248,8 +248,26 @@ impl ExportJob {
     /// The next file, or `None` when the export is complete. Fails with `limit_exceeded` once the
     /// files made so far pass `MAX_EXPORT_BYTES`; the job then makes no more files.
     pub fn next_file(&mut self) -> Result<Option<ExportFile>, EngineError> {
-        if let Some(file) = self.pending.next() {
-            return Ok(Some(file));
+        Ok(self.next_streamed()?.map(|f| {
+            let bytes = match f.body {
+                FileBody::Bytes(bytes) => bytes,
+                FileBody::Svg(mut pieces) => {
+                    let mut text = String::with_capacity(f.size as usize);
+                    while let Some(piece) = pieces.next_piece(SVG_PIECE_BYTES) {
+                        text.push_str(&piece);
+                    }
+                    text.into_bytes()
+                }
+            };
+            file(f.name, &f.mime, bytes)
+        }))
+    }
+
+    /// Like `next_file`, but an SVG comes back as pieces to read one at a time, with its exact
+    /// size known up front, so a large SVG is never held whole.
+    pub fn next_streamed(&mut self) -> Result<Option<StreamedFile>, EngineError> {
+        if let Some(f) = self.pending.next() {
+            return Ok(Some(StreamedFile { size: f.bytes.len() as u64, name: f.name, mime: f.mime, body: FileBody::Bytes(f.bytes) }));
         }
         let Some(job) = self.frames.as_mut() else { return Ok(None) };
         let Some(f) = job.frames.next() else {
@@ -262,25 +280,52 @@ impl ExportJob {
             _ => ("svg", "image/svg+xml"),
         };
         let encoded = match job.format {
-            ExportFormat::Png => encode_png_canvas(&canvas, job.scale).map_err(EngineError::from),
-            _ => Ok(export_svg(&canvas, job.scale).into_bytes()),
+            ExportFormat::Png => encode_png_canvas(&canvas, job.scale).map(|bytes| {
+                let mut bytes = bytes;
+                bytes.shrink_to_fit();
+                (bytes.len() as u64, FileBody::Bytes(bytes))
+            }).map_err(EngineError::from),
+            // Measured first, so an SVG over the budget is refused before any of it is made.
+            _ => {
+                let size = svg_len(&canvas, job.scale) as u64;
+                Ok((size, FileBody::Svg(SvgPieces::new(canvas, job.scale))))
+            }
         };
-        drop(canvas);
-        let bytes = match encoded {
-            Ok(bytes) => bytes,
+        let (size, body) = match encoded {
+            Ok(done) => done,
             Err(e) => {
                 self.frames = None;
                 return Err(e);
             }
         };
-        job.total += bytes.len() as u64;
+        job.total += size;
         if let Err(e) = check_budget(job.total) {
             self.frames = None;
             return Err(e);
         }
         let name = if job.single { format!("{}.{ext}", job.base) } else { format!("{}{f}.{ext}", job.base) };
-        Ok(Some(file(name, mime, bytes)))
+        Ok(Some(StreamedFile { name, mime: mime.into(), size, body }))
     }
+}
+
+/// Target size of each SVG piece from `StreamedFile`.
+pub const SVG_PIECE_BYTES: usize = 1024 * 1024;
+
+/// A file from `ExportJob::next_streamed`.
+pub struct StreamedFile {
+    pub name: String,
+    pub mime: String,
+    /// Size in bytes of the whole file.
+    pub size: u64,
+    pub body: FileBody,
+}
+
+/// The contents of a `StreamedFile`.
+pub enum FileBody {
+    /// The whole file.
+    Bytes(Vec<u8>),
+    /// An SVG to read with `SvgPieces::next_piece`; the pieces add up to `size` bytes.
+    Svg(SvgPieces),
 }
 
 /// Runs an export and returns every file at once. Read only: the sprite is unchanged.

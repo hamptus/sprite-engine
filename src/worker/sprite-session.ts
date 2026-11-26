@@ -291,7 +291,7 @@ export class SpriteSession extends DurableObject<Env> {
   }
 
   /**
-   * Exports (`ExportOptions`) straight to R2 and returns only the stored files' metadata; the Worker signs their URLs. Files are made and stored one at a time, so at most one file's bytes are held beside the document, and none cross RPC. On failure the files stored so far are deleted.
+   * Exports (`ExportOptions`) straight to R2 and returns only the stored files' metadata; the Worker signs their URLs. Files are made and stored one at a time (a large SVG in pieces), so at most one file's bytes are held beside the document, and none cross RPC. On failure the files stored so far are deleted.
    */
   async exportFiles(opts: ExportOptions): Promise<StoredExportFile[]> {
     const session = this.loadSession();
@@ -300,7 +300,10 @@ export class SpriteSession extends DurableObject<Env> {
     try {
       // The job holds its own view of the sprite, so edits made while a file uploads do not change it.
       for (let file = this.engine(() => job.next()); file; file = this.engine(() => job.next())) {
-        await writer.put(file);
+        const bytes = file.bytes;
+        // A file without bytes (a large SVG) is made piece by piece while it streams to R2.
+        if (bytes) await writer.put({ name: file.name, mime: file.mime, bytes });
+        else await writer.putPieces(file, () => this.engine(() => job.piece()));
       }
     } catch (e) {
       await writer.discard();
