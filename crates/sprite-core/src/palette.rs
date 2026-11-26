@@ -19,6 +19,10 @@ pub enum PaletteSortBy {
 pub struct Palette {
     pub name: String,
     colors: Vec<Rgba>,
+    /// Per-entry names (Aseprite palette entry names). Either empty or the same length as
+    /// `colors`; kept in step by every method that adds, removes, or reorders colors.
+    #[serde(default)]
+    names: Vec<Option<String>>,
 }
 
 impl Default for Palette {
@@ -39,7 +43,31 @@ impl Palette {
         Self {
             name: name.into(),
             colors,
+            names: Vec::new(),
         }
+    }
+
+    /// The name of entry `idx`, if it has one.
+    pub fn entry_name(&self, idx: usize) -> Option<&str> {
+        self.names.get(idx).and_then(|n| n.as_deref())
+    }
+
+    /// Sets or clears the name of entry `idx`.
+    pub fn set_entry_name(&mut self, idx: usize, name: Option<String>) -> Result<(), SpriteError> {
+        if idx >= self.colors.len() {
+            return Err(SpriteError::PaletteError {
+                message: format!("Palette index {idx} out of bounds (len {})", self.colors.len()),
+            });
+        }
+        if name.is_none() && self.names.is_empty() {
+            return Ok(());
+        }
+        self.names.resize(self.colors.len(), None);
+        self.names[idx] = name;
+        if self.names.iter().all(Option::is_none) {
+            self.names.clear();
+        }
+        Ok(())
     }
 
     pub fn preset_names() -> &'static [&'static str] {
@@ -156,6 +184,9 @@ impl Palette {
 
     pub fn push(&mut self, color: Rgba) -> usize {
         self.colors.push(color);
+        if !self.names.is_empty() {
+            self.names.push(None);
+        }
         self.colors.len() - 1
     }
 
@@ -169,6 +200,9 @@ impl Palette {
             return Err(SpriteError::PaletteError {
                 message: format!("Palette index {idx} out of bounds"),
             });
+        }
+        if idx < self.names.len() {
+            self.names.remove(idx);
         }
         Ok(self.colors.remove(idx))
     }
@@ -198,7 +232,23 @@ impl Palette {
     }
 
     pub fn sort(&mut self, by: PaletteSortBy) {
-        self.colors.sort_by(|a, b| match by {
+        if !self.names.is_empty() {
+            // Sort entries and names together so each name stays with its color.
+            let mut entries: Vec<(Rgba, Option<String>)> = self
+                .colors
+                .iter()
+                .copied()
+                .zip(std::mem::take(&mut self.names))
+                .collect();
+            entries.sort_by(|a, b| Self::compare(by, &a.0, &b.0));
+            (self.colors, self.names) = entries.into_iter().unzip();
+            return;
+        }
+        self.colors.sort_by(|a, b| Self::compare(by, a, b));
+    }
+
+    fn compare(by: PaletteSortBy, a: &Rgba, b: &Rgba) -> std::cmp::Ordering {
+        match by {
             PaletteSortBy::Luminance => a.luminance().total_cmp(&b.luminance()),
             PaletteSortBy::Hue => {
                 let ha = a.to_hsv();
@@ -210,7 +260,7 @@ impl Palette {
                 let sb = b.to_hsv();
                 sa.1.total_cmp(&sb.1).then_with(|| sa.2.total_cmp(&sb.2))
             }
-        });
+        }
     }
 
     pub fn nearest_color_index(&self, target: Rgba, skip_index: Option<usize>) -> usize {

@@ -189,6 +189,8 @@ fn document_groups_z_index_linked_cels_promotion_and_tags() {
             center: Some((2, 2, 2, 2)),
             pivot: Some((3, 3)),
         },
+        key_frame: 0,
+        later_keys: Vec::new(),
         user_data: Default::default(),
     });
     assert_eq!(doc.slices().len(), 1);

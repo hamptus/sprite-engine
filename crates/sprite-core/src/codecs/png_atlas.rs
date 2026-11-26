@@ -105,6 +105,9 @@ pub fn import_png_document(name: &str, bytes: &[u8]) -> Result<Document, SpriteE
         cels: vec![Cel::with_image(canvas)],
         reference: None,
         uuid: None,
+        lock_movement: false,
+        background: false,
+        reference_layer: false,
         user_data: UserData::default(),
     };
     Document::from_decoded_parts(
@@ -564,6 +567,9 @@ pub fn import_spritesheet_grid(
         cels,
         reference: None,
         uuid: None,
+        lock_movement: false,
+        background: false,
+        reference_layer: false,
         user_data: UserData::default(),
     };
 

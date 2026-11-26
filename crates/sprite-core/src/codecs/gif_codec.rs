@@ -210,6 +210,9 @@ pub fn decode_gif(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {
         cels,
         reference: None,
         uuid: None,
+        lock_movement: false,
+        background: false,
+        reference_layer: false,
         user_data: UserData::default(),
     };
 

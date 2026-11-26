@@ -7,7 +7,10 @@ use sprite_core::{
         import_any_document, project,
     },
     color::Rgba,
-    document::{CelExtra, ColorMode, ColorProfile, Document, ExternalFile, RawChunk},
+    document::{
+        CelExtra, ColorMode, ColorProfile, Document, ExternalFile, PlaybackDirection, RawChunk,
+        Slice, SliceKey,
+    },
     tilemap::ExternalTilesetRef,
     userdata::{PropertyMap, PropertyValue, UserData},
 };
@@ -147,22 +150,29 @@ fn user_data_roundtrips_on_every_object() {
         .find(|l| l.name == "map")
         .expect("map layer");
     assert!(map_layer.user_data.is_empty());
+    // Tag and slice colors move out of the user data into the object.
     assert_eq!(
         doc.tags()[0].user_data,
-        ud(
-            "tag text",
-            Rgba::new(0, 0, 200, 255),
-            &[("loop", PropertyValue::Bool(true))]
-        )
+        UserData {
+            color: None,
+            ..ud(
+                "tag text",
+                Rgba::new(0, 0, 200, 255),
+                &[("loop", PropertyValue::Bool(true))]
+            )
+        }
     );
     assert_eq!(doc.tags()[0].color, Rgba::new(0, 0, 200, 255));
     assert_eq!(
         doc.slices()[0].user_data,
-        ud(
-            "slice text",
-            Rgba::new(100, 100, 0, 255),
-            &[("damage", PropertyValue::Int8(3))]
-        )
+        UserData {
+            color: None,
+            ..ud(
+                "slice text",
+                Rgba::new(100, 100, 0, 255),
+                &[("damage", PropertyValue::Int8(3))]
+            )
+        }
     );
     assert_eq!(doc.slices()[0].color, Rgba::new(100, 100, 0, 255));
     assert_eq!(
@@ -540,19 +550,48 @@ fn import_any_document_returns_warnings() {
 
 mod compat;
 
+/// Writes `bytes` to a temp file, runs `lua` on it in Aseprite, and returns the non-empty stdout
+/// lines (tabs turned into spaces) plus stderr.
+fn aseprite_script_lines(bytes: &[u8], lua: &str) -> (Vec<String>, String) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "sprite-meta-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("doc.aseprite");
+    std::fs::write(&file, bytes).unwrap();
+    let script = dir.join("dump.lua");
+    std::fs::write(&script, lua).unwrap();
+    let out = std::process::Command::new(compat::aseprite_bin().unwrap())
+        .arg("-b")
+        .arg("--script-param")
+        .arg(format!("file={}", file.display()))
+        .arg("--script")
+        .arg(&script)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout).replace('\t', " ");
+    let lines = stdout
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    (lines, String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
 /// Aseprite itself reads the user data we write: re-encode the fixture and print every object's
-/// user data from a Lua script.
+/// user data from a Lua script. Then check tag and slice colors on an engine-made document where
+/// only some tags and slices have user data.
 #[test]
 fn aseprite_reads_reencoded_user_data() {
     skip_without_aseprite!();
     let doc = decode_aseprite("user_data", &fixture("user_data.aseprite")).unwrap();
-    let dir = std::env::temp_dir().join(format!("sprite-meta-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join("reencoded.aseprite");
-    std::fs::write(&file, encode_aseprite(&doc).unwrap()).unwrap();
-    let script = dir.join("dump.lua");
-    std::fs::write(
-        &script,
+    let (lines, stderr) = aseprite_script_lines(
+        &encode_aseprite(&doc).unwrap(),
         r#"
 local s = app.open(app.params.file)
 local function c(x) return x.red .. "," .. x.green .. "," .. x.blue .. "," .. x.alpha end
@@ -566,23 +605,7 @@ print("slice", s.slices[1].data, c(s.slices[1].color), s.slices[1].properties.da
 local ts = s.layers[2].tileset
 print("tileset", ts.data, c(ts.color), ts.properties.biome)
 "#,
-    )
-    .unwrap();
-    let out = std::process::Command::new(compat::aseprite_bin().unwrap())
-        .arg("-b")
-        .arg("--script-param")
-        .arg(format!("file={}", file.display()))
-        .arg("--script")
-        .arg(&script)
-        .output()
-        .unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    let stdout = String::from_utf8_lossy(&out.stdout).replace('\t', " ");
-    let lines: Vec<&str> = stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    );
     assert_eq!(
         lines,
         vec![
@@ -593,7 +616,450 @@ print("tileset", ts.data, c(ts.color), ts.properties.biome)
             "slice slice text 100,100,0,255 3",
             "tileset tileset text 0,100,100,255 forest",
         ],
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
+        "stderr: {stderr}"
     );
+
+    let (lines, stderr) = aseprite_script_lines(
+        &encode_aseprite(&mixed_tags_and_slices_doc()).unwrap(),
+        r#"
+local s = app.open(app.params.file)
+local function c(x) return x.red .. "," .. x.green .. "," .. x.blue .. "," .. x.alpha end
+for _, t in ipairs(s.tags) do print("tag", t.name, c(t.color), t.data) end
+for _, sl in ipairs(s.slices) do print("slice", sl.name, c(sl.color), sl.data) end
+"#,
+    );
+    assert_eq!(
+        lines,
+        vec![
+            "tag walk 10,200,30,255 has text",
+            "tag run 250,100,0,255",
+            // Aseprite lists slices sorted by name.
+            "slice noted 200,10,10,255 note",
+            "slice plain 12,34,56,255",
+        ],
+        "stderr: {stderr}"
+    );
+}
+
+/// Two tags (only the first has text, neither has a user data color) and two engine-created
+/// slices with non-default colors (only the second has text).
+fn mixed_tags_and_slices_doc() -> Document {
+    let mut doc = two_frame_doc();
+    let walk = doc
+        .add_frame_tag(
+            "walk",
+            0,
+            0,
+            PlaybackDirection::Forward,
+            Rgba::new(10, 200, 30, 255),
+        )
+        .unwrap();
+    doc.add_frame_tag(
+        "run",
+        1,
+        1,
+        PlaybackDirection::Forward,
+        Rgba::new(250, 100, 0, 255),
+    )
+    .unwrap();
+    doc.tag_mut(walk).unwrap().user_data.text = Some("has text".into());
+    let key = SliceKey {
+        x: 1,
+        y: 1,
+        width: 4,
+        height: 4,
+        center: None,
+        pivot: None,
+    };
+    doc.add_slice(Slice {
+        id: 0,
+        name: "plain".into(),
+        color: Rgba::new(12, 34, 56, 255),
+        key: key.clone(),
+        key_frame: 0,
+        later_keys: Vec::new(),
+        user_data: UserData::default(),
+    });
+    doc.add_slice(Slice {
+        id: 0,
+        name: "noted".into(),
+        color: Rgba::new(200, 10, 10, 255),
+        key,
+        key_frame: 0,
+        later_keys: Vec::new(),
+        user_data: UserData {
+            text: Some("note".into()),
+            ..Default::default()
+        },
+    });
+    doc
+}
+
+#[test]
+fn tag_and_slice_colors_survive_mixed_user_data() {
+    let doc = mixed_tags_and_slices_doc();
+    let bytes = encode_aseprite(&doc).unwrap();
+    // Every tag and every slice is followed by a user data chunk that has the color flag.
+    let frame0 = &chunks_by_frame(&bytes)[0];
+    let tags_at = frame0.iter().position(|(t, _)| *t == 0x2018).unwrap();
+    for (t, payload) in &frame0[tags_at + 1..tags_at + 3] {
+        assert_eq!(*t, 0x2020);
+        assert_eq!(payload[0] & 2, 2, "tag user data must carry a color");
+    }
+    for (i, (t, _)) in frame0.iter().enumerate().filter(|(_, (t, _))| *t == 0x2022) {
+        assert_eq!(*t, 0x2022);
+        assert_eq!(frame0[i + 1].0, 0x2020);
+        assert_eq!(
+            frame0[i + 1].1[0] & 2,
+            2,
+            "slice user data must carry a color"
+        );
+    }
+
+    let doc2 = reencode(&doc);
+    let tags: Vec<_> = doc2
+        .tags()
+        .iter()
+        .map(|t| (t.name.clone(), t.color, t.user_data.clone()))
+        .collect();
+    assert_eq!(
+        tags,
+        vec![
+            (
+                "walk".to_string(),
+                Rgba::new(10, 200, 30, 255),
+                UserData {
+                    text: Some("has text".into()),
+                    ..Default::default()
+                }
+            ),
+            (
+                "run".to_string(),
+                Rgba::new(250, 100, 0, 255),
+                UserData::default()
+            ),
+        ]
+    );
+    let slices: Vec<_> = doc2
+        .slices()
+        .iter()
+        .map(|s| {
+            (
+                s.name.clone(),
+                s.color,
+                s.user_data.text.clone(),
+                s.user_data.color,
+            )
+        })
+        .collect();
+    assert_eq!(
+        slices,
+        vec![
+            ("plain".to_string(), Rgba::new(12, 34, 56, 255), None, None),
+            (
+                "noted".to_string(),
+                Rgba::new(200, 10, 10, 255),
+                Some("note".into()),
+                None
+            ),
+        ]
+    );
+    // Canonical: a second round trip changes nothing.
+    assert_eq!(reencode(&doc2), doc2);
+}
+
+#[test]
+fn tag_user_data_without_color_reads_as_transparent_like_aseprite() {
+    let mut doc = two_frame_doc();
+    doc.add_frame_tag(
+        "t",
+        0,
+        1,
+        PlaybackDirection::Forward,
+        Rgba::new(1, 2, 3, 255),
+    )
+    .unwrap();
+    let bytes = encode_aseprite(&doc).unwrap();
+    // Replace the tag's user data (which has a color) with one that has only text.
+    let mut frames = chunks_by_frame(&bytes);
+    let tags_at = frames[0].iter().position(|(t, _)| *t == 0x2018).unwrap();
+    frames[0][tags_at + 1].1 = vec![1, 0, 0, 0, 1, 0, b'x'];
+    let patched = rebuild(&bytes, &frames);
+    let doc2 = decode_aseprite("t", &patched).unwrap();
+    assert_eq!(doc2.tags()[0].color, Rgba::TRANSPARENT);
+    assert_eq!(doc2.tags()[0].user_data.text.as_deref(), Some("x"));
+}
+
+/// Rebuilds a file from its header and the given frames of chunks (durations are kept).
+fn rebuild(original: &[u8], frames: &[Vec<(u16, Vec<u8>)>]) -> Vec<u8> {
+    let mut out = original[..128].to_vec();
+    let mut pos = 128;
+    for chunks in frames {
+        let frame_len = u32::from_le_bytes(original[pos..pos + 4].try_into().unwrap()) as usize;
+        let mut body = Vec::new();
+        for (t, payload) in chunks {
+            body.extend_from_slice(&((6 + payload.len()) as u32).to_le_bytes());
+            body.extend_from_slice(&t.to_le_bytes());
+            body.extend_from_slice(payload);
+        }
+        let mut header = original[pos..pos + 16].to_vec();
+        header[0..4].copy_from_slice(&((16 + body.len()) as u32).to_le_bytes());
+        header[6..8].copy_from_slice(&(chunks.len().min(0xFFFF) as u16).to_le_bytes());
+        header[12..16].copy_from_slice(&(chunks.len() as u32).to_le_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&body);
+        pos += frame_len;
+    }
+    let len = out.len() as u32;
+    out[0..4].copy_from_slice(&len.to_le_bytes());
+    out
+}
+
+#[test]
+fn layer_flags_and_group_blend_flag_roundtrip() {
+    let mut doc = two_frame_doc();
+    let second = doc.add_image_layer("second", None).unwrap();
+    let first = first_layer_id(&doc);
+    {
+        let l = doc.layer_mut(first).unwrap();
+        l.background = true;
+        l.lock_movement = true;
+    }
+    doc.layer_mut(second).unwrap().reference_layer = true;
+    doc.group_blend_valid = true;
+
+    let bytes = encode_aseprite(&doc).unwrap();
+    let header_flags = u32::from_le_bytes([bytes[14], bytes[15], bytes[16], bytes[17]]);
+    assert_eq!(header_flags & 2, 2);
+    let layer_flags: Vec<u16> = chunks_by_frame(&bytes)[0]
+        .iter()
+        .filter(|(t, _)| *t == 0x2004)
+        .map(|(_, p)| u16::from_le_bytes([p[0], p[1]]))
+        .collect();
+    assert_eq!(layer_flags[0] & (4 | 8 | 64), 4 | 8);
+    assert_eq!(layer_flags[1] & (4 | 8 | 64), 64);
+
+    let doc2 = reencode(&doc);
+    assert!(doc2.group_blend_valid);
+    let flags: Vec<_> = doc2
+        .layers()
+        .iter()
+        .map(|l| (l.lock_movement, l.background, l.reference_layer))
+        .collect();
+    assert_eq!(flags, vec![(true, true, false), (false, false, true)]);
+    assert!(!reencode(&two_frame_doc()).group_blend_valid);
+}
+
+#[test]
+fn all_slice_keys_roundtrip() {
+    let mut doc = two_frame_doc();
+    doc.add_frame(100).unwrap();
+    let k = |x: i32, w: u32, center: Option<(i32, i32, u32, u32)>, pivot: Option<(i32, i32)>| {
+        SliceKey {
+            x,
+            y: 2,
+            width: w,
+            height: w,
+            center,
+            pivot,
+        }
+    };
+    doc.add_slice(Slice {
+        id: 0,
+        name: "moving".into(),
+        color: Rgba::new(1, 2, 3, 255),
+        key: k(0, 4, Some((1, 1, 2, 2)), Some((2, 3))),
+        key_frame: 0,
+        later_keys: vec![
+            (1, k(3, 5, Some((1, 1, 3, 3)), Some((0, 0)))),
+            // Zero size hides the slice from frame 2 on.
+            (2, k(3, 0, Some((0, 0, 0, 0)), Some((0, 0)))),
+        ],
+        user_data: UserData::default(),
+    });
+    doc.add_slice(Slice {
+        id: 0,
+        name: "late".into(),
+        color: Rgba::new(4, 5, 6, 255),
+        key: k(1, 3, None, None),
+        key_frame: 1,
+        later_keys: Vec::new(),
+        user_data: UserData::default(),
+    });
+    let doc2 = reencode(&doc);
+    assert_eq!(doc2.slices().len(), 2);
+    for (a, b) in doc.slices().iter().zip(doc2.slices()) {
+        assert_eq!(a.key, b.key, "{}", a.name);
+        assert_eq!(a.key_frame, b.key_frame, "{}", a.name);
+        assert_eq!(a.later_keys, b.later_keys, "{}", a.name);
+    }
+    let moving = &doc2.slices()[0];
+    assert_eq!(moving.key_at(1).map(|k| k.x), Some(3));
+    assert_eq!(moving.key_at(2).map(|k| k.width), Some(0));
+    assert!(doc2.slices()[1].key_at(0).is_none());
+}
+
+#[test]
+fn palette_entry_names_roundtrip() {
+    let mut doc = two_frame_doc();
+    doc.palette.set_entry_name(0, Some("clear".into())).unwrap();
+    doc.palette
+        .set_entry_name(3, Some("skin ñ".into()))
+        .unwrap();
+    let (doc2, warnings) =
+        decode_aseprite_with_warnings("p", &encode_aseprite(&doc).unwrap()).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(doc2.palette.entry_name(0), Some("clear"));
+    assert_eq!(doc2.palette.entry_name(1), None);
+    assert_eq!(doc2.palette.entry_name(3), Some("skin ñ"));
+    // The palette name is not stored in the file; colors and names are.
+    assert_eq!(doc2.palette.colors(), doc.palette.colors());
+    let names = |p: &sprite_core::palette::Palette| -> Vec<Option<String>> {
+        (0..p.len())
+            .map(|i| p.entry_name(i).map(str::to_string))
+            .collect()
+    };
+    assert_eq!(names(&doc2.palette), names(&doc.palette));
+}
+
+/// Finds the first chunk of `chunk_type` in frame 0 and returns its payload offset in `bytes`.
+fn payload_offset(bytes: &[u8], chunk_type: u16) -> usize {
+    let mut q = 128 + 16;
+    loop {
+        let size = u32::from_le_bytes(bytes[q..q + 4].try_into().unwrap()) as usize;
+        if u16::from_le_bytes([bytes[q + 4], bytes[q + 5]]) == chunk_type {
+            return q + 6;
+        }
+        q += size;
+    }
+}
+
+#[test]
+fn dropped_or_altered_structures_warn() {
+    let base = encode_aseprite(&two_frame_doc()).unwrap();
+
+    // Unknown layer type.
+    let mut bytes = base.clone();
+    let at = payload_offset(&bytes, 0x2004);
+    bytes[at + 2..at + 4].copy_from_slice(&7u16.to_le_bytes());
+    let (doc, warnings) = decode_aseprite_with_warnings("w", &bytes).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("unknown layer type 7")),
+        "{warnings:?}"
+    );
+    assert_eq!(doc.layers().len(), 1);
+
+    // Slice with zero keys.
+    let mut slice = Vec::new();
+    slice.extend_from_slice(&[0; 12]);
+    slice.extend_from_slice(&[1, 0, b's']);
+    let (_, warnings) =
+        decode_aseprite_with_warnings("w", &insert_chunk(&base, 0, 0x2022, &slice)).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("no keys")),
+        "{warnings:?}"
+    );
+
+    // Cel linked to its own frame.
+    let mut cel = vec![0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 0];
+    cel.extend_from_slice(&[0; 5]);
+    cel.extend_from_slice(&1u16.to_le_bytes());
+    let (_, warnings) =
+        decode_aseprite_with_warnings("w", &insert_chunk(&base, 1, 0x2005, &cel)).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("links to itself")),
+        "{warnings:?}"
+    );
+
+    // Tileset declaring more tiles than the cap (no tile data in the file).
+    let mut ts = Vec::new();
+    ts.extend_from_slice(&0u32.to_le_bytes());
+    ts.extend_from_slice(&0u32.to_le_bytes());
+    ts.extend_from_slice(&5000u32.to_le_bytes());
+    ts.extend_from_slice(&4u16.to_le_bytes());
+    ts.extend_from_slice(&4u16.to_le_bytes());
+    ts.extend_from_slice(&1i16.to_le_bytes());
+    ts.extend_from_slice(&[0; 14]);
+    ts.extend_from_slice(&[1, 0, b't']);
+    let (_, warnings) =
+        decode_aseprite_with_warnings("w", &insert_chunk(&base, 0, 0x2023, &ts)).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("5000 tiles")),
+        "{warnings:?}"
+    );
+}
+
+/// A user data payload with one user properties map holding a single property `v`.
+fn user_data_with_property(ty: u16, value: &[u8]) -> Vec<u8> {
+    let mut props = Vec::new();
+    props.extend_from_slice(&1u32.to_le_bytes()); // one map
+    props.extend_from_slice(&0u32.to_le_bytes()); // user properties
+    props.extend_from_slice(&1u32.to_le_bytes()); // one property
+    props.extend_from_slice(&[1, 0, b'v']);
+    props.extend_from_slice(&ty.to_le_bytes());
+    props.extend_from_slice(value);
+    let mut ud = 4u32.to_le_bytes().to_vec();
+    ud.extend_from_slice(&((props.len() + 4) as u32).to_le_bytes());
+    ud.extend_from_slice(&props);
+    ud
+}
+
+#[test]
+fn hostile_property_counts_are_rejected_quickly() {
+    let base = encode_aseprite(&two_frame_doc()).unwrap();
+    let started = std::time::Instant::now();
+
+    // A vector claiming u32::MAX bool elements with only a few bytes behind it.
+    let mut vector = u32::MAX.to_le_bytes().to_vec();
+    vector.extend_from_slice(&1u16.to_le_bytes());
+    vector.extend_from_slice(&[1, 1, 1, 1]);
+    let patched = insert_chunk(&base, 0, 0x2020, &user_data_with_property(0x11, &vector));
+    let (doc, warnings) = decode_aseprite_with_warnings("h", &patched).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("cannot fit")),
+        "{warnings:?}"
+    );
+    assert!(doc.layers()[0].user_data.is_empty());
+
+    // A nested map claiming u32::MAX properties.
+    let patched = insert_chunk(
+        &base,
+        0,
+        0x2020,
+        &user_data_with_property(0x12, &u32::MAX.to_le_bytes()),
+    );
+    let (_, warnings) = decode_aseprite_with_warnings("h", &patched).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("cannot fit")),
+        "{warnings:?}"
+    );
+
+    // A genuine vector with more elements than the per-file element budget.
+    let n: u32 = (1 << 20) + 10;
+    let mut big = n.to_le_bytes().to_vec();
+    big.extend_from_slice(&1u16.to_le_bytes());
+    big.resize(big.len() + n as usize, 1);
+    let patched = insert_chunk(&base, 0, 0x2020, &user_data_with_property(0x11, &big));
+    let (_, warnings) = decode_aseprite_with_warnings("h", &patched).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("budget")),
+        "{warnings:?}"
+    );
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "hostile counts took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn warnings_are_capped() {
+    let mut bytes = encode_aseprite(&two_frame_doc()).unwrap();
+    for _ in 0..200 {
+        bytes = insert_chunk(&bytes, 1, 0x2020, &[0, 0, 0, 0]);
+    }
+    let (_, warnings) = decode_aseprite_with_warnings("w", &bytes).unwrap();
+    assert_eq!(warnings.len(), 65, "{warnings:?}");
+    assert_eq!(warnings[64], "... and 136 more warnings");
 }

@@ -37,7 +37,20 @@ const CHUNK_TILESET: u16 = 0x2023;
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024;
 
 const HEADER_FLAG_LAYER_OPACITY: u32 = 1;
+const HEADER_FLAG_GROUP_BLEND: u32 = 2;
 const HEADER_FLAG_LAYER_UUID: u32 = 4;
+
+const LAYER_FLAG_LOCK_MOVEMENT: u16 = 4;
+const LAYER_FLAG_BACKGROUND: u16 = 8;
+const LAYER_FLAG_REFERENCE: u16 = 64;
+
+const MAX_PALETTE_ENTRIES: usize = 4096;
+/// The old palette chunks (0x0004, 0x0011) describe at most 256 entries.
+const OLD_PALETTE_MAX_ENTRIES: usize = 256;
+const MAX_TILES_PER_TILESET: usize = 4096;
+
+/// Color for a slice whose chunk has no user data chunk after it.
+const DEFAULT_SLICE_COLOR: Rgba = Rgba::new(0, 190, 255, 255);
 
 const TILESET_FLAG_EXTERNAL: u32 = 1;
 const TILESET_FLAG_TILES_INSIDE: u32 = 2;
@@ -237,11 +250,74 @@ const UD_HAS_COLOR: u32 = 2;
 const UD_HAS_PROPERTIES: u32 = 4;
 const MAX_PROPERTY_DEPTH: usize = 128;
 
+/// Upper bounds on user data work for one file, so hostile property counts cannot exhaust memory
+/// or time. Counts are also checked against the bytes left before any element is read.
+const MAX_PROPERTY_ELEMENTS: usize = 1 << 20;
+const MAX_USER_DATA_BYTES: usize = 16 * 1024 * 1024;
+
+struct PropertyBudget {
+    elements_left: usize,
+    bytes_left: usize,
+}
+
+impl PropertyBudget {
+    fn new() -> Self {
+        Self {
+            elements_left: MAX_PROPERTY_ELEMENTS,
+            bytes_left: MAX_USER_DATA_BYTES,
+        }
+    }
+
+    fn charge_bytes(&mut self, n: usize) -> Result<(), SpriteError> {
+        self.bytes_left = self.bytes_left.checked_sub(n).ok_or_else(|| {
+            ase_err(format!(
+                "User data exceeds the {} MiB per-file budget",
+                MAX_USER_DATA_BYTES / (1024 * 1024)
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn charge_element(&mut self) -> Result<(), SpriteError> {
+        self.elements_left = self.elements_left.checked_sub(1).ok_or_else(|| {
+            ase_err(format!(
+                "User data exceeds the {MAX_PROPERTY_ELEMENTS} property element per-file budget"
+            ))
+        })?;
+        Ok(())
+    }
+}
+
+/// Rejects a count that cannot fit in the bytes left, given the smallest encoding of one item.
+fn check_count(count: usize, remaining: usize, min_size: usize, what: &str) -> Result<(), SpriteError> {
+    if count > remaining / min_size.max(1) {
+        return Err(ase_err(format!(
+            "{what} count {count} cannot fit in the {remaining} bytes left"
+        )));
+    }
+    Ok(())
+}
+
+/// Smallest number of bytes a value of property type `ty` takes, or `None` for unknown types.
+fn property_min_size(ty: u16) -> Option<usize> {
+    Some(match ty {
+        0x0001..=0x0003 => 1,
+        0x0004 | 0x0005 | 0x000D => 2,
+        0x0006 | 0x0007 | 0x000A | 0x000B | 0x0012 => 4,
+        0x0011 => 6,
+        0x0008 | 0x0009 | 0x000C | 0x000E | 0x000F => 8,
+        0x0010 | 0x0013 => 16,
+        _ => return None,
+    })
+}
+
 fn read_user_data(
     r: &mut BinReader,
     ext_names: &BTreeMap<u32, String>,
-    warnings: &mut Vec<String>,
+    budget: &mut PropertyBudget,
+    warnings: &mut Warnings,
 ) -> Result<UserData, SpriteError> {
+    budget.charge_bytes(r.remaining())?;
     let flags = r.u32()?;
     let mut ud = UserData::default();
     if flags & UD_HAS_TEXT != 0 {
@@ -258,11 +334,13 @@ fn read_user_data(
         }
         let block = r.take(size - 4)?;
         let mut pr = BinReader::new(block);
-        let map_count = pr.u32()?;
+        let map_count = pr.u32()? as usize;
+        // Each map has at least a key and a property count.
+        check_count(map_count, pr.remaining(), 8, "Properties map")?;
         for _ in 0..map_count {
             let key = pr.u32()?;
-            let count = pr.u32()?;
-            let map = read_property_map(&mut pr, count, 0)?;
+            let count = pr.u32()? as usize;
+            let map = read_property_map(&mut pr, count, 0, budget)?;
             if key == 0 {
                 ud.properties.push((String::new(), map));
             } else if let Some(name) = ext_names.get(&key) {
@@ -279,14 +357,17 @@ fn read_user_data(
 
 fn read_property_map(
     r: &mut BinReader,
-    count: u32,
+    count: usize,
     depth: usize,
+    budget: &mut PropertyBudget,
 ) -> Result<PropertyMap, SpriteError> {
+    // Each property has a name length, a type, and at least one value byte.
+    check_count(count, r.remaining(), 5, "Property")?;
     let mut map = PropertyMap::new();
     for _ in 0..count {
         let name = r.string()?;
         let ty = r.u16()?;
-        let value = read_property_value(r, ty, depth)?;
+        let value = read_property_value(r, ty, depth, budget)?;
         map.insert(name, value);
     }
     Ok(map)
@@ -296,10 +377,12 @@ fn read_property_value(
     r: &mut BinReader,
     ty: u16,
     depth: usize,
+    budget: &mut PropertyBudget,
 ) -> Result<PropertyValue, SpriteError> {
     if depth > MAX_PROPERTY_DEPTH {
         return Err(ase_err("User data properties nested deeper than 128 levels"));
     }
+    budget.charge_element()?;
     Ok(match ty {
         0x0001 => PropertyValue::Bool(r.u8()? != 0),
         0x0002 => PropertyValue::Int8(r.u8()? as i8),
@@ -329,19 +412,27 @@ fn read_property_value(
             height: r.i32()?,
         },
         0x0011 => {
-            let count = r.u32()?;
+            let count = r.u32()? as usize;
             let elem_type = r.u16()?;
-            // Every element takes at least one byte, so a bogus count fails on EOF quickly.
+            let min_size = if elem_type == 0 {
+                // Each element carries its own type before its value.
+                3
+            } else {
+                property_min_size(elem_type).ok_or_else(|| {
+                    ase_err(format!("Unknown vector element type 0x{elem_type:04X}"))
+                })?
+            };
+            check_count(count, r.remaining(), min_size, "Vector element")?;
             let mut items = Vec::new();
             for _ in 0..count {
                 let t = if elem_type == 0 { r.u16()? } else { elem_type };
-                items.push(read_property_value(r, t, depth + 1)?);
+                items.push(read_property_value(r, t, depth + 1, budget)?);
             }
             PropertyValue::Vector(items)
         }
         0x0012 => {
-            let count = r.u32()?;
-            PropertyValue::Map(read_property_map(r, count, depth + 1)?)
+            let count = r.u32()? as usize;
+            PropertyValue::Map(read_property_map(r, count, depth + 1, budget)?)
         }
         0x0013 => PropertyValue::Uuid(r.array16()?),
         other => return Err(ase_err(format!("Unknown user data property type 0x{other:04X}"))),
@@ -509,13 +600,11 @@ fn plan_external_files(doc: &Document) -> (Vec<ExternalFile>, BTreeMap<String, u
     (files, ids)
 }
 
-/// User data with its color replaced by the object's own color, when the user data carries one.
-/// Aseprite reads tag and slice colors from the user data chunk.
+/// User data carrying the object's own color. Aseprite reads tag and slice colors from the user
+/// data chunk that follows them.
 fn user_data_with_color(ud: &UserData, color: Rgba) -> UserData {
     let mut out = ud.clone();
-    if out.color.is_some() {
-        out.color = Some(color);
-    }
+    out.color = Some(color);
     out
 }
 
@@ -611,12 +700,16 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                 pw.u32(0);
                 pw.u32((colors.len() - 1) as u32);
                 pw.zeros(8);
-                for c in colors {
-                    pw.u16(0);
+                for (idx, c) in colors.iter().enumerate() {
+                    let entry_name = doc.palette.entry_name(idx);
+                    pw.u16(u16::from(entry_name.is_some()));
                     pw.u8(c.r);
                     pw.u8(c.g);
                     pw.u8(c.b);
                     pw.u8(c.a);
+                    if let Some(n) = entry_name {
+                        pw.string(n);
+                    }
                 }
                 fc.push(CHUNK_PALETTE, &pw.buf);
                 if !doc.user_data.is_empty() {
@@ -686,6 +779,15 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                 if layer.collapsed {
                     flags |= 32;
                 }
+                if layer.lock_movement {
+                    flags |= LAYER_FLAG_LOCK_MOVEMENT;
+                }
+                if layer.background {
+                    flags |= LAYER_FLAG_BACKGROUND;
+                }
+                if layer.reference_layer {
+                    flags |= LAYER_FLAG_REFERENCE;
+                }
                 let layer_type: u16 = match layer.kind {
                     LayerKind::Image | LayerKind::Reference => 0,
                     LayerKind::Group => 1,
@@ -735,46 +837,56 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     tw.string(&tag.name);
                 }
                 fc.push(CHUNK_TAGS, &tw.buf);
-                if doc.tags().iter().any(|t| !t.user_data.is_empty()) {
-                    for tag in doc.tags() {
-                        fc.push_user_data(&user_data_with_color(&tag.user_data, tag.color), &ext_ids);
-                    }
+                // Like Aseprite, every tag gets a user data chunk carrying its color: Aseprite
+                // reads the tag color from there, and a missing color would read as transparent.
+                for tag in doc.tags() {
+                    fc.push_user_data(&user_data_with_color(&tag.user_data, tag.color), &ext_ids);
                 }
             }
 
             // Slice chunks (0x2022)
             for slice in doc.slices() {
+                let keys: Vec<(usize, &SliceKey)> = std::iter::once((slice.key_frame, &slice.key))
+                    .chain(slice.later_keys.iter().map(|(f, k)| (*f, k)))
+                    .collect();
+                // The 9-patch and pivot flags apply to every key of the chunk; keys without one
+                // are written with zeros.
+                let has_center = keys.iter().any(|(_, k)| k.center.is_some());
+                let has_pivot = keys.iter().any(|(_, k)| k.pivot.is_some());
                 let mut flags = 0u32;
-                if slice.key.center.is_some() {
+                if has_center {
                     flags |= 1;
                 }
-                if slice.key.pivot.is_some() {
+                if has_pivot {
                     flags |= 2;
                 }
-                let mut sw = BinWriter::with_capacity(48 + slice.name.len());
-                sw.u32(1); // 1 slice key
+                let mut sw = BinWriter::with_capacity(16 + slice.name.len() + keys.len() * 44);
+                sw.u32(keys.len() as u32);
                 sw.u32(flags);
                 sw.u32(0);
                 sw.string(&slice.name);
-                sw.u32(0); // frame 0
-                sw.i32(slice.key.x);
-                sw.i32(slice.key.y);
-                sw.u32(slice.key.width);
-                sw.u32(slice.key.height);
-                if let Some((cx, cy, cw, ch)) = slice.key.center {
-                    sw.i32(cx);
-                    sw.i32(cy);
-                    sw.u32(cw);
-                    sw.u32(ch);
-                }
-                if let Some((px, py)) = slice.key.pivot {
-                    sw.i32(px);
-                    sw.i32(py);
+                for (frame, key) in keys {
+                    sw.u32(frame as u32);
+                    sw.i32(key.x);
+                    sw.i32(key.y);
+                    sw.u32(key.width);
+                    sw.u32(key.height);
+                    if has_center {
+                        let (cx, cy, cw, ch) = key.center.unwrap_or((0, 0, 0, 0));
+                        sw.i32(cx);
+                        sw.i32(cy);
+                        sw.u32(cw);
+                        sw.u32(ch);
+                    }
+                    if has_pivot {
+                        let (px, py) = key.pivot.unwrap_or((0, 0));
+                        sw.i32(px);
+                        sw.i32(py);
+                    }
                 }
                 fc.push(CHUNK_SLICE, &sw.buf);
-                if !slice.user_data.is_empty() {
-                    fc.push_user_data(&user_data_with_color(&slice.user_data, slice.color), &ext_ids);
-                }
+                // Like Aseprite, every slice gets a user data chunk carrying its color.
+                fc.push_user_data(&user_data_with_color(&slice.user_data, slice.color), &ext_ids);
             }
         }
 
@@ -883,6 +995,9 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     }
 
     let mut header_flags = HEADER_FLAG_LAYER_OPACITY;
+    if doc.group_blend_valid {
+        header_flags |= HEADER_FLAG_GROUP_BLEND;
+    }
     if write_uuids {
         header_flags |= HEADER_FLAG_LAYER_UUID;
     }
@@ -985,9 +1100,36 @@ pub fn decode_aseprite_with_warnings(
     name: &str,
     bytes: &[u8],
 ) -> Result<(Document, Vec<String>), SpriteError> {
-    let mut warnings = Vec::new();
+    let mut warnings = Warnings::default();
     let doc = decode_impl(name, bytes, &mut warnings)?;
-    Ok((doc, warnings))
+    Ok((doc, warnings.finish()))
+}
+
+/// Maximum number of distinct warnings kept for one file; the rest are counted.
+const MAX_WARNINGS: usize = 64;
+
+/// Collects decode warnings, keeping at most `MAX_WARNINGS` of them.
+#[derive(Default)]
+struct Warnings {
+    kept: Vec<String>,
+    overflow: usize,
+}
+
+impl Warnings {
+    fn push(&mut self, msg: String) {
+        if self.kept.len() < MAX_WARNINGS {
+            self.kept.push(msg);
+        } else {
+            self.overflow += 1;
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        if self.overflow > 0 {
+            self.kept.push(format!("... and {} more warnings", self.overflow));
+        }
+        self.kept
+    }
 }
 
 /// The object a following user data chunk (0x2020) attaches to, per the Aseprite spec.
@@ -1020,7 +1162,7 @@ enum UserDataTarget {
 fn decode_impl(
     name: &str,
     bytes: &[u8],
-    warnings: &mut Vec<String>,
+    warnings: &mut Warnings,
 ) -> Result<Document, SpriteError> {
     if bytes.len() < 128 {
         return Err(ase_err(format!(
@@ -1076,7 +1218,8 @@ fn decode_impl(
     let mut external_files: Vec<ExternalFile> = Vec::new();
     let mut unknown_chunks: Vec<RawChunk> = Vec::new();
     let mut pending_user_data: Vec<(UserDataTarget, &[u8])> = Vec::new();
-    let mut palette_names_dropped = 0usize;
+    let mut palette_names: BTreeMap<usize, String> = BTreeMap::new();
+    let mut budget = PropertyBudget::new();
     let mut next_id = 1u32;
     let mut alloc_id = || {
         let id = next_id;
@@ -1147,7 +1290,8 @@ fn decode_impl(
             let chunk_start = r.pos;
             let chunk_size = r.u32()? as usize;
             let chunk_type = r.u16()?;
-            if chunk_size < 6 || chunk_start + chunk_size > frame_end {
+            let chunk_end = chunk_start.checked_add(chunk_size);
+            if chunk_size < 6 || chunk_end.is_none_or(|end| end > frame_end) {
                 return Err(ase_err(format!(
                     "Malformed chunk 0x{chunk_type:04X} of size {chunk_size} in frame {frame_idx}"
                 )));
@@ -1157,7 +1301,13 @@ fn decode_impl(
 
             match chunk_type {
                 CHUNK_PALETTE => {
-                    let new_size = (cr.u32()? as usize).min(4096);
+                    let declared_size = cr.u32()? as usize;
+                    if declared_size > MAX_PALETTE_ENTRIES {
+                        warnings.push(format!(
+                            "Palette declares {declared_size} entries; only the first {MAX_PALETTE_ENTRIES} are kept"
+                        ));
+                    }
+                    let new_size = declared_size.min(MAX_PALETTE_ENTRIES);
                     let first = cr.u32()? as usize;
                     let last_idx = cr.u32()? as usize;
                     let _ = cr.take(8)?;
@@ -1166,15 +1316,21 @@ fn decode_impl(
                     }
                     if first <= last_idx {
                         let end_idx = last_idx.min(new_size.saturating_sub(1));
-                        for slot in palette_colors.iter_mut().take(end_idx + 1).skip(first) {
+                        for (idx, slot) in palette_colors
+                            .iter_mut()
+                            .enumerate()
+                            .take(end_idx + 1)
+                            .skip(first)
+                        {
                             let entry_flags = cr.u16()?;
                             let red = cr.u8()?;
                             let green = cr.u8()?;
                             let blue = cr.u8()?;
                             let alpha = cr.u8()?;
                             if (entry_flags & 1) != 0 {
-                                let _entry_name = cr.string()?;
-                                palette_names_dropped += 1;
+                                palette_names.insert(idx, cr.string()?);
+                            } else {
+                                palette_names.remove(&idx);
                             }
                             *slot = Rgba::new(red, green, blue, alpha);
                         }
@@ -1196,6 +1352,11 @@ fn decode_impl(
                             cnt = 256;
                         }
                         for _ in 0..cnt {
+                            if idx >= OLD_PALETTE_MAX_ENTRIES {
+                                return Err(ase_err(format!(
+                                    "Old palette chunk writes past entry {OLD_PALETTE_MAX_ENTRIES}"
+                                )));
+                            }
                             let red = (cr.u8()? as u16 * scale).min(255) as u8;
                             let green = (cr.u8()? as u16 * scale).min(255) as u8;
                             let blue = (cr.u8()? as u16 * scale).min(255) as u8;
@@ -1210,7 +1371,13 @@ fn decode_impl(
                 CHUNK_TILESET => {
                     let external_ts_id = cr.u32()?;
                     let ts_flags = cr.u32()?;
-                    let num_tiles = (cr.u32()? as usize).min(4096);
+                    let declared_tiles = cr.u32()? as usize;
+                    if declared_tiles > MAX_TILES_PER_TILESET {
+                        warnings.push(format!(
+                            "Tileset declares {declared_tiles} tiles; only the first {MAX_TILES_PER_TILESET} are kept"
+                        ));
+                    }
+                    let num_tiles = declared_tiles.min(MAX_TILES_PER_TILESET);
                     let tw = (cr.u16()? as u32).max(1);
                     let th = (cr.u16()? as u32).max(1);
                     let base_index = cr.i16()?;
@@ -1307,6 +1474,11 @@ fn decode_impl(
                             LayerKind::Group
                         }
                         2 => {
+                            if ts_file_idx.is_none() {
+                                warnings.push(format!(
+                                    "Tilemap layer '{layer_name}' has no tileset index; using the first tileset"
+                                ));
+                            }
                             let resolved_ts_id = ts_file_idx
                                 .and_then(|ext| {
                                     tilesets
@@ -1320,7 +1492,13 @@ fn decode_impl(
                                 tileset_id: resolved_ts_id,
                             }
                         }
-                        _ => LayerKind::Image,
+                        0 => LayerKind::Image,
+                        other => {
+                            warnings.push(format!(
+                                "Layer '{layer_name}' has unknown layer type {other}; read as an image layer"
+                            ));
+                            LayerKind::Image
+                        }
                     };
 
                     let cels = match kind {
@@ -1363,6 +1541,9 @@ fn decode_impl(
                         cels,
                         reference: None,
                         uuid,
+                        lock_movement: (flags & LAYER_FLAG_LOCK_MOVEMENT) != 0,
+                        background: (flags & LAYER_FLAG_BACKGROUND) != 0,
+                        reference_layer: (flags & LAYER_FLAG_REFERENCE) != 0,
                         user_data: UserData::default(),
                     });
                     last = LastObject::Layer(layers.len() - 1);
@@ -1396,7 +1577,18 @@ fn decode_impl(
                         1 => {
                             let linked_frame = cr.u16()? as usize;
                             let safe_src = linked_frame.min(num_frames - 1);
-                            if safe_src != frame_idx {
+                            if safe_src != linked_frame {
+                                warnings.push(format!(
+                                    "Cel in frame {frame_idx} on layer '{}' links to missing frame {linked_frame}; linked to frame {safe_src}",
+                                    layer.name
+                                ));
+                            }
+                            if safe_src == frame_idx {
+                                warnings.push(format!(
+                                    "Cel in frame {frame_idx} on layer '{}' links to itself; dropped",
+                                    layer.name
+                                ));
+                            } else {
                                 layer.cels[frame_idx] = Cel {
                                     opacity: cel_opacity,
                                     z_index,
@@ -1540,17 +1732,15 @@ fn decode_impl(
                     let _ = cr.u32()?;
                     let slice_name = cr.string()?;
                     last = LastObject::None;
-                    if key_count > 1 {
-                        warnings.push(format!(
-                            "Slice '{slice_name}' has {key_count} keys; only the first is kept"
-                        ));
-                    }
-                    if key_count >= 1 {
-                        let _frame_num = cr.u32()?;
-                        let sx = cr.i32()?;
-                        let sy = cr.i32()?;
-                        let sw = cr.u32()?.max(1);
-                        let sh = cr.u32()?.max(1);
+                    // Each key takes at least 20 bytes.
+                    check_count(key_count, cr.remaining(), 20, "slice keys")?;
+                    let mut keys = Vec::new();
+                    for _ in 0..key_count {
+                        let frame = cr.u32()? as usize;
+                        let x = cr.i32()?;
+                        let y = cr.i32()?;
+                        let width = cr.u32()?;
+                        let height = cr.u32()?;
                         let center = if (flags & 1) != 0 {
                             Some((cr.i32()?, cr.i32()?, cr.u32()?, cr.u32()?))
                         } else {
@@ -1561,21 +1751,35 @@ fn decode_impl(
                         } else {
                             None
                         };
-                        slices.push(Slice {
-                            id: alloc_id(),
-                            name: slice_name,
-                            color: Rgba::new(0, 190, 255, 255),
-                            key: SliceKey {
-                                x: sx,
-                                y: sy,
-                                width: sw,
-                                height: sh,
+                        keys.push((
+                            frame,
+                            SliceKey {
+                                x,
+                                y,
+                                width,
+                                height,
                                 center,
                                 pivot,
                             },
-                            user_data: UserData::default(),
-                        });
-                        last = LastObject::Slice(slices.len() - 1);
+                        ));
+                    }
+                    let mut keys = keys.into_iter();
+                    match keys.next() {
+                        Some((key_frame, key)) => {
+                            slices.push(Slice {
+                                id: alloc_id(),
+                                name: slice_name,
+                                color: DEFAULT_SLICE_COLOR,
+                                key,
+                                key_frame,
+                                later_keys: keys.collect(),
+                                user_data: UserData::default(),
+                            });
+                            last = LastObject::Slice(slices.len() - 1);
+                        }
+                        None => warnings.push(format!(
+                            "Slice '{slice_name}' has no keys; dropped"
+                        )),
                     }
                 }
                 CHUNK_CEL_EXTRA => {
@@ -1619,6 +1823,8 @@ fn decode_impl(
                 CHUNK_EXTERNAL_FILES => {
                     let count = cr.u32()?;
                     let _ = cr.take(8)?;
+                    // Each entry takes at least 14 bytes.
+                    check_count(count as usize, cr.remaining(), 14, "external files")?;
                     for _ in 0..count {
                         let id = cr.u32()?;
                         let kind = cr.u8()?;
@@ -1700,7 +1906,7 @@ fn decode_impl(
         .collect();
     let mut sprite_user_data = UserData::default();
     for (target, data) in pending_user_data {
-        let ud = match read_user_data(&mut BinReader::new(data), &ext_names, warnings) {
+        let ud = match read_user_data(&mut BinReader::new(data), &ext_names, &mut budget, warnings) {
             Ok(ud) => ud,
             Err(e) => {
                 warnings.push(format!("Malformed user data chunk dropped: {e}"));
@@ -1719,19 +1925,20 @@ fn decode_impl(
                     cel.user_data = ud;
                 }
             }
+            // Aseprite takes tag and slice colors from their user data, and a user data chunk
+            // without a color means a fully transparent color. The color moves into the object so
+            // the stored user data stays canonical.
             UserDataTarget::Tag(i) => {
                 if let Some(t) = tags.get_mut(i) {
-                    if let Some(c) = ud.color {
-                        t.color = c;
-                    }
+                    let mut ud = ud;
+                    t.color = ud.color.take().unwrap_or(Rgba::TRANSPARENT);
                     t.user_data = ud;
                 }
             }
             UserDataTarget::Slice(i) => {
                 if let Some(s) = slices.get_mut(i) {
-                    if let Some(c) = ud.color {
-                        s.color = c;
-                    }
+                    let mut ud = ud;
+                    s.color = ud.color.take().unwrap_or(Rgba::TRANSPARENT);
                     s.user_data = ud;
                 }
             }
@@ -1763,9 +1970,6 @@ fn decode_impl(
             ts.tile_user_data.pop();
         }
     }
-    if palette_names_dropped > 0 {
-        warnings.push(format!("{palette_names_dropped} palette entry names dropped"));
-    }
 
     // Materialize empty image cels into blank CanvasBuffers for consistent layer structure
     for layer in &mut layers {
@@ -1781,7 +1985,12 @@ fn decode_impl(
     let palette = if palette_colors.is_empty() {
         Palette::default()
     } else {
-        Palette::from_colors(format!("{name} Palette"), palette_colors)
+        let mut p = Palette::from_colors(format!("{name} Palette"), palette_colors);
+        for (idx, entry_name) in palette_names {
+            // Indices come from the palette chunk loop, so they are in range.
+            p.set_entry_name(idx, Some(entry_name))?;
+        }
+        p
     };
     let grid = GridConfig {
         pixel_grid_visible: true,
@@ -1811,5 +2020,6 @@ fn decode_impl(
     doc.color_profile = color_profile;
     doc.external_files = external_files;
     doc.unknown_chunks = unknown_chunks;
+    doc.group_blend_valid = (header_flags & HEADER_FLAG_GROUP_BLEND) != 0;
     Ok(doc)
 }

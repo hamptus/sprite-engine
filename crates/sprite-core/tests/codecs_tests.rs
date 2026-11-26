@@ -82,6 +82,8 @@ fn aseprite_binary_full_feature_roundtrip_and_corrupt_rejection() {
             center: Some((2, 2, 8, 8)),
             pivot: Some((6, 11)),
         },
+        key_frame: 0,
+        later_keys: Vec::new(),
         user_data: Default::default(),
     });
 

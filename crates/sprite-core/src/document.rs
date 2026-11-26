@@ -163,6 +163,8 @@ pub struct FrameTag {
     pub direction: PlaybackDirection,
     pub color: Rgba,
     pub repeat: u16,
+    /// User data text and properties. The tag color lives in `color`; on `.aseprite` save it is
+    /// written as the user data color, so any color stored here is ignored.
     #[serde(default)]
     pub user_data: UserData,
 }
@@ -184,9 +186,39 @@ pub struct Slice {
     pub id: u32,
     pub name: String,
     pub color: Rgba,
+    /// The slice bounds from frame `key_frame` on.
     pub key: SliceKey,
+    /// Frame where `key` starts to apply (0 for most slices).
+    #[serde(default)]
+    pub key_frame: usize,
+    /// Later keyframes `(frame, key)`, sorted by frame. Each applies from its frame to the end of
+    /// the animation or the next keyframe. A key with zero width or height hides the slice.
+    #[serde(default)]
+    pub later_keys: Vec<(usize, SliceKey)>,
+    /// User data text and properties. The slice color lives in `color`; on `.aseprite` save it is
+    /// written as the user data color, so any color stored here is ignored.
     #[serde(default)]
     pub user_data: UserData,
+}
+
+impl Slice {
+    /// The key in effect at `frame`, or `None` before the first keyframe.
+    pub fn key_at(&self, frame: usize) -> Option<&SliceKey> {
+        if frame < self.key_frame {
+            return None;
+        }
+        self.later_keys
+            .iter()
+            .rev()
+            .find(|(f, _)| *f <= frame)
+            .map(|(_, k)| k)
+            .or(Some(&self.key))
+    }
+
+    /// Every key mutably, the first one included.
+    pub fn keys_mut(&mut self) -> impl Iterator<Item = &mut SliceKey> {
+        std::iter::once(&mut self.key).chain(self.later_keys.iter_mut().map(|(_, k)| k))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,6 +366,15 @@ pub struct Layer {
     /// Aseprite layer UUID, present when the file header has flag 4.
     #[serde(default)]
     pub uuid: Option<[u8; 16]>,
+    /// Aseprite layer flag 4: the layer cannot be moved.
+    #[serde(default)]
+    pub lock_movement: bool,
+    /// Aseprite layer flag 8: the layer is the sprite background.
+    #[serde(default)]
+    pub background: bool,
+    /// Aseprite layer flag 64: the layer is a reference layer.
+    #[serde(default)]
+    pub reference_layer: bool,
     #[serde(default)]
     pub user_data: UserData,
 }
@@ -361,6 +402,10 @@ pub struct Document {
     /// Sprite-level user data.
     #[serde(default)]
     pub user_data: UserData,
+    /// Aseprite header flag 2: group layers have a valid blend mode and opacity and are
+    /// composited separately.
+    #[serde(default)]
+    pub group_blend_valid: bool,
     #[serde(default)]
     pub color_profile: Option<ColorProfile>,
     #[serde(default)]
@@ -394,6 +439,9 @@ impl Document {
             cels: vec![Cel::with_image(initial_canvas)],
             reference: None,
             uuid: None,
+            lock_movement: false,
+            background: false,
+            reference_layer: false,
             user_data: UserData::default(),
         };
         let palette = match color_mode {
@@ -424,6 +472,7 @@ impl Document {
             color_profile: None,
             external_files: Vec::new(),
             unknown_chunks: Vec::new(),
+            group_blend_valid: false,
         })
     }
 
@@ -468,6 +517,9 @@ impl Document {
                 cels,
                 reference: None,
                 uuid: None,
+                lock_movement: false,
+                background: false,
+                reference_layer: false,
                 user_data: UserData::default(),
             });
         }
@@ -510,6 +562,7 @@ impl Document {
             color_profile: None,
             external_files: Vec::new(),
             unknown_chunks: Vec::new(),
+            group_blend_valid: false,
         };
         doc.validate()?;
         Ok(doc)
@@ -908,6 +961,9 @@ impl Document {
             cels,
             reference: None,
             uuid: None,
+            lock_movement: false,
+            background: false,
+            reference_layer: false,
             user_data: UserData::default(),
         });
         self.active_layer_id = id;
@@ -940,6 +996,9 @@ impl Document {
             cels: Vec::new(),
             reference: None,
             uuid: None,
+            lock_movement: false,
+            background: false,
+            reference_layer: false,
             user_data: UserData::default(),
         });
         Ok(id)
@@ -984,6 +1043,9 @@ impl Document {
             cels,
             reference: None,
             uuid: None,
+            lock_movement: false,
+            background: false,
+            reference_layer: false,
             user_data: UserData::default(),
         });
         self.active_layer_id = layer_id;
@@ -1010,6 +1072,9 @@ impl Document {
             cels: Vec::new(),
             reference: Some(reference),
             uuid: None,
+            lock_movement: false,
+            background: false,
+            reference_layer: false,
             user_data: UserData::default(),
         });
         Ok(id)
@@ -1206,6 +1271,9 @@ impl Document {
             cels,
             reference: None,
             uuid: None,
+            lock_movement: false,
+            background: false,
+            reference_layer: false,
             user_data: UserData::default(),
         }];
         self.active_layer_id = id;
@@ -1628,6 +1696,10 @@ impl Document {
         Ok(id)
     }
 
+    pub fn tag_mut(&mut self, tag_id: u32) -> Option<&mut FrameTag> {
+        self.tags.iter_mut().find(|t| t.id == tag_id)
+    }
+
     pub fn remove_frame_tag(&mut self, tag_id: u32) {
         self.tags.retain(|t| t.id != tag_id);
     }
@@ -1744,8 +1816,10 @@ impl Document {
             }
         }
         for s in &mut self.slices {
-            s.key.x = s.key.x.saturating_add(offset_x);
-            s.key.y = s.key.y.saturating_add(offset_y);
+            for key in s.keys_mut() {
+                key.x = key.x.saturating_add(offset_x);
+                key.y = key.y.saturating_add(offset_y);
+            }
         }
         self.width = new_width;
         self.height = new_height;
@@ -1783,10 +1857,12 @@ impl Document {
             }
         }
         for s in &mut self.slices {
-            s.key.x = ((s.key.x as f32) * sx).round() as i32;
-            s.key.y = ((s.key.y as f32) * sy).round() as i32;
-            s.key.width = (((s.key.width as f32) * sx).round() as u32).max(1);
-            s.key.height = (((s.key.height as f32) * sy).round() as u32).max(1);
+            for key in s.keys_mut() {
+                key.x = ((key.x as f32) * sx).round() as i32;
+                key.y = ((key.y as f32) * sy).round() as i32;
+                key.width = (((key.width as f32) * sx).round() as u32).max(1);
+                key.height = (((key.height as f32) * sy).round() as u32).max(1);
+            }
         }
         self.width = new_width;
         self.height = new_height;
