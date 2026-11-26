@@ -14,7 +14,9 @@
     "pretypecheck": "npm run build:wasm",
     "typecheck": "tsc --noEmit",
     "pretest": "npm run build:wasm",
-    "test": "vitest run"
+    "test": "vitest run",
+    "presmoke:local": "npm run build:wasm",
+    "smoke:local": "bash scripts/local-smoke.sh"
   },
   "dependencies": {
     "@cfworker/json-schema": "^4.1.6",

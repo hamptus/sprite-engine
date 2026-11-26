@@ -1,6 +1,6 @@
 # Agent Sprite Engine: Design
 
-Date: 2026-11-25. Status: draft for approval.
+Date: 2026-11-25. Status: approved and implemented (updated 2026-11-26 to match what was built; see "Settled after builder review").
 
 ## Intent
 
@@ -113,7 +113,7 @@ Aseprite is installed on the development Mac (`/Users/aaron/.local/bin/aseprite`
 
 ## Calls I made (correct any of these)
 
-- MCP over streamable HTTP, implemented with Cloudflare's Agents SDK (`McpAgent`) or the official MCP TypeScript SDK on Hono, whichever fits Durable Object routing more cleanly (builder's choice).
+- MCP over streamable HTTP, implemented with Cloudflare's Agents SDK (`McpAgent`) or the official MCP TypeScript SDK on Hono, whichever fits Durable Object routing more cleanly (builder's choice). Built with the official SDK's low-level `Server` and its web-standard streamable HTTP transport, stateless (no MCP sessions, JSON responses), inside the Hono Worker; sprite state lives in the per-sprite Durable Objects, so MCP needs no session state of its own.
 - Auth: Bearer API keys stored as Worker secrets; each key's sprites are isolated from other keys.
 - Size caps: width and height up to 1024 px, up to 512 frames, up to 256 layers, and a total cel pixel budget of 32 MB per sprite (see memory below). Errors explain the cap.
 - Retention: a sprite is deleted 30 days after its last use (Durable Object alarm). Export files in R2 expire after 7 days.
@@ -124,11 +124,14 @@ Aseprite is installed on the development Mac (`/Users/aaron/.local/bin/aseprite`
 ## Settled after builder review (my calls)
 
 - **Getting files in:** the HTTP API has `POST /v1/uploads` (raw bytes, max 25 MB) that stores the file in R2 and returns an `upload_id`. `import_file` takes either an `upload_id` or small inline base64 (up to 256 KB) for convenience. The Worker never fetches arbitrary URLs, which avoids SSRF.
-- **Memory:** the size cap is a byte budget: total cel pixel data up to 32 MB per sprite (RGBA bytes; at most 1024x1024 per frame). Cels are copy-on-write so clones copy no pixels, and blank cels hold no buffer. Undo history lives in Durable Object storage (see calls above); the in-memory `HistoryStack` remains only for local engine tests, with a 16 MB budget.
-- **Sprite sheets:** for strip, rows and columns layouts, our PNG pixels and JSON must match Aseprite exactly (JSON compared after parsing, so key order and whitespace don't count). For `packed`, we only check that output is valid: no overlaps, correct frame rectangles, and JSON that Aseprite-format importers accept. We don't copy Aseprite's packing algorithm.
+- **Memory:** the size cap is a byte budget: total cel pixel data up to 32 MB per sprite (RGBA bytes; at most 1024x1024 per frame). Cels are copy-on-write so clones copy no pixels, and blank cels hold no buffer. Undo history lives in Durable Object storage (see calls above), so no undo history is held in memory in production. The 16 MB `MAX_HISTORY_BYTES` budget applies only to the in-memory `HistoryStack` that remains for local engine tests; it does not limit production undo, which is capped at 100 steps per sprite with each step stored as rows of at most 2 MB in the sprite's SQLite storage.
+- **Sprite sheets:** for strip, rows and columns layouts, our PNG pixels and JSON must match Aseprite exactly (JSON compared after parsing, so key order and whitespace don't count). For `packed`, we only check that output is valid: no overlaps, correct frame rectangles, and JSON that Aseprite-format importers accept. We don't copy Aseprite's packing algorithm, so packed frame positions differ from Aseprite's.
+- **Accepted blend deviation:** Hue and Saturation blend modes can differ from Aseprite by 1 on one channel for rare inputs (2 and 37 of 65,536 random color pairs). Every other blend mode, every fixture, and every corpus file match exactly.
+- **GIF export budget:** the 64 MB export budget is checked with a conservative size estimate before encoding, so some GIFs that would compress well are refused with `limit_exceeded`.
+- **Other limits added while building:** uploads at most 25 MB, inline base64 imports at most 256 KB, uploads kept 1 day (R2 lifecycle rule), one export at most 64 MB across its files, and preview images at most 2048 px per side.
 - **What survives a round trip:** "full compatibility" means everything Aseprite stores: user data (text, color, properties maps) on the sprite, layers, cels, tags, slices and tilesets; color profile; tileset flags; external file references; cel extra data; and layer UUIDs. Chunks we don't recognize are kept as raw bytes and written back unchanged where the format allows. Anything dropped produces a warning in the import result. The document model gets pass-through storage for this.
 - **Key identity:** keys are configured as a JSON secret mapping a stable key id to a SHA-256 hash of the key value. Sprites belong to the key id, so rotating a key's value keeps its sprites. Durable Objects are named `<key_id>:<sprite_id>`, and `list_sprites` reads a per-key index kept in a small per-key Durable Object.
-- **Success test:** CI gate is a scripted MCP client that replays a fixed walk-cycle session and checks outputs. Before calling the project done, one manual run with a real model via Claude Code connected to the MCP server, reviewed by eye.
+- **Success test:** CI gate is a scripted MCP client that replays a fixed walk-cycle session and checks outputs (`scripts/walk-cycle.ts`, run by `npm test` and, against `wrangler dev --local`, by `npm run smoke:local`). Before calling the project done, one manual run with a real model via Claude Code connected to the MCP server, reviewed by eye. Recorded in `docs/superpowers/acceptance/2026-11-25-walk-cycle.md`.
 - **Deployment name:** the old `spritestudio` Worker was never deployed (checked on the Cloudflare account), so nothing is live to break. The new Worker is named `sprite-engine`.
 - **Local corpus:** `/Users/aaron/code/janelda/assets/aseprite` (read in place, not committed). It covers single-layer and multi-frame sprites but no tags, so the generated fixtures must cover tags, groups, blend modes, tilemaps and user data. Target Aseprite version for comparisons is the locally installed 1.3.x.
 
