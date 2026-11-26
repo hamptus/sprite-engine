@@ -3,7 +3,9 @@ use crate::{
     canvas::CanvasBuffer,
     color::Rgba,
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind},
-    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError,
+        MAX_CANVAS_DIM,
+    },
     palette::Palette,
     userdata::UserData,
 };
@@ -129,6 +131,12 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
 pub fn decode_gif(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {
     let mut opts = DecodeOptions::new();
     opts.set_color_output(ColorOutput::RGBA);
+    // The gif crate sizes each frame buffer from the frame descriptor, which the file controls.
+    // A frame of a valid sprite is at most MAX_CANVAS_DIM squared RGBA pixels.
+    let frame_limit = MAX_CANVAS_DIM as u64 * MAX_CANVAS_DIM as u64 * 4;
+    opts.set_memory_limit(gif::MemoryLimit::Bytes(
+        std::num::NonZeroU64::new(frame_limit).expect("non-zero frame limit"),
+    ));
     let mut decoder = opts
         .read_info(bytes)
         .map_err(|e| gif_err(format!("Invalid GIF header: {e}")))?;

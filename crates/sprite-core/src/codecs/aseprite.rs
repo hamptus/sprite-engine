@@ -75,16 +75,42 @@ fn zlib_compress(data: &[u8]) -> Result<Vec<u8>, SpriteError> {
         .map_err(|e| ase_err(format!("zlib finish failed: {e}")))
 }
 
-fn zlib_decompress(compressed: &[u8], max_bytes: u64) -> Result<Vec<u8>, SpriteError> {
-    let dec = ZlibDecoder::new(compressed);
-    let mut limited = dec.take(max_bytes + 1);
-    let mut out = Vec::new();
-    limited
-        .read_to_end(&mut out)
-        .map_err(|e| ase_err(format!("zlib decompress failed: {e}")))?;
-    if out.len() as u64 > max_bytes {
-        return Err(ase_err("Decompressed chunk exceeded 64 MiB safety cap"));
+/// What `zlib_decompress` does when a stream inflates past the expected size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExtraBytes {
+    /// The format fixes the size, so more data is a corrupt or malicious chunk.
+    Reject,
+    /// Only the first `expected` bytes are used (a tileset truncated to the tile cap).
+    Ignore,
+}
+
+/// Inflates a chunk whose inflated size the format fixes. The output buffer is allocated once at
+/// `expected + 1` bytes and never grows, so a zlib bomb costs at most that much memory. The caller
+/// validates `expected` against the sprite caps first. A shorter result is returned as is; the
+/// caller's own length checks report it.
+fn zlib_decompress(compressed: &[u8], expected: usize, extra: ExtraBytes) -> Result<Vec<u8>, SpriteError> {
+    if expected as u64 > MAX_DECOMPRESSED_BYTES {
+        return Err(ase_err(format!("Chunk expects {expected} inflated bytes, over the 64 MiB safety cap")));
     }
+    let mut dec = ZlibDecoder::new(compressed);
+    let mut out = vec![0u8; expected + 1];
+    let mut filled = 0usize;
+    while filled < out.len() {
+        let n = dec
+            .read(&mut out[filled..])
+            .map_err(|e| ase_err(format!("zlib decompress failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    if filled > expected {
+        if extra == ExtraBytes::Reject {
+            return Err(ase_err(format!("zlib stream inflates past its declared {expected} bytes")));
+        }
+        filled = expected;
+    }
+    out.truncate(filled);
     Ok(out)
 }
 
@@ -1229,6 +1255,11 @@ fn decode_impl(
     let grid_h = (r.u16()? as u32).max(1);
     let _ = r.take(84)?;
 
+    let bytes_per_pixel: usize = match color_depth {
+        32 => 4,
+        16 => 2,
+        _ => 1,
+    };
     let color_mode = match color_depth {
         16 => ColorMode::Grayscale,
         8 => ColorMode::Indexed {
@@ -1436,13 +1467,15 @@ fn decode_impl(
                     if (ts_flags & 2) != 0 && cr.remaining() >= 4 {
                         let comp_len = cr.u32()? as usize;
                         let comp_bytes = cr.take(comp_len)?;
-                        let raw = zlib_decompress(comp_bytes, MAX_DECOMPRESSED_BYTES)?;
                         let px_per_tile = (tw as usize)
                             .checked_mul(th as usize)
                             .ok_or_else(|| ase_err("Tileset dimensions overflow"))?;
                         let total_px = px_per_tile
                             .checked_mul(num_tiles)
                             .ok_or_else(|| ase_err("Tileset total pixel count overflow"))?;
+                        // Tiles past the tile cap are dropped, so their bytes may follow.
+                        let extra = if declared_tiles > num_tiles { ExtraBytes::Ignore } else { ExtraBytes::Reject };
+                        let raw = zlib_decompress(comp_bytes, total_px * bytes_per_pixel, extra)?;
                         let rgba_all = expand_pixels_to_rgba(
                             &raw,
                             total_px,
@@ -1666,14 +1699,14 @@ fn decode_impl(
                                 .saturating_sub(decoded_cel_bytes(&layer.cels[frame_idx].data))
                                 .saturating_add(image_cel_bytes);
                             check_cel_bytes(pixel_bytes)?;
-                            let raw_pixels = if cel_type == 2 {
-                                zlib_decompress(rem, MAX_DECOMPRESSED_BYTES)?
-                            } else {
-                                rem.to_vec()
-                            };
                             let px_count = (cw as usize)
                                 .checked_mul(ch as usize)
                                 .ok_or_else(|| ase_err("Cel dimensions overflow"))?;
+                            let raw_pixels = if cel_type == 2 {
+                                zlib_decompress(rem, px_count * bytes_per_pixel, ExtraBytes::Reject)?
+                            } else {
+                                rem.to_vec()
+                            };
                             let rgba = expand_pixels_to_rgba(
                                 &raw_pixels,
                                 px_count,
@@ -1718,11 +1751,16 @@ fn decode_impl(
                             let mask_diag = cr.u32()?;
                             let _ = cr.take(10)?;
                             let comp = cr.take(cr.remaining())?;
-                            let raw = zlib_decompress(comp, MAX_DECOMPRESSED_BYTES)?;
-                            let mut grid = TileGrid::new(cols, rows);
                             let total_cells = (cols as usize)
                                 .checked_mul(rows as usize)
                                 .ok_or_else(|| ase_err("Tilemap grid overflow"))?;
+                            let bytes_per_tile = match bits_per_tile {
+                                8 => 1,
+                                16 => 2,
+                                _ => 4,
+                            };
+                            let raw = zlib_decompress(comp, total_cells * bytes_per_tile, ExtraBytes::Reject)?;
+                            let mut grid = TileGrid::new(cols, rows);
                             let mut tr = BinReader::new(&raw);
                             for idx in 0..total_cells {
                                 let val = match bits_per_tile {

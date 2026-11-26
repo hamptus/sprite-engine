@@ -188,3 +188,90 @@ fn oversized_header_rejected() {
         }
     );
 }
+
+/// Builds a one-frame 32-bit `.aseprite` file with one image layer and one compressed image cel
+/// that declares `cel_w` x `cel_h` pixels but carries `zlib_payload` as its pixel data.
+fn ase_with_cel(cel_w: u16, cel_h: u16, zlib_payload: &[u8]) -> Vec<u8> {
+    fn chunk(kind: u16, data: &[u8]) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(&(data.len() as u32 + 6).to_le_bytes());
+        c.extend_from_slice(&kind.to_le_bytes());
+        c.extend_from_slice(data);
+        c
+    }
+    let mut layer = Vec::new();
+    layer.extend_from_slice(&3u16.to_le_bytes()); // visible + editable
+    layer.extend_from_slice(&[0u8; 10]); // type, child level, default w/h, blend
+    layer.push(255); // opacity
+    layer.extend_from_slice(&[0u8; 3]);
+    layer.extend_from_slice(&1u16.to_le_bytes());
+    layer.push(b'L');
+    let mut cel = Vec::new();
+    cel.extend_from_slice(&[0u8; 6]); // layer index, x, y
+    cel.push(255); // opacity
+    cel.extend_from_slice(&2u16.to_le_bytes()); // compressed image
+    cel.extend_from_slice(&[0u8; 7]); // z-index, reserved
+    cel.extend_from_slice(&cel_w.to_le_bytes());
+    cel.extend_from_slice(&cel_h.to_le_bytes());
+    cel.extend_from_slice(zlib_payload);
+    let chunks = [chunk(0x2004, &layer), chunk(0x2005, &cel)].concat();
+
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&(16 + chunks.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&0xF1FAu16.to_le_bytes());
+    frame.extend_from_slice(&2u16.to_le_bytes());
+    frame.extend_from_slice(&100u16.to_le_bytes());
+    frame.extend_from_slice(&[0u8; 2]);
+    frame.extend_from_slice(&2u32.to_le_bytes());
+    frame.extend_from_slice(&chunks);
+
+    let mut header = vec![0u8; 128];
+    header[0..4].copy_from_slice(&(128 + frame.len() as u32).to_le_bytes());
+    header[4..6].copy_from_slice(&0xA5E0u16.to_le_bytes());
+    header[6..8].copy_from_slice(&1u16.to_le_bytes());
+    header[8..10].copy_from_slice(&8u16.to_le_bytes());
+    header[10..12].copy_from_slice(&8u16.to_le_bytes());
+    header[12..14].copy_from_slice(&32u16.to_le_bytes());
+    header[14..18].copy_from_slice(&1u32.to_le_bytes());
+    header[18..20].copy_from_slice(&100u16.to_le_bytes());
+    header[34] = 1;
+    header[35] = 1;
+    [header, frame].concat()
+}
+
+fn zlib(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(data).unwrap();
+    enc.finish().unwrap()
+}
+
+#[test]
+fn cel_inflating_to_its_declared_size_decodes() {
+    let pixels: Vec<u8> = (0..2 * 2).flat_map(|i| [200, i as u8, 0, 255]).collect();
+    let doc = decode_aseprite("exact", &ase_with_cel(2, 2, &zlib(&pixels))).unwrap();
+    let layer = doc.layers()[0].id;
+    let buf = doc.cel_image_buffer(layer, 0).unwrap().unwrap();
+    assert_eq!(buf.get_pixel(1, 1).to_array(), [200, 3, 0, 255]);
+}
+
+#[test]
+fn cel_inflating_past_its_declared_size_is_rejected() {
+    // One extra byte past 2x2 RGBA.
+    let err = decode_aseprite("long", &ase_with_cel(2, 2, &zlib(&[7u8; 17]))).unwrap_err();
+    assert!(matches!(&err, SpriteError::CodecError { message, .. } if message.contains("inflates past")), "{err:?}");
+}
+
+#[test]
+fn small_cel_with_zlib_bomb_fails_fast() {
+    // 256 MiB of zeros compresses to about 256 KB. A 2x2 cel expects 16 bytes, so the decoder
+    // allocates 17 bytes and stops reading at the 17th instead of inflating the whole stream.
+    let bomb = zlib(&vec![0u8; 256 * 1024 * 1024]);
+    assert!(bomb.len() < 1024 * 1024);
+    let bytes = ase_with_cel(2, 2, &bomb);
+    let started = std::time::Instant::now();
+    let err = decode_aseprite("bomb", &bytes).unwrap_err();
+    assert!(matches!(&err, SpriteError::CodecError { message, .. } if message.contains("inflates past")), "{err:?}");
+    // Inflating all 256 MiB takes far longer than this even in a debug build.
+    assert!(started.elapsed() < std::time::Duration::from_millis(1000), "{:?}", started.elapsed());
+}

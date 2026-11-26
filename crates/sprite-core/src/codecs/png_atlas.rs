@@ -1,7 +1,9 @@
 use crate::{
     canvas::CanvasBuffer,
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind, PlaybackDirection},
-    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError,
+        MAX_BUFFER_DIM,
+    },
     palette::Palette,
     userdata::UserData,
     blend::BlendMode,
@@ -49,7 +51,10 @@ fn decode_png_canvas_checked(
     bytes: &[u8],
     check: fn(u32, u32) -> Result<(), SpriteError>,
 ) -> Result<CanvasBuffer, SpriteError> {
-    let mut decoder = png::Decoder::new(bytes);
+    // Bound the png crate's own allocations (image data plus text and ICC chunks) to one
+    // largest-buffer image, instead of its 64 MiB default.
+    let limit = MAX_BUFFER_DIM as usize * MAX_BUFFER_DIM as usize * 4;
+    let mut decoder = png::Decoder::new_with_limits(bytes, png::Limits { bytes: limit });
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
