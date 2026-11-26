@@ -13,6 +13,7 @@ export default defineConfig({
         bindings: {
           API_KEYS: JSON.stringify({ key_a: sha256('sk_test_key_a'), key_b: sha256('sk_test_key_b') }),
           FILE_URL_SECRET: 'test-file-url-secret-not-for-production',
+          LOCAL_DEV: '1',
         },
       },
     }),

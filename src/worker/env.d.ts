@@ -5,6 +5,8 @@ interface WorkerSecrets {
   API_KEYS: string;
   /** Secret for signing file download URLs (HMAC-SHA256). */
   FILE_URL_SECRET: string;
+  /** `"1"` only in local development (`.dev.vars`) and tests. It lets the public dev key from `.dev.vars.example` work. Never set it in production. */
+  LOCAL_DEV?: string;
 }
 
 interface Env extends WorkerSecrets {}

@@ -1,8 +1,9 @@
-// The JSON HTTP API under `/v1`. Routes are thin: they read the body (with size limits enforced while streaming), call the shared service layer, and map `EngineError` codes to HTTP statuses. Every route needs an API key except `GET /v1/files/:token`, whose signed token is the credential.
+// The JSON HTTP API under `/v1`. Routes are thin: they read the body (with size limits enforced while streaming), call the shared service layer, and map `EngineError` codes to HTTP statuses. Every route needs an API key except `GET /v1/files/:token`, whose signed token is the credential. The key is checked by the default-deny middleware in `app.ts`; this app also refuses any keyed route that reaches it without a key id.
 
 import { Hono, type Context } from 'hono';
-import { apiKeyAuth, type AuthVariables } from './auth';
-import { EngineError, parseEngineError, type EngineErrorCode } from './engine';
+import type { AuthVariables } from './auth';
+import { EngineError, type EngineErrorCode } from './engine';
+import { publicError } from './errors';
 import { bytesToBase64 } from './encoding';
 import { MAX_UPLOAD_BYTES, putUpload, safeFileName, uploadTooLarge, verifyFileToken } from './files';
 import * as service from './service';
@@ -39,9 +40,8 @@ export function createV1(): Hono<AppEnv> {
   const v1 = new Hono<AppEnv>();
 
   v1.onError((err, c) => {
-    const e = parseEngineError(err);
-    if (e.code === 'internal') // The route pattern, not the path: a file path holds a download token.
-      console.error(JSON.stringify({ event: 'request_failed', route: c.req.routePath, message: e.message }));
+    // The route pattern, not the path, goes in the log: a file path holds a download token.
+    const e = publicError(err, c.req.routePath);
     return c.json(e.toJSON(), statusFor(e.code));
   });
   v1.notFound((c) => c.json(new EngineError('not_found', `No route ${c.req.method} ${c.req.path}.`).toJSON(), 404));
@@ -66,11 +66,11 @@ export function createV1(): Hono<AppEnv> {
     });
   });
 
-  // Everything else needs an API key. The paths are listed so the file route above stays public.
-  const auth = apiKeyAuth();
-  v1.use('/sprites', auth);
-  v1.use('/sprites/*', auth);
-  v1.use('/uploads', auth);
+  // Everything else needs the key id set by the authentication middleware in `app.ts`.
+  v1.use('*', async (c, next) => {
+    if (!c.var.keyId) return c.json(new EngineError('unauthorized', 'Missing API key. Send it as "Authorization: Bearer <token>".').toJSON(), 401, { 'www-authenticate': 'Bearer' });
+    await next();
+  });
 
   v1.post('/uploads', async (c) => {
     const bytes = await readBody(c.req.raw, MAX_UPLOAD_BYTES, uploadTooLarge);

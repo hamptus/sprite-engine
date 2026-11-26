@@ -93,7 +93,7 @@ export async function signFileUrl(env: Pick<Env, 'FILE_URL_SECRET'>, path: strin
  */
 export async function verifyFileToken(env: Pick<Env, 'FILE_URL_SECRET'>, token: string, now = Date.now()): Promise<FileToken | undefined> {
   const parts = token.split('.');
-  if (parts.length !== 3 || !/^\d{1,12}$/.test(parts[1])) return undefined;
+  if (parts.length !== 3 || !/^[1-9]\d{0,11}$/.test(parts[1])) return undefined;
   const pathBytes = base64UrlDecode(parts[0]);
   const signature = base64UrlDecode(parts[2]);
   if (!pathBytes || !signature || signature.byteLength !== 32) return undefined;

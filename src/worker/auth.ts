@@ -11,6 +11,12 @@ export interface AuthVariables {
 
 /** Key ids are used in Durable Object names and R2 paths, so they are kept to a safe alphabet. */
 export const KEY_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+/**
+ * SHA-256 of the public local development token `sk_dev_local_only_not_a_secret` documented in `.dev.vars.example`. A key with this hash is refused unless `LOCAL_DEV` is `"1"`, so a copied example config can never open a deployed Worker.
+ */
+export const DEV_KEY_HASH = '6d42405be5fe2cf52660e9d8b718487af6874685ebea3c4d9500b8b693553030';
+const DEV_KEY_BYTES = hexToBytes(DEV_KEY_HASH);
+
 /** Longer tokens are refused before hashing. */
 const MAX_TOKEN_LENGTH = 512;
 
@@ -51,14 +57,24 @@ export async function hashToken(token: string): Promise<Uint8Array> {
 }
 
 /**
- * Returns the key id whose hash matches `token`, or undefined. Every configured key is compared in constant time and the loop never stops early, so timing does not reveal which entry matched.
+ * Returns the key id whose hash matches `token`, or undefined. Every configured key is compared in constant time and the loop never stops early, so timing does not reveal which entry matched. The documented dev key (`DEV_KEY_HASH`) only matches when `LOCAL_DEV` is `"1"`.
  */
-export async function resolveKeyId(env: Pick<Env, 'API_KEYS'>, token: string): Promise<string | undefined> {
+export async function resolveKeyId(env: Pick<Env, 'API_KEYS' | 'LOCAL_DEV'>, token: string): Promise<string | undefined> {
   const keys = parseApiKeys(env.API_KEYS);
   const digest = await hashToken(token);
+  const allowDevKey = env.LOCAL_DEV === '1';
   let found: string | undefined;
+  let refusedDevKey = false;
   for (const key of keys) {
-    if (crypto.subtle.timingSafeEqual(digest, key.hash) && found === undefined) found = key.id;
+    const matches = crypto.subtle.timingSafeEqual(digest, key.hash);
+    if (matches && !allowDevKey && crypto.subtle.timingSafeEqual(key.hash, DEV_KEY_BYTES)) {
+      refusedDevKey = true;
+    } else if (matches && found === undefined) {
+      found = key.id;
+    }
+  }
+  if (refusedDevKey) {
+    console.error(JSON.stringify({ event: 'dev_key_refused', message: 'The public local dev token was used but LOCAL_DEV is not "1". Remove its hash from API_KEYS.' }));
   }
   return found;
 }

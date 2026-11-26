@@ -50,7 +50,7 @@ npm run deploy
 
 ## Sprite Engine API
 
-The Worker also serves a headless sprite engine for agents: a JSON HTTP API under `/v1` (and, in a later task, MCP) over one shared service layer (`src/worker/service.ts`). Each sprite lives in its own `SpriteSession` Durable Object; uploads and exports live in R2 (binding `FILES`).
+The Worker also serves a headless sprite engine for agents: an MCP server at `/mcp` and a JSON HTTP API under `/v1`, both over one shared service layer (`src/worker/service.ts`). Each sprite lives in its own `SpriteSession` Durable Object; uploads and exports live in R2 (binding `FILES`).
 
 ### Local development
 
@@ -65,7 +65,17 @@ curl -X POST http://127.0.0.1:8787/v1/sprites \
   -d '{"width":32,"height":32}'
 ```
 
-`.dev.vars` is gitignored. The dev token in `.dev.vars.example` is public and must never be configured in production.
+`.dev.vars` is gitignored. The dev token in `.dev.vars.example` is public: the Worker refuses it unless `LOCAL_DEV` is `"1"` (set only in `.dev.vars` and the test config), so it can never open a deployed Worker. `FILE_URL_SECRET` must be at least 32 characters, or the Worker answers every request with 500.
+
+### MCP
+
+`POST /mcp` is a stateless streamable HTTP MCP server named `sprite-engine` (JSON responses, no sessions; `GET` and `DELETE` are 405). It needs the same bearer token. Tools: `create_sprite`, `import_file`, `apply_ops`, `render_preview`, `read_sprite`, `undo`, `redo`, `export`, `list_sprites`, `delete_sprite`. Previews come back as `image/png` content, and engine errors as tool results with `isError: true` whose text is the error JSON. Add the local server to Claude Code with:
+
+```bash
+claude mcp add --transport http sprite-engine http://localhost:8787/mcp --header "Authorization: Bearer sk_dev_local_only_not_a_secret"
+```
+
+`node scripts/walk-cycle.ts http://localhost:8787 sk_dev_local_only_not_a_secret` runs a scripted session (build a walk cycle, preview it, export and download it) against a running server.
 
 ### API keys
 
@@ -79,7 +89,7 @@ It prints the token (give it to the caller, shown once) and the hash (put it in 
 
 ### HTTP routes
 
-All routes need the bearer token except `GET /api/health` and `GET /v1/files/:token`.
+Every route under `/v1` and `/mcp` needs the bearer token (default deny) except `GET /v1/files/:token`; `GET /api/health` is public too.
 
 | Route | Body | Response |
 | --- | --- | --- |
@@ -97,7 +107,7 @@ All routes need the bearer token except `GET /api/health` and `GET /v1/files/:to
 
 Request types are defined in `schema/engine.schema.json`. Inline `data_base64` imports may be at most 256 KB decoded; larger files go through `POST /v1/uploads`. To replace an existing sprite's palette from a `.gpl`, `.pal`, or `.hex` file, import with `spec.format` set to `palette_gpl`, `palette_pal`, or `palette_hex` and give its `sprite_id`. Download URLs are signed (HMAC-SHA256) and expire 7 days after the export.
 
-Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `invalid_input`, 404 `sprite_not_found`, `upload_not_found`, or `not_found`, 413 `limit_exceeded`, 401 `unauthorized`, 403 `forbidden` (bad or expired download link), 500 `internal`, and 400 for other engine errors.
+Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `invalid_input`, 404 `sprite_not_found`, `upload_not_found`, or `not_found`, 413 `limit_exceeded`, 401 `unauthorized`, 403 `forbidden` (bad or expired download link), 500 `internal` (a generic message with an `error_id`; the detail is only logged), and 400 for other engine errors.
 
 ### Deploy
 

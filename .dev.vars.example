@@ -6,5 +6,8 @@
 # Make real keys with: npx tsx scripts/new-api-key.ts <key_id>
 API_KEYS='{"dev":"6d42405be5fe2cf52660e9d8b718487af6874685ebea3c4d9500b8b693553030"}'
 
-# Signs file download URLs (HMAC-SHA256). Any long random string; production uses its own.
+# Lets the public dev token above work. It is refused whenever LOCAL_DEV is not "1", so never set this in production.
+LOCAL_DEV='1'
+
+# Signs file download URLs (HMAC-SHA256). At least 32 characters (the Worker refuses requests otherwise); production uses its own long random string.
 FILE_URL_SECRET='local-dev-file-url-secret-change-me-in-production'
