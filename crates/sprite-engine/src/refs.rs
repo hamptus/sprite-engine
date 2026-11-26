@@ -1,0 +1,207 @@
+//! References from operations to layers, frames, colors, and other document objects.
+
+use crate::error::{EngineError, ErrorCode};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use sprite_core::{
+    color::Rgba,
+    document::{Document, LayerId},
+};
+
+/// A layer, by numeric id or by exact name. A name must match exactly one layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum LayerRef {
+    /// Layer id, as listed in the sprite summary.
+    Id(u32),
+    /// Exact layer name (case sensitive).
+    Name(String),
+}
+
+/// A color: a hex string (`"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"`) or `"transparent"`, or a
+/// palette entry as `{ "index": n }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ColorRef {
+    /// `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"`, or `"transparent"`.
+    Hex(String),
+    /// A palette entry.
+    Index {
+        /// Palette index, starting at 0.
+        index: u8,
+    },
+}
+
+/// One cel: a layer and a frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    /// Layer id or exact name.
+    pub layer: LayerRef,
+    /// Frame index, starting at 0. Defaults to 0.
+    #[serde(default)]
+    pub frame: usize,
+}
+
+/// A set of frames: one index, a list of indexes, an inclusive range `{ "from", "to" }`, the
+/// frames of a tag `{ "tag": "walk" }`, or `"all"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum FrameSel {
+    /// One frame index.
+    One(usize),
+    /// Several frame indexes.
+    List(Vec<usize>),
+    /// Inclusive range of frame indexes.
+    Range {
+        /// First frame.
+        from: usize,
+        /// Last frame (inclusive).
+        to: usize,
+    },
+    /// Every frame of the named tag.
+    Tag {
+        /// Tag name.
+        tag: String,
+    },
+    /// The keyword `"all"`.
+    All(String),
+}
+
+/// The `{ id, name }` listing of every layer, attached to failed layer references.
+fn layer_listing(doc: &Document) -> serde_json::Value {
+    let layers: Vec<serde_json::Value> = doc
+        .layers()
+        .iter()
+        .map(|l| serde_json::json!({ "id": l.id, "name": l.name }))
+        .collect();
+    serde_json::json!({ "layers": layers })
+}
+
+/// Resolves a layer reference. On failure the error lists every layer in `details.layers`.
+pub fn resolve_layer(doc: &Document, r: &LayerRef) -> Result<LayerId, EngineError> {
+    match r {
+        LayerRef::Id(id) => match doc.layer(*id) {
+            Some(l) => Ok(l.id),
+            None => Err(EngineError::new(ErrorCode::LayerNotFound, format!("No layer has id {id}"))
+                .with_details(layer_listing(doc))),
+        },
+        LayerRef::Name(name) => {
+            let matches: Vec<LayerId> = doc.layers().iter().filter(|l| &l.name == name).map(|l| l.id).collect();
+            match matches.as_slice() {
+                [id] => Ok(*id),
+                [] => Err(EngineError::new(ErrorCode::LayerNotFound, format!("No layer is named '{name}'"))
+                    .with_details(layer_listing(doc))),
+                many => Err(EngineError::new(
+                    ErrorCode::LayerAmbiguous,
+                    format!("{} layers are named '{name}'; reference one by id", many.len()),
+                )
+                .with_details(layer_listing(doc))),
+            }
+        }
+    }
+}
+
+/// Parses a hex color or `"transparent"` without going through any slicing that could split a
+/// multi-byte character.
+pub fn parse_hex_color(text: &str) -> Result<Rgba, EngineError> {
+    let bad = || {
+        EngineError::invalid(format!(
+            "Invalid color '{text}': use \"#rgb\", \"#rrggbb\", \"#rrggbbaa\", \"transparent\", or {{ \"index\": n }}"
+        ))
+    };
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("transparent") {
+        return Ok(Rgba::TRANSPARENT);
+    }
+    let digits = trimmed.strip_prefix('#').ok_or_else(bad)?;
+    let nibbles: Vec<u8> = digits
+        .chars()
+        .map(|c| c.to_digit(16).map(|d| d as u8))
+        .collect::<Option<Vec<u8>>>()
+        .ok_or_else(bad)?;
+    let byte = |i: usize| nibbles[i] * 16 + nibbles[i + 1];
+    match nibbles.len() {
+        3 => Ok(Rgba::new(nibbles[0] * 17, nibbles[1] * 17, nibbles[2] * 17, 255)),
+        6 => Ok(Rgba::new(byte(0), byte(2), byte(4), 255)),
+        8 => Ok(Rgba::new(byte(0), byte(2), byte(4), byte(6))),
+        _ => Err(bad()),
+    }
+}
+
+/// Resolves a color to RGBA. Palette indexes read the document palette; hex colors are returned as
+/// given (drawing code maps them to the color mode).
+pub fn resolve_color(doc: &Document, c: &ColorRef) -> Result<Rgba, EngineError> {
+    match c {
+        ColorRef::Hex(text) => parse_hex_color(text),
+        ColorRef::Index { index } => doc.palette.get(*index as usize).ok_or_else(|| {
+            EngineError::invalid(format!(
+                "Palette index {index} is out of range (palette has {} colors)",
+                doc.palette.len()
+            ))
+        }),
+    }
+}
+
+fn check_frame(doc: &Document, frame: usize) -> Result<usize, EngineError> {
+    let total = doc.frame_count();
+    if frame >= total {
+        return Err(EngineError::new(
+            ErrorCode::FrameOutOfRange,
+            format!("Frame {frame} is out of range (sprite has {total} frames, 0..={})", total - 1),
+        )
+        .with_details(serde_json::json!({ "frame": frame, "frames": total })));
+    }
+    Ok(frame)
+}
+
+/// Checks that a single frame index exists.
+pub fn resolve_frame(doc: &Document, frame: usize) -> Result<usize, EngineError> {
+    check_frame(doc, frame)
+}
+
+/// Resolves a frame selection to sorted, de-duplicated, in-range frame indexes (never empty).
+pub fn resolve_frames(doc: &Document, sel: &FrameSel) -> Result<Vec<usize>, EngineError> {
+    let mut frames = match sel {
+        FrameSel::One(f) => vec![check_frame(doc, *f)?],
+        FrameSel::List(list) => list.iter().map(|f| check_frame(doc, *f)).collect::<Result<Vec<_>, _>>()?,
+        FrameSel::Range { from, to } => {
+            if from > to {
+                return Err(EngineError::invalid(format!("Frame range {from}..={to} is reversed")));
+            }
+            check_frame(doc, *to)?;
+            (*from..=*to).collect()
+        }
+        FrameSel::Tag { tag } => {
+            let t = find_tag(doc, tag)?;
+            check_frame(doc, t.to)?;
+            (t.from..=t.to).collect()
+        }
+        FrameSel::All(word) if word == "all" => (0..doc.frame_count()).collect(),
+        FrameSel::All(word) => {
+            return Err(EngineError::invalid(format!(
+                "Unknown frame selection '{word}': use an index, a list, {{ \"from\", \"to\" }}, {{ \"tag\" }}, or \"all\""
+            )))
+        }
+    };
+    frames.sort_unstable();
+    frames.dedup();
+    if frames.is_empty() {
+        return Err(EngineError::invalid("Frame selection is empty"));
+    }
+    Ok(frames)
+}
+
+/// Finds the one tag with this name.
+pub fn find_tag<'a>(doc: &'a Document, name: &str) -> Result<&'a sprite_core::document::FrameTag, EngineError> {
+    let matches: Vec<_> = doc.tags().iter().filter(|t| t.name == name).collect();
+    match matches.as_slice() {
+        [tag] => Ok(tag),
+        [] => {
+            let names: Vec<&str> = doc.tags().iter().map(|t| t.name.as_str()).collect();
+            Err(EngineError::new(ErrorCode::TagNotFound, format!("No tag is named '{name}'"))
+                .with_details(serde_json::json!({ "tags": names })))
+        }
+        many => Err(EngineError::invalid(format!("{} tags are named '{name}'", many.len()))),
+    }
+}

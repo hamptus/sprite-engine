@@ -1,0 +1,4 @@
+{
+  "description": "Create a 32x32 RGBA sprite with the PICO-8 palette and a dark background.",
+  "create": { "width": 32, "height": 32, "color_mode": "rgba", "palette": "pico-8", "background": "#1d2b53", "name": "hero" }
+}

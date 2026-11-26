@@ -1,0 +1,29 @@
+{
+  "description": "Set up layers, frames, cels, and tags for a four-frame walk cycle.",
+  "ops": [
+    { "op": "rename_layer", "layer": "Layer 1", "name": "body" },
+    { "op": "add_layer", "name": "character", "kind": "group" },
+    { "op": "move_layer", "layer": "body", "parent": "character", "index": 0 },
+    { "op": "add_layer", "name": "head", "parent": "character" },
+    { "op": "add_layer", "name": "tiles", "kind": { "tilemap": { "tile_width": 8, "tile_height": 8 } }, "index": 0 },
+    { "op": "set_layer", "layer": "head", "opacity": 200, "blend_mode": "normal", "visible": true, "locked": false },
+    { "op": "add_frame", "duration_ms": 120 },
+    { "op": "add_frame", "after": 1, "copy": true },
+    { "op": "add_frame" },
+    { "op": "set_frame_duration", "frames": { "from": 0, "to": 3 }, "duration_ms": 100 },
+    { "op": "link_cels", "layer": "body", "frames": [0, 1] },
+    { "op": "unlink_cel", "target": { "layer": "body", "frame": 1 } },
+    { "op": "set_cel", "target": { "layer": "head", "frame": 2 }, "x": 1, "y": -1, "opacity": 255, "z_index": 0 },
+    { "op": "clear_cel", "target": { "layer": "head", "frame": 3 } },
+    { "op": "add_tag", "name": "walk", "from": 0, "to": 3, "direction": "ping_pong", "repeat": 0, "color": "#ff004d" },
+    { "op": "set_user_data", "object": { "kind": "layer", "layer": "head" }, "text": "face", "color": "#29adff", "properties": { "eyes": 2 } },
+    { "op": "set_user_data", "object": { "kind": "sprite" }, "text": "made by an agent" },
+    { "op": "duplicate_layer", "layer": "head" },
+    { "op": "rename_layer", "layer": "head Copy", "name": "hat" },
+    { "op": "merge_down", "layer": "hat" },
+    { "op": "add_tag", "name": "spare", "from": 3, "to": 3 },
+    { "op": "remove_tag", "name": "spare" },
+    { "op": "delete_frame", "frames": [3] },
+    { "op": "delete_layer", "layer": "tiles" }
+  ]
+}

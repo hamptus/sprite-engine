@@ -1681,10 +1681,24 @@ impl Document {
         Ok(())
     }
 
+    /// Appends an empty frame and returns its index.
     pub fn add_frame(&mut self, duration_ms: u16) -> Result<usize, SpriteError> {
+        self.insert_frame(self.frames.len(), duration_ms)
+    }
+
+    /// Inserts an empty frame at index `at` (`0..=frame_count`) and returns `at`. Frames from `at`
+    /// on move up one, along with linked cel sources, tags that start or end at or after `at`,
+    /// slice keys, and preserved unknown chunks. On continuous layers the new cel links to the cel
+    /// before it.
+    pub fn insert_frame(&mut self, at: usize, duration_ms: u16) -> Result<usize, SpriteError> {
         let duration_ms = duration_ms.max(1);
-        let insert_idx = self.frames.len();
-        check_frames(insert_idx + 1)?;
+        if at > self.frames.len() {
+            return Err(SpriteError::FrameOutOfRange {
+                frame: at,
+                total: self.frames.len(),
+            });
+        }
+        check_frames(self.frames.len() + 1)?;
         // New image cels start empty; only tilemap layers add a grid per frame.
         let new_grid_bytes: u64 = self
             .layers
@@ -1695,7 +1709,7 @@ impl Document {
             })
             .sum();
         self.check_added_pixel_bytes(new_grid_bytes)?;
-        self.frames.push(Frame { duration_ms });
+        self.frames.insert(at, Frame { duration_ms });
 
         let tileset_dims: Vec<(u32, u32, u32)> = self
             .tilesets
@@ -1704,24 +1718,25 @@ impl Document {
             .collect();
 
         for layer in &mut self.layers {
-            match layer.kind {
-                LayerKind::Image => {
-                    if layer.continuous && insert_idx > 0 {
-                        let src = match layer.cels[insert_idx - 1].data {
-                            CelData::Linked { source_frame } => source_frame,
-                            _ => insert_idx - 1,
-                        };
-                        layer.cels.push(Cel {
-                            opacity: 255,
-                            z_index: 0,
-                            x: 0,
-                            y: 0,
-                            data: CelData::Linked { source_frame: src },
-                            extra: None,
-                            user_data: UserData::default(),
-                        });
-                    } else {
-                        layer.cels.push(Cel::empty());
+            if !matches!(layer.kind, LayerKind::Image | LayerKind::Tilemap { .. }) {
+                continue;
+            }
+            for cel in &mut layer.cels {
+                if let CelData::Linked { source_frame } = &mut cel.data {
+                    if *source_frame >= at {
+                        *source_frame += 1;
+                    }
+                }
+            }
+            let new_cel = match layer.kind {
+                LayerKind::Image if layer.continuous && at > 0 => {
+                    let src = match layer.cels[at - 1].data {
+                        CelData::Linked { source_frame } => source_frame,
+                        _ => at - 1,
+                    };
+                    Cel {
+                        data: CelData::Linked { source_frame: src },
+                        ..Cel::empty()
                     }
                 }
                 LayerKind::Tilemap { tileset_id } => {
@@ -1730,16 +1745,37 @@ impl Document {
                         .find(|(id, _, _)| *id == tileset_id)
                         .map(|(_, w, h)| (*w, *h))
                         .unwrap_or((16, 16));
-                    layer.cels.push(Cel::with_tilemap(TileGrid::new(
-                        self.width.div_ceil(tw),
-                        self.height.div_ceil(th),
-                    )));
+                    Cel::with_tilemap(TileGrid::new(self.width.div_ceil(tw), self.height.div_ceil(th)))
                 }
-                LayerKind::Group | LayerKind::Reference => {}
+                _ => Cel::empty(),
+            };
+            layer.cels.insert(at, new_cel);
+        }
+
+        for tag in &mut self.tags {
+            if tag.from >= at {
+                tag.from += 1;
+            }
+            if tag.to >= at {
+                tag.to += 1;
             }
         }
-        self.active_frame = insert_idx;
-        Ok(insert_idx)
+        // A key set before `at` keeps applying to the new frame.
+        for s in &mut self.slices {
+            s.retime_keys(|f| Some(if f >= at { f + 1 } else { f }));
+        }
+        self.shift_unknown_chunks_for_insert(at);
+        self.active_frame = at;
+        Ok(at)
+    }
+
+    /// Moves preserved unknown chunks of frames `at` and later up one frame.
+    fn shift_unknown_chunks_for_insert(&mut self, at: usize) {
+        for chunk in &mut self.unknown_chunks {
+            if chunk.frame >= at {
+                chunk.frame += 1;
+            }
+        }
     }
 
     pub fn duplicate_frame(&mut self, source_frame: usize) -> Result<usize, SpriteError> {
@@ -1813,6 +1849,7 @@ impl Document {
         for s in &mut self.slices {
             s.retime_keys(|f| Some(if f >= insert_at { f + 1 } else { f }));
         }
+        self.shift_unknown_chunks_for_insert(insert_at);
         self.active_frame = insert_at;
         Ok(insert_at)
     }
@@ -1891,6 +1928,15 @@ impl Document {
                 _ if f >= new_len => None,
                 _ => Some(f),
             })
+        });
+        // Chunks preserved from the deleted frame go with it.
+        self.unknown_chunks.retain_mut(|chunk| match chunk.frame.cmp(&frame) {
+            std::cmp::Ordering::Equal => false,
+            std::cmp::Ordering::Greater => {
+                chunk.frame -= 1;
+                true
+            }
+            std::cmp::Ordering::Less => true,
         });
         if self.active_frame >= self.frames.len() {
             self.active_frame = max_frame;
