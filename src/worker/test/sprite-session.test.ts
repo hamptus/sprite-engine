@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import { evictDurableObject, runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it, vi } from 'vitest';
-import { EngineError, parseEngineError } from '../engine';
+import { EngineError, WasmSession, parseEngineError } from '../engine';
 import type { KeyIndex } from '../key-index';
 import { CHUNK_BYTES, INDEX_TOUCH_MS, INLINE_RECORD_BYTES, type Op, type SpriteSession } from '../sprite-session';
 
@@ -539,6 +539,55 @@ describe('SpriteSession', () => {
     expect(out.result.summary.palette_size).toBe(3);
     expect((await stub.history()).labels).toEqual(['import palette']);
     expect((await stub.undo()).undone).toBe(true);
+  });
+
+  it('imported_nan_float_property_is_zeroed_and_survives_eviction', async () => {
+    // An .aseprite file whose float property is NaN. JSON has no NaN, so before decode replaced it
+    // the stored project held null there and the sprite failed to load after eviction.
+    const source = newSprite();
+    await source.stub.create(source.keyId, source.spriteId, { width: 4, height: 4 });
+    await source.stub.apply([{ op: 'set_user_data', object: { kind: 'sprite' }, properties: { ratio: 1.5 } }]);
+    const [file] = await source.stub.exportFiles({ format: 'aseprite' });
+    const bytes = new Uint8Array(await (await env.FILES.get(file!.path))!.arrayBuffer());
+    const view = new DataView(bytes.buffer);
+    let at = -1;
+    for (let i = 0; i + 8 <= bytes.length; i++) {
+      if (view.getFloat64(i, true) === 1.5) {
+        at = i;
+        break;
+      }
+    }
+    expect(at).toBeGreaterThan(0);
+    view.setFloat64(at, Number.NaN, true);
+
+    const { keyId, spriteId, stub } = newSprite();
+    const imported = await stub.importFile(keyId, spriteId, bytes, { filename: 'nan.aseprite' });
+    expect(imported.warnings).toEqual(['1 float user data property was NaN or infinite and set to 0']);
+    await evictDurableObject(stub);
+    expect((await stub.summary()).width).toBe(4);
+    await stub.apply([addLayer('after')]);
+    expect((await stub.summary()).layers.map((l) => l.name)).toContain('after');
+  });
+
+  it('create_refuses_a_sprite_whose_saved_form_does_not_load', async () => {
+    // Stands in for any document the engine can save but not load back: nothing may be stored.
+    const load = WasmSession.load;
+    WasmSession.load = () => {
+      throw JSON.stringify({ code: 'decode_failed', message: 'Codec error (spritestudio): Invalid project JSON: invalid type: null, expected f64' });
+    };
+    const { keyId, spriteId, stub } = newSprite('key_unloadable');
+    let err: EngineError;
+    try {
+      err = await rejection(stub.create(keyId, spriteId, { width: 4, height: 4 }));
+    } finally {
+      WasmSession.load = load;
+    }
+    expect(err.code).toBe('decode_failed');
+    expect(err.message).toContain('does not load again');
+    expect((await rejection(stub.summary())).code).toBe('sprite_not_found');
+    expect(await keyIndex(keyId).list()).toEqual([]);
+    // The id stays free: a later create with a working engine succeeds.
+    expect((await stub.create(keyId, spriteId, { width: 4, height: 4 })).width).toBe(4);
   });
 
   it('apply_with_bad_preview_keeps_the_edit_and_reports_the_preview_error', async () => {

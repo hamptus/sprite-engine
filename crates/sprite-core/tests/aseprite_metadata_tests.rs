@@ -1114,3 +1114,33 @@ fn decoded_slice_keys_are_sorted_and_in_range() {
         "{warnings:?}"
     );
 }
+
+#[test]
+fn non_finite_float_properties_become_zero_with_a_warning() {
+    let mut doc = two_frame_doc();
+    let nested: PropertyMap = [("deep".to_string(), PropertyValue::Double(f64::NEG_INFINITY))].into_iter().collect();
+    doc.user_data = ud(
+        "floats",
+        Rgba::new(1, 2, 3, 255),
+        &[
+            ("nan", PropertyValue::Float(f32::NAN)),
+            ("inf", PropertyValue::Double(f64::INFINITY)),
+            ("fine", PropertyValue::Float(1.5)),
+            ("map", PropertyValue::Map(nested)),
+        ],
+    );
+    let bytes = encode_aseprite(&doc).expect("encode");
+    let (decoded, warnings) = decode_aseprite_with_warnings("floats", &bytes).expect("decode");
+    assert_eq!(warnings, vec!["3 float user data properties were NaN or infinite and set to 0".to_string()]);
+    let props = &decoded.user_data.properties[0].1;
+    assert!(matches!(props["nan"], PropertyValue::Float(v) if v == 0.0));
+    assert!(matches!(props["inf"], PropertyValue::Double(v) if v == 0.0));
+    assert!(matches!(props["fine"], PropertyValue::Float(v) if v == 1.5));
+    let PropertyValue::Map(map) = &props["map"] else { panic!("map property") };
+    assert!(matches!(map["deep"], PropertyValue::Double(v) if v == 0.0));
+
+    // The decoded sprite saves to a project that loads again.
+    let saved = project::save_project_bytes(&decoded).expect("save");
+    let loaded = project::load_project_bytes(&saved).expect("load");
+    assert_eq!(loaded.user_data.properties, decoded.user_data.properties);
+}

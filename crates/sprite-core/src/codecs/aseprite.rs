@@ -287,6 +287,8 @@ const MAX_USER_DATA_BYTES: usize = 16 * 1024 * 1024;
 struct PropertyBudget {
     elements_left: usize,
     bytes_left: usize,
+    /// Float and double properties that were NaN or infinite and were replaced with 0.
+    non_finite: usize,
 }
 
 impl PropertyBudget {
@@ -294,6 +296,7 @@ impl PropertyBudget {
         Self {
             elements_left: MAX_PROPERTY_ELEMENTS,
             bytes_left: MAX_USER_DATA_BYTES,
+            non_finite: 0,
         }
     }
 
@@ -305,6 +308,16 @@ impl PropertyBudget {
             ))
         })?;
         Ok(())
+    }
+
+    /// `value`, or 0 (counted in `non_finite`) when it is NaN or infinite.
+    fn finite(&mut self, value: f64) -> f64 {
+        if value.is_finite() {
+            value
+        } else {
+            self.non_finite += 1;
+            0.0
+        }
     }
 
     fn charge_element(&mut self) -> Result<(), SpriteError> {
@@ -347,6 +360,7 @@ fn read_user_data(
     warnings: &mut Warnings,
 ) -> Result<UserData, SpriteError> {
     budget.charge_bytes(r.remaining())?;
+    let non_finite_before = budget.non_finite;
     let flags = r.u32()?;
     let mut ud = UserData::default();
     if flags & UD_HAS_TEXT != 0 {
@@ -380,6 +394,13 @@ fn read_user_data(
                 ));
             }
         }
+    }
+    let replaced = budget.non_finite - non_finite_before;
+    if replaced > 0 {
+        warnings.push(format!(
+            "{replaced} float user data propert{} NaN or infinite and set to 0",
+            if replaced == 1 { "y was" } else { "ies were" }
+        ));
     }
     Ok(ud)
 }
@@ -423,8 +444,9 @@ fn read_property_value(
         0x0008 => PropertyValue::Int64(r.u64()? as i64),
         0x0009 => PropertyValue::Uint64(r.u64()?),
         0x000A => PropertyValue::Fixed(r.i32()?),
-        0x000B => PropertyValue::Float(f32::from_bits(r.u32()?)),
-        0x000C => PropertyValue::Double(f64::from_bits(r.u64()?)),
+        // NaN and infinity have no JSON form, so a project holding them could not be loaded again.
+        0x000B => PropertyValue::Float(budget.finite(f32::from_bits(r.u32()?) as f64) as f32),
+        0x000C => PropertyValue::Double(budget.finite(f64::from_bits(r.u64()?))),
         0x000D => PropertyValue::String(r.string()?),
         0x000E => PropertyValue::Point {
             x: r.i32()?,

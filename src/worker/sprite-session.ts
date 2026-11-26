@@ -350,16 +350,33 @@ export class SpriteSession extends DurableObject<Env> {
     throw new EngineError('invalid_input', 'A sprite with this id already exists');
   }
 
-  /** Stores a new sprite's first document. Synchronous, like every state write. */
+  /**
+   * Stores a new sprite's first document. Synchronous, like every state write. The engine session
+   * is freed and the saved bytes are loaded back to become the live session, so a sprite whose saved
+   * form would not load (and so would be lost on the next eviction) is refused with `decode_failed`
+   * and never stored. Only one copy of the document is in engine memory at a time.
+   */
   private start(keyId: string, spriteId: string, name: string, session: WasmSession): SpriteSummary {
     let summary: SpriteSummary;
     let chunks: Uint8Array[];
     try {
       summary = this.summaryOf(session);
       chunks = this.engine(() => session.save_chunks());
+    } finally {
+      try {
+        session.free();
+      } catch (e) {
+        console.error(JSON.stringify({ event: 'session_free_failed', message: String(e) }));
+      }
+    }
+    let loaded: WasmSession;
+    try {
+      loaded = this.engine(() => WasmSession.load(joinBytes(chunks)));
     } catch (e) {
-      session.free();
-      throw e;
+      const err = parseEngineError(e);
+      if (err.code === 'internal') throw err;
+      console.error(JSON.stringify({ event: 'saved_sprite_unloadable', sprite_id: spriteId, error: err.toJSON() }));
+      throw new EngineError('decode_failed', `The sprite could not be stored: its saved form does not load again (${err.message}). Nothing was created.`);
     }
     const now = Date.now();
     try {
@@ -375,10 +392,10 @@ export class SpriteSession extends DurableObject<Env> {
         this.writeDoc(chunks);
       });
     } catch (e) {
-      session.free();
+      loaded.free();
       throw parseEngineError(e);
     }
-    this.replaceSession(session);
+    this.replaceSession(loaded);
     return summary;
   }
 
@@ -699,15 +716,19 @@ export class SpriteSession extends DurableObject<Env> {
   }
 
   private readBlobRows(cursor: SqlStorageCursor<{ data: ArrayBuffer }>): Uint8Array {
-    const parts = cursor.toArray().map((row) => new Uint8Array(row.data));
-    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-    let at = 0;
-    for (const p of parts) {
-      out.set(p, at);
-      at += p.length;
-    }
-    return out;
+    return joinBytes(cursor.toArray().map((row) => new Uint8Array(row.data)));
   }
+}
+
+/** Concatenates byte arrays. */
+function joinBytes(parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
 }
 
 /**
