@@ -14,7 +14,7 @@ export const MAX_JSON_BYTES = 8 * 1024 * 1024;
 type AppEnv = { Bindings: Env; Variables: AuthVariables };
 
 /** HTTP status for an error code. Engine errors not listed here are 400. */
-export function statusFor(code: EngineErrorCode): 400 | 401 | 403 | 404 | 413 | 422 | 500 {
+export function statusFor(code: EngineErrorCode): 400 | 401 | 403 | 404 | 411 | 413 | 422 | 500 {
   switch (code) {
     case 'invalid_input':
       return 422;
@@ -28,6 +28,8 @@ export function statusFor(code: EngineErrorCode): 400 | 401 | 403 | 404 | 413 | 
       return 401;
     case 'forbidden':
       return 403;
+    case 'length_required':
+      return 411;
     case 'internal':
       return 500;
     default:
@@ -72,10 +74,15 @@ export function createV1(): Hono<AppEnv> {
     await next();
   });
 
+  // Streamed straight into R2, so the declared length is required: it sets the R2 object size and lets an oversized file be refused before any of it is read.
   v1.post('/uploads', async (c) => {
-    const bytes = await readBody(c.req.raw, MAX_UPLOAD_BYTES, uploadTooLarge);
-    const uploadId = await service.call(() => putUpload(c.env, c.var.keyId, bytes));
-    return c.json({ upload_id: uploadId, size: bytes.byteLength }, 201);
+    const length = declaredLength(c.req.raw);
+    if (length === undefined) {
+      throw new EngineError('length_required', `Uploads need a Content-Length header giving the file size in bytes (at most ${MAX_UPLOAD_BYTES}).`, undefined, { max_bytes: MAX_UPLOAD_BYTES });
+    }
+    if (length > MAX_UPLOAD_BYTES) throw uploadTooLarge();
+    const uploadId = await service.call(() => putUpload(c.env, c.var.keyId, c.req.raw.body, length));
+    return c.json({ upload_id: uploadId, size: length }, 201);
   });
 
   v1.post('/sprites', async (c) => c.json(await service.createSprite(c.env, c.var.keyId, await readJson(c)), 201));
@@ -119,6 +126,13 @@ export function createV1(): Hono<AppEnv> {
   });
 
   return v1;
+}
+
+/** The request's `Content-Length` as a whole number of bytes, or undefined when it is missing or malformed. */
+function declaredLength(req: Request): number | undefined {
+  const header = req.headers.get('content-length');
+  if (header === null || !/^\d{1,16}$/.test(header.trim())) return undefined;
+  return Number(header.trim());
 }
 
 /** Reads a JSON body of at most `MAX_JSON_BYTES`. An empty body is `{}`. */

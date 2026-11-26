@@ -30,6 +30,7 @@ export const ERROR_CODES = [
   'not_found',
   'unauthorized',
   'forbidden',
+  'length_required',
 ] as const;
 
 export type EngineErrorCode = (typeof ERROR_CODES)[number];

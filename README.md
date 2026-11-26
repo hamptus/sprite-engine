@@ -80,7 +80,7 @@ Every route under `/v1` and `/mcp` needs the bearer token (default deny), except
 | `POST /v1/sprites/:id/preview` | `PreviewOptions` | `image/png`, with `X-Image-Width`, `X-Image-Height`, `X-Image-Scale`, `X-Image-Frames` |
 | `POST /v1/sprites/:id/read` | `ReadRequest` | `ReadResult` |
 | `POST /v1/sprites/:id/export` | `ExportOptions` | `{ files: [{ name, mime, size, url, expires_at }] }` |
-| `POST /v1/uploads` | raw file bytes | 201 `{ upload_id, size }` |
+| `POST /v1/uploads` | raw file bytes, with `Content-Length` (streamed into R2; 411 without it) | 201 `{ upload_id, size }` |
 | `POST /v1/sprites/import` | `{ upload_id \| data_base64, spec?: ImportSpec, sprite_id? }` | 201 `{ sprite_id, summary, warnings }` |
 | `GET /v1/files/:token` | | the file, as an attachment |
 

@@ -1,6 +1,7 @@
 import { env, exports } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import engineSchema from '../../../schema/engine.schema.json';
+import { createApp } from '../app';
 import { signFileUrl } from '../files';
 import { CreateSpecSchema, ExportOptionsSchema, ImportSpecSchema, PreviewOptionsSchema, ReadRequestSchema } from '../schema';
 import { BASE, TOKEN_A, authed } from './keys';
@@ -265,6 +266,60 @@ describe('HTTP API', () => {
     const res = await fetchWorker('/v1/uploads', authed(TOKEN_A, { body: new Uint8Array(25 * 1024 * 1024 + 1) }));
     expect(res.status).toBe(413);
     expect(await res.json()).toMatchObject({ code: 'limit_exceeded' });
+    // Refused from the declared length alone, before any of the body is read.
+    let pulled = 0;
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        controller.enqueue(new Uint8Array(1024));
+      },
+    });
+    const declared = await createApp().fetch(
+      new Request(`${BASE}/v1/uploads`, { ...authed(TOKEN_A, { headers: { 'content-length': String(25 * 1024 * 1024 + 1) } }), method: 'POST', body: endless, duplex: 'half' } as RequestInit),
+      env,
+      { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext,
+    );
+    expect(declared.status).toBe(413);
+    expect(pulled).toBeLessThanOrEqual(1);
+  });
+
+  it('upload_streams_into_r2_and_needs_a_length', async () => {
+    const bytes = new Uint8Array(3 * 1024 * 1024).map((_, i) => (i * 7) & 0xff);
+    const res = await fetchWorker('/v1/uploads', authed(TOKEN_A, { body: bytes }));
+    expect(res.status).toBe(201);
+    const { upload_id, size } = (await res.json()) as { upload_id: string; size: number };
+    expect(size).toBe(bytes.byteLength);
+    const stored = await env.FILES.get(`uploads/key_a/${upload_id}`);
+    expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(bytes);
+
+    // No Content-Length (a chunked body): 411.
+    const ctx = { waitUntil() {}, passThroughOnException() {}, props: {} } as unknown as ExecutionContext;
+    const chunked = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.close();
+      },
+    });
+    const missing = await createApp().fetch(new Request(`${BASE}/v1/uploads`, { ...authed(TOKEN_A), method: 'POST', body: chunked, duplex: 'half' } as RequestInit), env, ctx);
+    expect(missing.status).toBe(411);
+    expect(await missing.json()).toMatchObject({ code: 'length_required' });
+
+    // A body shorter than its declared length is refused and nothing is kept.
+    const before = (await env.FILES.list({ prefix: 'uploads/key_a/' })).objects.length;
+    const short = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2, 3]));
+        controller.close();
+      },
+    });
+    const mismatch = await createApp().fetch(
+      new Request(`${BASE}/v1/uploads`, { ...authed(TOKEN_A, { headers: { 'content-length': '10' } }), method: 'POST', body: short, duplex: 'half' } as RequestInit),
+      env,
+      ctx,
+    );
+    expect(mismatch.status).toBe(422);
+    expect(await mismatch.json()).toMatchObject({ code: 'invalid_input' });
+    expect((await env.FILES.list({ prefix: 'uploads/key_a/' })).objects.length).toBe(before);
   });
 
   it('invalid_op_422_with_op_index', async () => {

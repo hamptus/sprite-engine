@@ -33,12 +33,47 @@ export interface FileToken {
   expiresAt: Date;
 }
 
-/** Stores an upload and returns its id. Over `MAX_UPLOAD_BYTES` fails with `limit_exceeded`. */
-export async function putUpload(env: Pick<Env, 'FILES'>, keyId: string, bytes: Uint8Array): Promise<string> {
-  if (bytes.byteLength > MAX_UPLOAD_BYTES) throw uploadTooLarge();
+/**
+ * Streams an upload of exactly `length` bytes (its declared `Content-Length`) into R2 and returns its id, so the file is never buffered in the Worker. Over `MAX_UPLOAD_BYTES` fails with `limit_exceeded` before reading anything; a body that is shorter or longer than `length` fails with `invalid_input` and stores nothing.
+ */
+export async function putUpload(env: Pick<Env, 'FILES'>, keyId: string, body: ReadableStream<Uint8Array> | null, length: number): Promise<string> {
+  if (length > MAX_UPLOAD_BYTES) throw uploadTooLarge();
   const uploadId = randomId('upl_');
-  await env.FILES.put(uploadPath(keyId, uploadId), bytes, { customMetadata: { key_id: keyId } });
-  return uploadId;
+  const path = uploadPath(keyId, uploadId);
+  const options = { customMetadata: { key_id: keyId } };
+  if (!body || length === 0) {
+    if (length !== 0) throw lengthMismatch();
+    await env.FILES.put(path, new Uint8Array(0), options);
+    return uploadId;
+  }
+  // R2 needs a stream of known length; FixedLengthStream also fails the write if the body runs long or short.
+  const { readable, writable } = new FixedLengthStream(length);
+  let received = 0;
+  let bodyEnded = false;
+  const counter = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      received += chunk.byteLength;
+      controller.enqueue(chunk);
+    },
+    flush() {
+      bodyEnded = true;
+    },
+  });
+  const abort = new AbortController();
+  const put = env.FILES.put(path, readable, options);
+  // If R2 gives up first, stop reading the body instead of waiting on a stream nobody reads.
+  put.catch(() => abort.abort());
+  const [stored, piped] = await Promise.allSettled([put, body.pipeThrough(counter).pipeTo(writable, { signal: abort.signal })]);
+  if (stored.status === 'fulfilled' && piped.status === 'fulfilled') return uploadId;
+  if (received > length || (bodyEnded && received !== length)) {
+    await env.FILES.delete(path).catch(() => {});
+    throw lengthMismatch();
+  }
+  throw stored.status === 'rejected' ? stored.reason : (piped as PromiseRejectedResult).reason;
+}
+
+function lengthMismatch(): EngineError {
+  return new EngineError('invalid_input', 'The upload body did not match its Content-Length header. Send the file bytes exactly as declared.');
 }
 
 /** Reads one of this key's uploads. Another key's upload, an unknown id, or an expired one gives `upload_not_found`. */

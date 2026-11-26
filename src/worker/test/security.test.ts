@@ -111,7 +111,8 @@ describe('security', () => {
     });
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
-      const res = await fetchWith({ FILES: throwingFiles }, '/v1/uploads', authed(TOKEN_A, { body: new Uint8Array([1, 2, 3]) }));
+      // A Request built in process carries no Content-Length unless given one; real HTTP uploads send it.
+      const res = await fetchWith({ FILES: throwingFiles }, '/v1/uploads', authed(TOKEN_A, { body: new Uint8Array([1, 2, 3]), headers: { 'content-length': '3' } }));
       expect(res.status).toBe(500);
       const text = await res.text();
       expect(text).not.toContain('exploded');
