@@ -299,8 +299,8 @@
           "description": "Brush diameter in pixels, 1..=64. Defaults to 1.",
           "default": 1,
           "type": "integer",
-          "maximum": 255.0,
-          "minimum": 0.0
+          "maximum": 64.0,
+          "minimum": 1.0
         }
       },
       "additionalProperties": false
@@ -362,7 +362,8 @@
       "anyOf": [
         {
           "description": "`\"#rgb\"`, `\"#rrggbb\"`, `\"#rrggbbaa\"`, or `\"transparent\"`.",
-          "type": "string"
+          "type": "string",
+          "pattern": "^\\s*(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|[Tt][Rr][Aa][Nn][Ss][Pp][Aa][Rr][Ee][Nn][Tt])\\s*$"
         },
         {
           "description": "A palette entry. In indexed mode a palette given with an opaque first color gets a transparent entry in front of it, so its colors start at index 1 (see `transparent_index` in the sprite summary).",
@@ -441,7 +442,8 @@
         "height": {
           "description": "Height in pixels, 1..=1024.",
           "type": "integer",
-          "minimum": 0.0
+          "maximum": 1024.0,
+          "minimum": 1.0
         },
         "name": {
           "description": "Sprite name, at most 256 characters. Defaults to `\"Sprite\"`.",
@@ -464,7 +466,8 @@
         "width": {
           "description": "Width in pixels, 1..=1024.",
           "type": "integer",
-          "minimum": 0.0
+          "maximum": 1024.0,
+          "minimum": 1.0
         }
       },
       "additionalProperties": false
@@ -869,8 +872,8 @@
           "description": "Nearest-neighbor scale, 1..=16 (default 1). Output images may be at most 2048 px per side. For `svg` only the width and height attributes change. Must be 1 for `aseprite`.",
           "default": 1,
           "type": "integer",
-          "maximum": 255.0,
-          "minimum": 0.0
+          "maximum": 16.0,
+          "minimum": 1.0
         },
         "sheet": {
           "description": "Sprite sheet settings. Only for `sheet`; defaults apply when left out.",
@@ -1057,12 +1060,14 @@
                 "frame_height": {
                   "description": "Height of one frame in pixels, 1..=1024.",
                   "type": "integer",
-                  "minimum": 0.0
+                  "maximum": 1024.0,
+                  "minimum": 1.0
                 },
                 "frame_width": {
                   "description": "Width of one frame in pixels, 1..=1024.",
                   "type": "integer",
-                  "minimum": 0.0
+                  "maximum": 1024.0,
+                  "minimum": 1.0
                 },
                 "max_frames": {
                   "description": "Most frames to create, in reading order (at most 512). Defaults to all of them; a sheet with more than 512 frames fails unless this limits it.",
@@ -1232,12 +1237,14 @@
                 "tile_height": {
                   "description": "Tile height in pixels (1..=1024).",
                   "type": "integer",
-                  "minimum": 0.0
+                  "maximum": 1024.0,
+                  "minimum": 1.0
                 },
                 "tile_width": {
                   "description": "Tile width in pixels (1..=1024).",
                   "type": "integer",
-                  "minimum": 0.0
+                  "maximum": 1024.0,
+                  "minimum": 1.0
                 }
               }
             }
@@ -1746,7 +1753,7 @@
                 "null"
               ],
               "maximum": 65535.0,
-              "minimum": 0.0
+              "minimum": 1.0
             },
             "op": {
               "type": "string",
@@ -1791,7 +1798,7 @@
               "description": "Duration in milliseconds, 1..=65535.",
               "type": "integer",
               "maximum": 65535.0,
-              "minimum": 0.0
+              "minimum": 1.0
             },
             "frames": {
               "description": "Frames to change: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`.",
@@ -3620,7 +3627,8 @@
             "height": {
               "description": "New height, 1..=1024.",
               "type": "integer",
-              "minimum": 0.0
+              "maximum": 1024.0,
+              "minimum": 1.0
             },
             "op": {
               "type": "string",
@@ -3631,7 +3639,8 @@
             "width": {
               "description": "New width, 1..=1024.",
               "type": "integer",
-              "minimum": 0.0
+              "maximum": 1024.0,
+              "minimum": 1.0
             }
           },
           "additionalProperties": false
@@ -3648,7 +3657,8 @@
             "height": {
               "description": "New height, 1..=1024.",
               "type": "integer",
-              "minimum": 0.0
+              "maximum": 1024.0,
+              "minimum": 1.0
             },
             "op": {
               "type": "string",
@@ -3659,7 +3669,8 @@
             "width": {
               "description": "New width, 1..=1024.",
               "type": "integer",
-              "minimum": 0.0
+              "maximum": 1024.0,
+              "minimum": 1.0
             }
           },
           "additionalProperties": false
@@ -4073,8 +4084,8 @@
             "integer",
             "null"
           ],
-          "maximum": 255.0,
-          "minimum": 0.0
+          "maximum": 16.0,
+          "minimum": 1.0
         }
       },
       "additionalProperties": false

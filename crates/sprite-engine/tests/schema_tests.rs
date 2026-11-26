@@ -307,6 +307,17 @@ fn walk_cycle_example_is_a_real_walk_cycle() {
             assert_ne!(frames[a], frames[b], "frames {a} and {b} are identical");
         }
     }
+    // The feet stay on the same row in every frame, so the character walks instead of hopping.
+    let lowest_row = |f: usize| {
+        let req = parse_input::<ReadRequest>(
+            &serde_json::json!({ "include": ["pixels"], "pixels": { "target": { "layer": "hero", "frame": f } } }).to_string(),
+        )
+        .unwrap();
+        let rows = s.read(&req).unwrap().pixels.unwrap().rows.unwrap();
+        rows.iter().rposition(|r| r.chars().any(|c| c != '.')).unwrap()
+    };
+    let feet: Vec<usize> = (0..4).map(lowest_row).collect();
+    assert_eq!(feet, vec![26; 4], "feet rows per frame");
 }
 
 fn invalid(result: Result<impl std::fmt::Debug, sprite_engine::EngineError>) -> sprite_engine::EngineError {
@@ -347,6 +358,48 @@ fn parse_ops_explains_untagged_values_with_their_path() {
     // `null` in an optional field is valid, so only the real mistake is named.
     let err = invalid(parse_ops(r#"[{ "op": "move_layer", "layer": true, "parent": null, "index": 0 }]"#));
     assert!(err.message.contains("invalid value at layer:"), "{}", err.message);
+}
+
+#[test]
+fn parse_ops_names_the_field_of_plain_type_errors() {
+    let grid = r##"[{ "op": "pixels_grid", "target": { "layer": 1 }, "x": "5", "y": 0, "rows": ["#"], "legend": { "#": "#000000" } }]"##;
+    let err = invalid(parse_ops(grid));
+    assert_eq!(err.op_index, Some(0));
+    assert!(err.message.contains("invalid value at x:"), "{}", err.message);
+    assert!(err.message.contains("expected i32"), "{}", err.message);
+
+    let err = invalid(parse_ops(r##"[{ "op": "add_frame" }, { "op": "line", "target": { "layer": 1, "frame": "0" }, "from": [0, 0], "to": [1, 1], "color": "#000000" }]"##));
+    assert_eq!(err.op_index, Some(1));
+    assert!(err.message.contains("invalid value at target.frame:"), "{}", err.message);
+
+    let err = invalid(parse_ops(r#"[{ "op": "set_layer", "layer": 1, "opacity": 300 }]"#));
+    assert!(err.message.contains("invalid value at opacity:"), "{}", err.message);
+
+    let err = invalid(parse_ops(r##"[{ "op": "polygon", "target": { "layer": 1 }, "points": [[0, 0], [1, true]], "color": "#000000" }]"##));
+    assert!(err.message.contains("invalid value at points[1][1]:"), "{}", err.message);
+
+    let err = invalid(parse_ops(r#"[{ "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": "4", "h": 4 } } }]"#));
+    assert!(err.message.contains("invalid value at shape.rect.w:"), "{}", err.message);
+}
+
+#[test]
+fn schema_carries_documented_ranges_and_color_pattern() {
+    let mut v = Validator::new();
+    let ok = |v: &mut Validator, def: &str, x: Value| v.check(def, &x).is_ok();
+    assert!(!ok(&mut v, "Op", serde_json::json!({ "op": "set_frame_duration", "frames": 0, "duration_ms": 0 })));
+    assert!(ok(&mut v, "Op", serde_json::json!({ "op": "set_frame_duration", "frames": 0, "duration_ms": 65535 })));
+    assert!(!ok(&mut v, "CreateSpec", serde_json::json!({ "width": 0, "height": 8 })));
+    assert!(!ok(&mut v, "CreateSpec", serde_json::json!({ "width": 1025, "height": 8 })));
+    assert!(ok(&mut v, "CreateSpec", serde_json::json!({ "width": 1024, "height": 1 })));
+    assert!(!ok(&mut v, "BrushSpec", serde_json::json!({ "size": 65 })));
+    assert!(!ok(&mut v, "ExportOptions", serde_json::json!({ "format": "png", "scale": 17 })));
+    assert!(!ok(&mut v, "PreviewOptions", serde_json::json!({ "scale": 0 })));
+    for good in ["#abc", "#A1B2C3", "#a1b2c3d4", "transparent", "Transparent"] {
+        assert!(ok(&mut v, "ColorRef", Value::from(good)), "{good}");
+    }
+    for bad in ["red", "#12", "#gggggg", "abc", "#1234567"] {
+        assert!(!ok(&mut v, "ColorRef", Value::from(bad)), "{bad}");
+    }
 }
 
 #[test]

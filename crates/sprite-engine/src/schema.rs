@@ -218,6 +218,116 @@ fn find_bad_values(schema: &Value, value: &Value, type_name: &str, path: &str, d
     }
 }
 
+/// Resolves a `$ref` to its definition, or returns the schema itself.
+fn resolve_ref(schema: &Value) -> &Value {
+    match schema.get("$ref").and_then(Value::as_str) {
+        Some(r) => cached_schema()["definitions"]
+            .get(r.trim_start_matches("#/definitions/"))
+            .unwrap_or(&Value::Null),
+        None => schema,
+    }
+}
+
+/// Whether `value` has a JSON type (and, for numbers, a range) that `schema` allows at its own
+/// level, without looking inside objects or arrays.
+fn shape_ok(schema: &Value, value: &Value, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    let schema = resolve_ref(schema);
+    for list in ["anyOf", "oneOf"] {
+        if let Some(alts) = schema.get(list).and_then(Value::as_array) {
+            if !alts.iter().any(|a| shape_ok(a, value, depth + 1)) {
+                return false;
+            }
+        }
+    }
+    if let Some(all) = schema.get("allOf").and_then(Value::as_array) {
+        if !all.iter().all(|a| shape_ok(a, value, depth + 1)) {
+            return false;
+        }
+    }
+    let type_matches = |t: &str| match t {
+        "null" => value.is_null(),
+        "boolean" => value.is_boolean(),
+        "string" => value.is_string(),
+        "array" => value.is_array(),
+        "object" => value.is_object(),
+        "number" => value.is_number(),
+        "integer" => value.is_i64() || value.is_u64(),
+        _ => true,
+    };
+    let typed = match schema.get("type") {
+        Some(Value::String(t)) => type_matches(t),
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).any(type_matches),
+        _ => true,
+    };
+    if !typed {
+        return false;
+    }
+    if let Some(n) = value.as_f64() {
+        if schema.get("minimum").and_then(Value::as_f64).is_some_and(|m| n < m)
+            || schema.get("maximum").and_then(Value::as_f64).is_some_and(|m| n > m)
+        {
+            return false;
+        }
+    }
+    if let (Some(allowed), false) = (schema.get("enum").and_then(Value::as_array), value.is_null()) {
+        if !allowed.contains(value) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Walks `value` alongside `schema`, collecting the paths of values whose JSON type or range the
+/// schema does not allow (such as a string where a number belongs). Used to name the field in
+/// plain serde errors inside operations.
+fn find_mismatches(schema: &Value, value: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 32 || out.len() >= 8 {
+        return;
+    }
+    if !shape_ok(schema, value, 0) {
+        if !path.is_empty() && !out.iter().any(|p| p == path) {
+            out.push(path.to_owned());
+        }
+        return;
+    }
+    let schema = resolve_ref(schema);
+    for list in ["allOf", "anyOf", "oneOf"] {
+        for sub in schema.get(list).and_then(Value::as_array).into_iter().flatten() {
+            // Only look inside alternatives this value could be.
+            if list == "allOf" || shape_ok(sub, value, 0) {
+                find_mismatches(sub, value, path, depth + 1, out);
+            }
+        }
+    }
+    let join = |key: &str| if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
+    if let Value::Object(fields) = value {
+        let props = schema.get("properties").and_then(Value::as_object);
+        for (key, field) in fields {
+            let sub = props
+                .and_then(|p| p.get(key))
+                .or_else(|| schema.get("additionalProperties").filter(|s| s.is_object()));
+            if let Some(sub) = sub {
+                find_mismatches(sub, field, &join(key), depth + 1, out);
+            }
+        }
+    }
+    if let (Value::Array(items), Some(item_schema)) = (value, schema.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            let sub = match item_schema {
+                Value::Array(tuple) => match tuple.get(i) {
+                    Some(s) => s,
+                    None => continue,
+                },
+                s => s,
+            };
+            find_mismatches(sub, item, &format!("{path}[{i}]"), depth + 1, out);
+        }
+    }
+}
+
 /// The schema of the operation named `name`, from the `Op` definition.
 fn op_variant_schema(name: &str) -> Option<&'static Value> {
     cached_schema()["definitions"]["Op"]["oneOf"]
@@ -272,7 +382,15 @@ fn op_error(index: usize, item: &Value, raw: &str) -> EngineError {
             many => format!("{label}: invalid values at {}: {forms}", many.join(", ")),
         }
     } else {
-        format!("{label}: {raw}")
+        let mut paths = Vec::new();
+        if let Some(schema) = name.and_then(op_variant_schema) {
+            find_mismatches(schema, item, "", 0, &mut paths);
+        }
+        match paths.as_slice() {
+            [] => format!("{label}: {raw}"),
+            [one] => format!("{label}: invalid value at {one}: {raw}"),
+            many => format!("{label}: invalid values at {}: {raw}", many.join(", ")),
+        }
     };
     EngineError::invalid(message).at_op(index)
 }

@@ -26,8 +26,10 @@ pub enum LayerKindSpec {
     /// A grid of tiles drawn from a new tileset.
     Tilemap {
         /// Tile width in pixels (1..=1024).
+        #[schemars(range(min = 1, max = 1024))]
         tile_width: u32,
         /// Tile height in pixels (1..=1024).
+        #[schemars(range(min = 1, max = 1024))]
         tile_height: u32,
     },
 }
@@ -216,6 +218,7 @@ fn default_true() -> bool {
 pub struct BrushSpec {
     /// Brush diameter in pixels, 1..=64. Defaults to 1.
     #[serde(default = "default_brush_size")]
+    #[schemars(range(min = 1, max = 64))]
     pub size: u8,
     /// `"square"` (default) or `"circle"`.
     #[serde(default)]
@@ -598,6 +601,7 @@ pub enum Op {
         after: Option<usize>,
         /// Frame duration in milliseconds. Defaults to the duration of frame `after`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 1, max = 65535))]
         duration_ms: Option<u16>,
         /// Copy the cels of frame `after` (shared until edited) instead of adding empty cels.
         /// A copied frame inside or at the end of a tag extends the tag; an empty frame extends
@@ -615,6 +619,7 @@ pub enum Op {
         /// Frames to change: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
         frames: FrameSel,
         /// Duration in milliseconds, 1..=65535.
+        #[schemars(range(min = 1, max = 65535))]
         duration_ms: u16,
     },
     /// Links the cels of a layer across frames so they share one image. The earliest frame's
@@ -1162,8 +1167,10 @@ pub enum Op {
     /// the new canvas are cut off. Clears the selection.
     ResizeCanvas {
         /// New width, 1..=1024.
+        #[schemars(range(min = 1, max = 1024))]
         width: u32,
         /// New height, 1..=1024.
+        #[schemars(range(min = 1, max = 1024))]
         height: u32,
         /// `"center"` (default), `"top_left"`, `"top"`, `"top_right"`, `"left"`, `"right"`,
         /// `"bottom_left"`, `"bottom"`, or `"bottom_right"`.
@@ -1174,8 +1181,10 @@ pub enum Op {
     /// selection.
     ScaleSprite {
         /// New width, 1..=1024.
+        #[schemars(range(min = 1, max = 1024))]
         width: u32,
         /// New height, 1..=1024.
+        #[schemars(range(min = 1, max = 1024))]
         height: u32,
     },
     /// Converts the sprite to another color mode. To indexed, pixels map to the nearest palette

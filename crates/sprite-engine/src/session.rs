@@ -60,8 +60,10 @@ pub enum PaletteSpec {
 #[serde(deny_unknown_fields)]
 pub struct CreateSpec {
     /// Width in pixels, 1..=1024.
+    #[schemars(range(min = 1, max = 1024))]
     pub width: u32,
     /// Height in pixels, 1..=1024.
+    #[schemars(range(min = 1, max = 1024))]
     pub height: u32,
     /// `"rgba"` (default), `"indexed"`, or `"grayscale"`.
     #[serde(default)]
@@ -99,8 +101,10 @@ pub enum ImportFormat {
     /// bottom.
     Sheet {
         /// Width of one frame in pixels, 1..=1024.
+        #[schemars(range(min = 1, max = 1024))]
         frame_width: u32,
         /// Height of one frame in pixels, 1..=1024.
+        #[schemars(range(min = 1, max = 1024))]
         frame_height: u32,
         /// Frames per row to read. Defaults to every frame that fits across the sheet.
         #[serde(default, skip_serializing_if = "Option::is_none")]

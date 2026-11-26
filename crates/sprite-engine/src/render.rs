@@ -86,6 +86,7 @@ pub struct PreviewOptions {
     /// image within 512 px per side (at least 1). The image may not exceed 2048 px per side; an
     /// explicit scale that would is a `limit_exceeded` error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 16))]
     pub scale: Option<u8>,
     /// Draw a 1 px pixel grid (mid gray, 40% alpha) on each sprite pixel's top and left edge,
     /// inside the frame. Defaults to on when the scale is 4 or more; never drawn at scale 1.

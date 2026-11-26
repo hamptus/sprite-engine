@@ -24,7 +24,7 @@ pub enum LayerRef {
 #[serde(untagged)]
 pub enum ColorRef {
     /// `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"`, or `"transparent"`.
-    Hex(String),
+    Hex(#[schemars(regex(pattern = r"^\s*(#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})|[Tt][Rr][Aa][Nn][Ss][Pp][Aa][Rr][Ee][Nn][Tt])\s*$"))] String),
     /// A palette entry. In indexed mode a palette given with an opaque first color gets a
     /// transparent entry in front of it, so its colors start at index 1 (see `transparent_index`
     /// in the sprite summary).

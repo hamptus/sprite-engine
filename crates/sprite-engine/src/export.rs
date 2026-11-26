@@ -147,6 +147,7 @@ pub struct ExportOptions {
     /// Nearest-neighbor scale, 1..=16 (default 1). Output images may be at most 2048 px per
     /// side. For `svg` only the width and height attributes change. Must be 1 for `aseprite`.
     #[serde(default = "default_scale")]
+    #[schemars(range(min = 1, max = 16))]
     pub scale: u8,
     /// Sprite sheet settings. Only for `sheet`; defaults apply when left out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
