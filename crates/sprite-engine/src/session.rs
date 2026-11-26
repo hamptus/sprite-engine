@@ -19,7 +19,7 @@ use sprite_core::{
         gif_codec::decode_gif,
         import_any_document,
         png_atlas::{import_png_document, import_spritesheet_grid, SpritesheetImportOptions},
-        project::{load_project_bytes, save_project_bytes},
+        project::{load_project_bytes, save_project_bytes, save_project_chunks},
     },
     color::Rgba,
     document::{ColorMode, Document, LayerId, LayerKind},
@@ -526,6 +526,12 @@ impl Session {
     /// Saves the sprite as a `.spritestudio` project.
     pub fn save(&self) -> Result<Vec<u8>, EngineError> {
         save_project_bytes(&self.doc).map_err(|e| EngineError::internal(e.to_string()))
+    }
+
+    /// Saves the sprite like `save`, as consecutive pieces of at most 1 MiB that join to the
+    /// same bytes, without ever holding them in one buffer.
+    pub fn save_chunks(&self) -> Result<Vec<Vec<u8>>, EngineError> {
+        save_project_chunks(&self.doc).map_err(|e| EngineError::internal(e.to_string()))
     }
 
     /// The document, read only.

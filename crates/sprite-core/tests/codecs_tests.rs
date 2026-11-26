@@ -8,7 +8,7 @@ use sprite_core::{
             decode_png_canvas, encode_png_canvas, encode_png_compact, export_spritesheet, import_spritesheet_grid,
             AtlasJsonFormat, AtlasLayout, SpritesheetExportOptions, SpritesheetImportOptions,
         },
-        project::{load_project_bytes, save_project_bytes},
+        project::{load_project_bytes, save_project_bytes, save_project_chunks, PROJECT_CHUNK_BYTES},
         svg_codec::export_svg,
     },
     color::Rgba,
@@ -373,6 +373,49 @@ fn project_at_the_pixel_cap_roundtrips() {
     let loaded = load_project_bytes(&bytes).expect("load project");
     assert_eq!(save_project_bytes(&loaded).unwrap(), bytes);
     assert_eq!(loaded.composite_frame(7, false), doc.composite_frame(7, false));
+
+    // The chunked save holds the same bytes in pieces of exactly 1 MiB (the last one shorter).
+    let chunks = save_project_chunks(&doc).expect("save project chunks");
+    assert!(chunks.len() > 1);
+    let (last, full) = chunks.split_last().unwrap();
+    assert!(full.iter().all(|c| c.len() == PROJECT_CHUNK_BYTES));
+    assert!(!last.is_empty() && last.len() <= PROJECT_CHUNK_BYTES);
+    assert_eq!(chunks.concat(), bytes);
+}
+
+#[test]
+fn small_project_saves_as_one_chunk() {
+    let doc = Document::new("Small", 4, 4, ColorMode::Rgba).unwrap();
+    let chunks = save_project_chunks(&doc).unwrap();
+    assert_eq!(chunks.len(), 1);
+    assert_eq!(chunks[0], save_project_bytes(&doc).unwrap());
+    assert!(chunks[0].starts_with(b"SPST\x01"));
+}
+
+#[test]
+fn project_over_the_decompressed_limit_is_refused_while_streaming() {
+    // Valid JSON whitespace past 64 MiB: the streaming parser would keep reading, so only the
+    // byte limit stops it, and the error must name that limit.
+    let mut enc = flate2::write::ZlibEncoder::new(b"SPST\x01".to_vec(), flate2::Compression::fast());
+    let spaces = vec![b' '; 1024 * 1024];
+    for _ in 0..65 {
+        std::io::Write::write_all(&mut enc, &spaces).unwrap();
+    }
+    std::io::Write::write_all(&mut enc, b"{}").unwrap();
+    let err = load_project_bytes(&enc.finish().unwrap()).unwrap_err();
+    assert!(
+        matches!(&err, SpriteError::CodecError { message, .. } if message.contains("exceeds maximum decompressed size (64 MiB)")),
+        "{err:?}"
+    );
+
+    // Just under the limit, the same padding parses (and fails only as an invalid document).
+    let mut enc = flate2::write::ZlibEncoder::new(b"SPST\x01".to_vec(), flate2::Compression::fast());
+    for _ in 0..63 {
+        std::io::Write::write_all(&mut enc, &spaces).unwrap();
+    }
+    std::io::Write::write_all(&mut enc, b"{}").unwrap();
+    let err = load_project_bytes(&enc.finish().unwrap()).unwrap_err();
+    assert!(matches!(&err, SpriteError::CodecError { message, .. } if message.contains("Invalid project JSON")), "{err:?}");
 }
 
 #[test]

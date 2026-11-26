@@ -2,7 +2,7 @@
 // bundled into the Worker as a compiled module and is never served as a route.
 
 import wasmModule from './pkg/sprite_engine_bg.wasm';
-import { initSync, type WasmSession } from './pkg/sprite_engine.js';
+import { initSync, memory_bytes, type WasmSession } from './pkg/sprite_engine.js';
 
 export { WasmSession } from './pkg/sprite_engine.js';
 export type { WasmApplyResult, WasmExportFile, WasmImport, WasmRenderResult, WasmRevertResult } from './pkg/sprite_engine.js';
@@ -72,6 +72,12 @@ export class EngineError extends Error {
 }
 
 let initialized = false;
+
+/** Size of the engine's WebAssembly linear memory in bytes: its high-water mark, since it never shrinks. */
+export function wasmMemoryBytes(): number {
+  initEngine();
+  return memory_bytes();
+}
 
 /** Instantiates the engine once per isolate. Later calls do nothing. */
 export function initEngine(): void {

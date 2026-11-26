@@ -340,10 +340,10 @@ export class SpriteSession extends DurableObject<Env> {
   /** Stores a new sprite's first document. Synchronous, like every state write. */
   private start(keyId: string, spriteId: string, name: string, session: WasmSession): SpriteSummary {
     let summary: SpriteSummary;
-    let bytes: Uint8Array;
+    let chunks: Uint8Array[];
     try {
       summary = this.summaryOf(session);
-      bytes = this.engine(() => session.save());
+      chunks = this.engine(() => session.save_chunks());
     } catch (e) {
       session.free();
       throw e;
@@ -359,7 +359,7 @@ export class SpriteSession extends DurableObject<Env> {
         this.setMeta('last_used_at', now);
         this.setMeta('revision', 0);
         this.setMeta('cursor', 0);
-        this.writeDoc(bytes);
+        this.writeDoc(chunks);
       });
     } catch (e) {
       session.free();
@@ -415,9 +415,9 @@ export class SpriteSession extends DurableObject<Env> {
    */
   private persist(session: WasmSession, write: () => void): void {
     try {
-      const bytes = this.engine(() => session.save());
+      const chunks = this.engine(() => session.save_chunks());
       this.ctx.storage.transactionSync(() => {
-        this.writeDoc(bytes);
+        this.writeDoc(chunks);
         write();
         this.setMeta('last_used_at', Date.now());
       });
@@ -652,9 +652,13 @@ export class SpriteSession extends DurableObject<Env> {
     }
   }
 
-  private writeDoc(bytes: Uint8Array): void {
+  /** Stores the engine's `save_chunks()` pieces (each at most `CHUNK_BYTES`), one row each. */
+  private writeDoc(chunks: Uint8Array[]): void {
     this.sql.exec('DELETE FROM doc_chunks');
-    forEachChunk(bytes, (i, part) => this.sql.exec('INSERT INTO doc_chunks (seq, data) VALUES (?, ?)', i, part));
+    chunks.forEach((part, i) => {
+      if (part.byteLength > CHUNK_BYTES) throw new EngineError('internal', `A saved document piece is ${part.byteLength} bytes; rows hold at most ${CHUNK_BYTES}`);
+      this.sql.exec('INSERT INTO doc_chunks (seq, data) VALUES (?, ?)', i, toBuffer(part));
+    });
   }
 
   /** Stores a record inline when it is at most `INLINE_RECORD_BYTES`, else in `record_chunks`. */

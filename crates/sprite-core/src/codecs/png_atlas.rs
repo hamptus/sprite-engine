@@ -17,6 +17,9 @@ fn png_err(msg: impl Into<String>) -> SpriteError {
     }
 }
 
+/// IDAT chunk size for streamed PNG exports.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Encodes `canvas` as an RGBA PNG, scaled up by `scale` with nearest neighbor. Scaled rows are
 /// produced one at a time, so no scaled copy of the image is held.
 pub fn encode_png_canvas(canvas: &CanvasBuffer, scale: u32) -> Result<Vec<u8>, SpriteError> {
@@ -37,14 +40,15 @@ pub fn encode_png_canvas(canvas: &CanvasBuffer, scale: u32) -> Result<Vec<u8>, S
         let mut writer = encoder
             .write_header()
             .map_err(|e| png_err(format!("PNG header error: {e}")))?;
+        // Rows stream through the compressor into IDAT chunks, so neither a filtered copy of the
+        // image nor a second compressed buffer is held beside the output.
+        let mut stream = writer
+            .stream_writer_with_size(STREAM_CHUNK_BYTES)
+            .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
         if scale == 1 {
-            writer
-                .write_image_data(canvas.raw_rgba())
+            std::io::Write::write_all(&mut stream, canvas.raw_rgba())
                 .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
         } else {
-            let mut stream = writer
-                .stream_writer()
-                .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
             let src_row = canvas.width() as usize * 4;
             let mut row = Vec::with_capacity(src_row * scale as usize);
             for src in canvas.raw_rgba().chunks_exact(src_row) {
@@ -59,10 +63,10 @@ pub fn encode_png_canvas(canvas: &CanvasBuffer, scale: u32) -> Result<Vec<u8>, S
                         .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
                 }
             }
-            stream
-                .finish()
-                .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
         }
+        stream
+            .finish()
+            .map_err(|e| png_err(format!("PNG encode error: {e}")))?;
     }
     Ok(out)
 }

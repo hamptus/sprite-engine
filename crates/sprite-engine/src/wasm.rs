@@ -103,6 +103,13 @@ fn apply_output(result: &ApplyResult, record: &UndoRecord) -> Result<JsValue, Js
     ])
 }
 
+/// Size of the engine's WebAssembly linear memory, in bytes. Linear memory only grows, so this is
+/// the high-water mark of everything the engine has held at once since it was instantiated.
+#[wasm_bindgen]
+pub fn memory_bytes() -> f64 {
+    (core::arch::wasm32::memory_size(0) * 65536) as f64
+}
+
 /// One sprite being edited. The session keeps no undo history: `apply` returns an undo record
 /// for the host to store and `revert` takes one back.
 #[wasm_bindgen]
@@ -209,6 +216,17 @@ impl WasmSession {
     /// Saves the sprite as a project that `load` reads back.
     pub fn save(&self) -> Result<Vec<u8>, JsValue> {
         self.inner.save().map_err(throw)
+    }
+
+    /// Saves the sprite like `save`, as an array of pieces of at most 1 MiB that join to the same
+    /// bytes. Each piece is freed from engine memory once copied out.
+    #[wasm_bindgen(unchecked_return_type = "Uint8Array[]")]
+    pub fn save_chunks(&self) -> Result<Array, JsValue> {
+        let out = Array::new();
+        for chunk in self.inner.save_chunks().map_err(throw)? {
+            out.push(&Uint8Array::from(chunk.as_slice()).into());
+        }
+        Ok(out)
     }
 
     /// Serialized `SpriteSummary`.
