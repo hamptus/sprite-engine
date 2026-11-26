@@ -241,6 +241,10 @@ describe('MCP server', () => {
     expect(read).toEqual({ history: { labels: ['add ink', 'add_layer'], cursor: 1, can_undo: true, can_redo: true } });
     const tools = await listTools();
     expect(tools.find((t) => t.name === 'read_sprite')!.description).toMatch(/"history"/);
+    // import_file states exactly when it creates a sprite and when it changes one.
+    const importDescription = tools.find((t) => t.name === 'import_file')!.description;
+    expect(importDescription).toMatch(/always create a new sprite/);
+    expect(importDescription).toMatch(/Palette files are the one exception/);
   });
 
   it('unauthenticated_mcp_401', async () => {

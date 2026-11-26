@@ -78,7 +78,7 @@ SpriteSession Durable Object (one per sprite)
 Kept deliberately small. Each tool's description includes short examples, because models learn tools from their descriptions.
 
 - `create_sprite`: width, height, color mode (RGBA, indexed, grayscale), palette (preset name or hex list), background. Returns `sprite_id` and a summary.
-- `import_file`: `.aseprite`/`.ase`, PNG, GIF, sprite sheet (with grid), or palette file (`.gpl`, `.pal`, `.hex`). Creates a sprite or adds to one.
+- `import_file`: `.aseprite`/`.ase`, PNG, GIF, sprite sheet (with grid), or palette file (`.gpl`, `.pal`, `.hex`). An image, animation, or sheet always creates a new sprite. A palette file, given with a `sprite_id`, replaces that sprite's palette as one undo step; it is the only import that changes an existing sprite, and it cannot create one. (Revised 2026-11-26; previously "creates a sprite or adds to one".)
 - `apply_ops`: an ordered batch of operations applied atomically (all succeed or none, undo-able as one step). Optional `preview` options so one call can draw and return an image. Operation families:
   - Layers: add (image, group, tilemap), rename, delete, move, set visible/opacity/blend mode, duplicate, merge down, flatten.
   - Frames and animation: add, duplicate, delete, set duration, link and unlink cels, set cel opacity/offset, add/remove tags (forward, reverse, ping-pong).
@@ -88,7 +88,7 @@ Kept deliberately small. Each tool's description includes short examples, becaus
   - Palette: set colors, add, sort, generate ramp, quantize from image.
   - Sprite: resize canvas, scale sprite, change color mode, slices.
 - `render_preview`: one frame, a tag, or all frames as a strip or grid; integer scale; optional pixel grid, onion skin, checkerboard background, and per-layer isolation. Returns an image the model can see.
-- `read_sprite`: structure (layers, frames, tags, palette, history labels) and, for a region, pixel data as a compact grid of palette indices or hex. This replaces the eyedropper and lets the model check exact values.
+- `read_sprite`: structure (layers, frames, tags, palette, and, with `include: ["history"]`, the undo history labels, cursor, and whether undo and redo are possible) and, for a region, pixel data as a compact grid of palette indices or hex. This replaces the eyedropper and lets the model check exact values.
 - `undo` / `redo`.
 - `export`: `.aseprite`, PNG (frame or all frames), animated GIF, sprite sheet PNG + Aseprite-style JSON (layout, padding, trim, extrude, scale, by tag or layer), SVG. Returns a short-lived download URL and file metadata.
 - `list_sprites`, `delete_sprite`.
@@ -131,7 +131,7 @@ Aseprite is installed on the development Mac (`/Users/aaron/.local/bin/aseprite`
 - **Other limits added while building:** uploads at most 25 MB, inline base64 imports at most 256 KB, uploads kept 1 day (R2 lifecycle rule), one export at most 64 MB across its files, and preview images at most 2048 px per side.
 - **What survives a round trip:** "full compatibility" means everything Aseprite stores: user data (text, color, properties maps) on the sprite, layers, cels, tags, slices and tilesets; color profile; tileset flags; external file references; cel extra data; and layer UUIDs. Chunks we don't recognize are kept as raw bytes and written back unchanged where the format allows. Anything dropped produces a warning in the import result. The document model gets pass-through storage for this.
 - **Key identity:** keys are configured as a JSON secret mapping a stable key id to a SHA-256 hash of the key value. Sprites belong to the key id, so rotating a key's value keeps its sprites. Durable Objects are named `<key_id>:<sprite_id>`, and `list_sprites` reads a per-key index kept in a small per-key Durable Object.
-- **Success test:** CI gate is a scripted MCP client that replays a fixed walk-cycle session and checks outputs (`scripts/walk-cycle.ts`, run by `npm test` and, against `wrangler dev --local`, by `npm run smoke:local`). Before calling the project done, one manual run with a real model via Claude Code connected to the MCP server, reviewed by eye. Recorded in `docs/superpowers/acceptance/2026-11-25-walk-cycle.md`.
+- **Success test:** the test gate (run locally until the repo has a remote and CI) is a scripted MCP client that replays a fixed walk-cycle session and checks outputs (`scripts/walk-cycle.ts`, run by `npm test` and, against `wrangler dev --local`, by `npm run smoke:local`). Before calling the project done, one manual run with a real model via Claude Code connected to the MCP server, reviewed by eye. Recorded in `docs/superpowers/acceptance/2026-11-25-walk-cycle.md`.
 - **Deployment name:** the old `spritestudio` Worker was never deployed (checked on the Cloudflare account), so nothing is live to break. The new Worker is named `sprite-engine`.
 - **Local corpus:** `/Users/aaron/code/janelda/assets/aseprite` (read in place, not committed). It covers single-layer and multi-frame sprites but no tags, so the generated fixtures must cover tags, groups, blend modes, tilemaps and user data. Target Aseprite version for comparisons is the locally installed 1.3.x.
 
@@ -144,4 +144,4 @@ Aseprite is installed on the development Mac (`/Users/aaron/.local/bin/aseprite`
 
 ## Success
 
-An agent, using only the MCP tools, creates a 32x32 character with a 4-frame walk cycle tagged `walk`, reviews previews, exports `.aseprite` and a sprite sheet with JSON, and the `.aseprite` file opens in real Aseprite looking identical to our render. All compatibility tests pass locally against Aseprite, and the Rust and Worker test suites pass in CI.
+An agent, using only the MCP tools, creates a 32x32 character with a 4-frame walk cycle tagged `walk`, reviews previews, exports `.aseprite` and a sprite sheet with JSON, and the `.aseprite` file opens in real Aseprite looking identical to our render. All compatibility tests pass locally against Aseprite, and the Rust and Worker test suites pass (locally; CI to be added when the repo has a remote).

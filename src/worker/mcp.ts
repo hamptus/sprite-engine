@@ -139,12 +139,12 @@ const DESCRIPTIONS: Record<ToolName, () => string> = {
     ),
   import_file: () =>
     lines(
-      'Creates a new sprite from a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Returns the sprite_id, a summary, and warnings for data that could not be kept.',
-      `Give exactly one source: data_base64 (the file in base64, at most ${service.MAX_INLINE_BYTES / 1024} KB decoded), or upload_id for files up to 25 MB (POST the raw bytes to /v1/uploads on this server with the same bearer token; the JSON response holds upload_id).`,
+      'Creates a new sprite from a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. These always create a new sprite; they never add to an existing one. Returns the sprite_id, a summary, and warnings for data that could not be kept.',
+      `Give exactly one source: data_base64 (the file in base64, at most ${service.MAX_INLINE_BYTES / 1024} KB decoded), or upload_id for files up to 25 MB (POST the raw bytes, with a Content-Length header, to /v1/uploads on this server with the same bearer token; the JSON response holds upload_id).`,
       'spec.filename names the sprite (folders and extension are dropped). spec.format: "auto" (default, detected from the bytes), "aseprite", "png", "gif", or {"sheet": {"frame_width", "frame_height", "padding", "spacing", "columns", "rows", "max_frames"}}.',
       'A sheet is read left to right, then top to bottom. padding is the border around the whole sheet and spacing the gap between frames, both in pixels.',
       'Gotcha: a PNG imports as a single frame. To split a strip or grid into frames, use the sheet format.',
-      'Palette files: spec.format "palette_gpl", "palette_pal", or "palette_hex" together with sprite_id replaces that sprite\'s palette as one undo step instead of creating a sprite.',
+      'Palette files are the one exception: spec.format "palette_gpl", "palette_pal", or "palette_hex" together with sprite_id replaces that sprite\'s palette as one undo step and creates nothing. Nothing else is added to an existing sprite.',
       'Example: {"data_base64": "<base64 of coin.png>", "spec": {"format": {"sheet": {"frame_width": 8, "frame_height": 8, "padding": 2, "spacing": 1}}, "filename": "coin.png"}}',
     ),
   apply_ops: () =>
