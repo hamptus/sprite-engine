@@ -338,3 +338,54 @@ do
   tag.name = "走る café"
   save(s, "unicode_names")
 end
+
+-- sheet_mix: sprite sheet export coverage. Frames with different content bounds (one empty),
+-- a hidden layer, a group with a blended child, overlapping tags added out of order, varied
+-- durations, and user data on a layer, a cel, a tag, and a slice.
+do
+  local s = Sprite(12, 10, ColorMode.RGB)
+  for _ = 2, 5 do s:newEmptyFrame() end
+  local base = s.layers[1]
+  base.name = "base"
+  base.data = "base text"
+  local grp = s:newGroup()
+  grp.name = "grp"
+  local inner = s:newLayer()
+  inner.name = "inner"
+  inner.parent = grp
+  inner.opacity = 128
+  inner.blendMode = BlendMode.MULTIPLY
+  local hidden = s:newLayer()
+  hidden.name = "hidden"
+  hidden.isVisible = false
+  local function rect(layer, f, x0, y0, x1, y1, c)
+    local img = Image(s.width, s.height, s.colorMode)
+    for y = y0, y1 do for x = x0, x1 do img:drawPixel(x, y, c) end end
+    return s:newCel(layer, f, img, Point(0, 0))
+  end
+  local c1 = rect(base, 1, 2, 3, 5, 6, pc.rgba(255, 0, 0, 255))
+  c1.data = "cel text"
+  rect(base, 2, 0, 0, 11, 9, pc.rgba(0, 255, 0, 255))
+  rect(base, 4, 11, 9, 11, 9, pc.rgba(0, 0, 255, 255))
+  rect(base, 5, 1, 1, 3, 8, pc.rgba(10, 20, 30, 200))
+  rect(inner, 2, 4, 4, 8, 6, pc.rgba(200, 200, 0, 255))
+  rect(inner, 5, 6, 0, 9, 2, pc.rgba(0, 200, 200, 255))
+  rect(hidden, 1, 0, 0, 11, 9, pc.rgba(255, 255, 255, 255))
+  s.frames[1].duration = 0.05
+  s.frames[3].duration = 0.2
+  local jump = s:newTag(3, 5)
+  jump.name = "jump"
+  jump.aniDir = AniDir.PING_PONG
+  jump.repeats = 2
+  jump.color = Color { r = 0, g = 0, b = 0, a = 0 }
+  local walk = s:newTag(1, 3)
+  walk.name = "walk"
+  walk.data = "walk text"
+  walk.color = Color { r = 10, g = 200, b = 30, a = 255 }
+  local short = s:newTag(1, 1)
+  short.name = "short"
+  local hit = s:newSlice(Rectangle(1, 1, 4, 4))
+  hit.name = "hit"
+  hit.color = Color { r = 0, g = 0, b = 255, a = 255 }
+  save(s, "sheet_mix")
+end

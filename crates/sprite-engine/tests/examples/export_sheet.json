@@ -1,0 +1,25 @@
+{
+  "description": "Draw a three-frame blink, tag it, and export the tag as a trimmed sprite sheet in rows of two with padding, matching aseprite --sheet --data.",
+  "create": { "width": 16, "height": 16, "palette": "pico-8", "name": "slime" },
+  "ops": [
+    { "op": "add_frame", "duration_ms": 120 },
+    { "op": "add_frame", "duration_ms": 80 },
+    { "op": "add_tag", "name": "blink", "from": 0, "to": 2, "direction": "ping_pong" },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 0 }, "from": [3, 6], "to": [12, 13], "color": "#00e436", "filled": true },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 1 }, "from": [3, 7], "to": [12, 13], "color": "#00e436", "filled": true },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 2 }, "from": [2, 8], "to": [13, 13], "color": "#00e436", "filled": true }
+  ],
+  "export": {
+    "format": "sheet",
+    "frames": { "tag": "blink" },
+    "scale": 2,
+    "sheet": {
+      "layout": { "rows": { "columns": 2 } },
+      "trim": true,
+      "border_padding": 1,
+      "shape_padding": 1,
+      "json": "array",
+      "filename_format": "{tag}_{frame}"
+    }
+  }
+}

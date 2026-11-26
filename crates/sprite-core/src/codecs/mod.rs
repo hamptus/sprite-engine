@@ -2,6 +2,7 @@ pub mod aseprite;
 pub mod gif_codec;
 pub mod png_atlas;
 pub mod project;
+pub mod sheet;
 pub mod svg_codec;
 
 use crate::{document::Document, error::SpriteError};

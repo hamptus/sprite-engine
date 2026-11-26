@@ -151,12 +151,7 @@ fn png_spritesheet_atlas_json_and_grid_import() {
         &SpritesheetExportOptions {
             layout: AtlasLayout::HorizontalStrip,
             json_format: AtlasJsonFormat::Hash,
-            trim: false,
-            border_padding: 0,
-            shape_padding: 0,
-            extrude: false,
-            scale: 1,
-            tag_id: None,
+            ..SpritesheetExportOptions::default()
         },
     )
     .unwrap();
@@ -177,6 +172,9 @@ fn png_spritesheet_atlas_json_and_grid_import() {
             spacing_y: 0,
             frame_duration_ms: 80,
             skip_empty_tiles: false,
+            columns: None,
+            rows: None,
+            max_frames: None,
         },
     )
     .unwrap();

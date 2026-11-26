@@ -51,8 +51,9 @@ const MAX_PALETTE_ENTRIES: usize = 4096;
 const OLD_PALETTE_MAX_ENTRIES: usize = 256;
 const MAX_TILES_PER_TILESET: usize = 4096;
 
-/// Color for a slice whose chunk has no user data chunk after it.
-const DEFAULT_SLICE_COLOR: Rgba = Rgba::new(0, 190, 255, 255);
+/// Color for a slice whose chunk has no user data chunk after it. Aseprite 1.3.18 reads such a
+/// slice with a fully transparent color (Lua `slice.color` and the sheet JSON agree).
+const DEFAULT_SLICE_COLOR: Rgba = Rgba::TRANSPARENT;
 
 const TILESET_FLAG_EXTERNAL: u32 = 1;
 const TILESET_FLAG_TILES_INSIDE: u32 = 2;
@@ -856,11 +857,14 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
             }
 
             // Tags chunk (0x2018), then one user data chunk per tag when any tag has user data
+            // Tags are written in the order Aseprite keeps them (it sorts tags as it reads them and
+            // then pairs the user data chunks with the sorted list), so colors stay with their tag.
             if !doc.tags().is_empty() {
-                let mut tw = BinWriter::with_capacity(16 + doc.tags().len() * 24);
-                tw.u16(doc.tags().len() as u16);
+                let tags = super::sheet::aseprite_tag_order(doc);
+                let mut tw = BinWriter::with_capacity(16 + tags.len() * 24);
+                tw.u16(tags.len() as u16);
                 tw.zeros(8);
-                for tag in doc.tags() {
+                for tag in &tags {
                     tw.u16(tag.from as u16);
                     tw.u16(tag.to as u16);
                     tw.u8(tag.direction.to_aseprite_id());
@@ -875,7 +879,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                 fc.push(CHUNK_TAGS, &tw.buf);
                 // Like Aseprite, every tag gets a user data chunk carrying its color: Aseprite
                 // reads the tag color from there, and a missing color would read as transparent.
-                for tag in doc.tags() {
+                for tag in &tags {
                     fc.push_user_data(&user_data_with_color(&tag.user_data, tag.color), &ext_ids);
                 }
             }

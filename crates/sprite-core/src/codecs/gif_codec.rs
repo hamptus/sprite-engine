@@ -27,8 +27,28 @@ pub struct GifExportOptions {
 }
 
 pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, SpriteError> {
-    let scale = opts.scale.clamp(1, 32);
     let seq = doc.playback_sequence(opts.tag_id)?;
+    encode_gif_frames(doc, &seq, opts.scale, opts.repeat_infinite)
+}
+
+/// Encodes `frames` (sprite frame indexes, played in this order) as an animated GIF. Frames are
+/// composited one at a time.
+pub fn encode_gif_frames(
+    doc: &Document,
+    frames: &[usize],
+    scale: u32,
+    repeat_infinite: bool,
+) -> Result<Vec<u8>, SpriteError> {
+    if frames.is_empty() {
+        return Err(SpriteError::InvalidArgument {
+            message: "A GIF needs at least one frame".into(),
+        });
+    }
+    if let Some(&bad) = frames.iter().find(|&&f| f >= doc.frame_count()) {
+        return Err(SpriteError::FrameOutOfRange { frame: bad, total: doc.frame_count() });
+    }
+    let scale = scale.clamp(1, 32);
+    let seq = frames;
     let scaled_w = doc
         .width()
         .checked_mul(scale)
@@ -56,7 +76,7 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
     let sample_stride = (total_frame_pixels / 65_536).max(1);
     let mut sample_colors = Vec::with_capacity(total_frame_pixels.min(65_536));
     let mut px_counter = 0usize;
-    for &f_idx in &seq {
+    for &f_idx in seq {
         let base = doc.composite_frame(f_idx, false);
         let rgba = base.raw_rgba();
         for sy in 0..h * s {
@@ -89,13 +109,13 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
     {
         let mut encoder = Encoder::new(&mut out, out_w, out_h, &global_rgb)
             .map_err(|e| gif_err(format!("GIF init error: {e}")))?;
-        if opts.repeat_infinite {
+        if repeat_infinite {
             encoder
                 .set_repeat(Repeat::Infinite)
                 .map_err(|e| gif_err(format!("GIF repeat error: {e}")))?;
         }
 
-        for &f_idx in &seq {
+        for &f_idx in seq {
             let base = doc.composite_frame(f_idx, false);
             let base_indexed: Vec<u8> = base
                 .raw_rgba()

@@ -8,8 +8,9 @@ use sprite_engine::{
     error::ErrorCode,
     ops::Op,
     read::ReadRequest,
+    export::ExportOptions,
     render::PreviewOptions,
-    session::{CreateSpec, CreatedRef, Session, UndoRecord},
+    session::{CreateSpec, CreatedRef, ImportSpec, Session, UndoRecord},
 };
 use std::path::Path;
 
@@ -415,6 +416,21 @@ fn ops_deserialize_from_documented_json() {
             let req: ReadRequest = serde_json::from_value(request.clone())
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             s.read(&req).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        }
+        let mut exported = Vec::new();
+        if let Some(export) = value.get("export") {
+            let opts: ExportOptions = serde_json::from_value(export.clone())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            exported = s.export(&opts).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+            assert!(!exported.is_empty(), "{}", path.display());
+        }
+        if let Some(import) = value.get("import") {
+            let spec: ImportSpec = serde_json::from_value(import.clone())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            // An import example reads the first file its export produced.
+            let file = exported.first().unwrap_or_else(|| panic!("{}: import needs an export", path.display()));
+            let (imported, _) = Session::import(&file.bytes, &spec).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+            assert_eq!(imported.summary().frames, s.summary().frames, "{}", path.display());
         }
         seen += 1;
     }

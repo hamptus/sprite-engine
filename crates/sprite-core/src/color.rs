@@ -51,6 +51,12 @@ impl Rgba {
 
     pub fn from_hex(hex: &str) -> Result<Self, SpriteError> {
         let trimmed = hex.trim().trim_start_matches('#');
+        // Byte slicing below needs ASCII; anything else is not a hex color.
+        if !trimmed.is_ascii() {
+            return Err(SpriteError::PaletteError {
+                message: format!("Invalid hex color '{hex}'"),
+            });
+        }
         match trimmed.len() {
             6 => {
                 let r = u8::from_str_radix(&trimmed[0..2], 16).map_err(|_| SpriteError::PaletteError {

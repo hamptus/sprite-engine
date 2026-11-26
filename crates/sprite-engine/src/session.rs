@@ -2,7 +2,8 @@
 
 use crate::{
     apply::apply_op,
-    error::EngineError,
+    error::{EngineError, ErrorCode},
+    export::{ExportFile, ExportOptions},
     ops::{BlendModeSpec, DirectionSpec, Op},
     read::{ReadRequest, ReadResult},
     refs::{parse_hex_color, resolve_color, ColorRef},
@@ -12,11 +13,17 @@ pub use crate::record::UndoRecord;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sprite_core::{
-    codecs::project::{load_project_bytes, save_project_bytes},
+    codecs::{
+        aseprite::decode_aseprite_with_warnings,
+        gif_codec::decode_gif,
+        import_any_document,
+        png_atlas::{import_png_document, import_spritesheet_grid, SpritesheetImportOptions},
+        project::{load_project_bytes, save_project_bytes},
+    },
     color::Rgba,
     document::{ColorMode, Document, LayerId, LayerKind},
-    error::validate_dimensions,
-    palette::Palette,
+    error::{validate_dimensions, SpriteError, LIMIT_SPRITE_DIM, MAX_CANVAS_DIM},
+    palette::{Palette, PaletteFormat},
 };
 
 /// Pixel format of a sprite.
@@ -64,6 +71,106 @@ pub struct CreateSpec {
     /// Sprite name. Defaults to `"Sprite"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+}
+
+/// File format of an import.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportFormat {
+    /// Detect the format from the file's first bytes: `.aseprite`/`.ase`, PNG (one frame), GIF,
+    /// or a `.spritestudio` project. The default.
+    #[default]
+    Auto,
+    /// An Aseprite `.aseprite` or `.ase` file. Data the engine cannot keep is reported in the
+    /// warnings.
+    Aseprite,
+    /// A PNG image, imported as a one-frame sprite with one layer.
+    Png,
+    /// An animated or still GIF; frame delays become frame durations.
+    Gif,
+    /// A PNG sprite sheet cut into a grid of equal frames, read left to right, then top to
+    /// bottom.
+    Sheet {
+        /// Width of one frame in pixels, 1..=1024.
+        frame_width: u32,
+        /// Height of one frame in pixels, 1..=1024.
+        frame_height: u32,
+        /// Frames per row to read. Defaults to every frame that fits across the sheet.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        columns: Option<u32>,
+        /// Rows to read. Defaults to every row that fits.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rows: Option<u32>,
+        /// Transparent border around the whole sheet before the first frame, in pixels (an export's
+        /// `border_padding`). Default 0.
+        #[serde(default)]
+        padding: u32,
+        /// Gap between frames, in pixels (an export's `shape_padding`). Default 0.
+        #[serde(default)]
+        spacing: u32,
+        /// Most frames to create, in reading order (at most 512). Defaults to all of them; a sheet
+        /// with more than 512 frames fails unless this limits it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_frames: Option<usize>,
+    },
+}
+
+/// How to read an imported file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportSpec {
+    /// `"auto"` (default), `"aseprite"`, `"png"`, `"gif"`, or
+    /// `{ "sheet": { "frame_width", "frame_height", ... } }`.
+    #[serde(default)]
+    pub format: ImportFormat,
+    /// Original file name, such as `"walk.png"`. The sprite is named after it, without folders or
+    /// extension. Defaults to `"Imported"`.
+    #[serde(default)]
+    pub filename: String,
+}
+
+/// Palette file format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PaletteFileFormat {
+    /// GIMP palette (`.gpl`).
+    Gpl,
+    /// JASC / Paint Shop Pro palette (`.pal`).
+    Pal,
+    /// One `rrggbb` hex color per line (`.hex`).
+    Hex,
+}
+
+/// Duration given to each frame of an imported sprite sheet.
+const SHEET_IMPORT_DURATION_MS: u16 = 100;
+
+/// Maps decoder errors for files that are over the sprite caps to `limit_exceeded`.
+fn import_error(e: SpriteError) -> EngineError {
+    match e {
+        SpriteError::InvalidDimensions { width, height } if width.max(height) > MAX_CANVAS_DIM => {
+            EngineError::from(SpriteError::limit(
+                LIMIT_SPRITE_DIM,
+                MAX_CANVAS_DIM as u64,
+                width.max(height) as u64,
+            ))
+        }
+        other => EngineError::from(other),
+    }
+}
+
+/// The sprite name for an imported file: the file name without folders or extension.
+fn import_name(filename: &str) -> String {
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
+    let stem = match base.rfind('.') {
+        Some(0) | None => base,
+        Some(i) => &base[..i],
+    };
+    let stem: String = stem.chars().filter(|c| !c.is_control()).take(120).collect();
+    if stem.trim().is_empty() {
+        "Imported".into()
+    } else {
+        stem
+    }
 }
 
 /// Kind of a layer, as reported in summaries.
@@ -222,6 +329,88 @@ impl Session {
         Ok(Session {
             doc: load_project_bytes(bytes)?,
         })
+    }
+
+    /// Imports a file as a new sprite. Returns the session and warnings about data that could not
+    /// be kept. Files over the caps (1024 px per side, 512 frames, 256 layers, 32 MB of pixels)
+    /// fail with `limit_exceeded`; unreadable files fail with `decode_failed`.
+    pub fn import(bytes: &[u8], spec: &ImportSpec) -> Result<(Session, Vec<String>), EngineError> {
+        let name = import_name(&spec.filename);
+        let (doc, warnings) = match &spec.format {
+            ImportFormat::Auto => {
+                let filename = if spec.filename.is_empty() { "Imported" } else { spec.filename.as_str() };
+                let (mut doc, warnings) = import_any_document(filename, bytes).map_err(import_error)?;
+                if !spec.filename.is_empty() {
+                    doc.name = name;
+                }
+                (doc, warnings)
+            }
+            ImportFormat::Aseprite => decode_aseprite_with_warnings(&name, bytes).map_err(import_error)?,
+            ImportFormat::Png => (import_png_document(&name, bytes).map_err(import_error)?, Vec::new()),
+            ImportFormat::Gif => (decode_gif(&name, bytes).map_err(import_error)?, Vec::new()),
+            ImportFormat::Sheet {
+                frame_width,
+                frame_height,
+                columns,
+                rows,
+                padding,
+                spacing,
+                max_frames,
+            } => {
+                if *frame_width == 0 || *frame_height == 0 {
+                    return Err(EngineError::invalid("frame_width and frame_height must be at least 1"));
+                }
+                if columns == &Some(0) || rows == &Some(0) || max_frames == &Some(0) {
+                    return Err(EngineError::invalid("columns, rows, and max_frames must be at least 1 when given"));
+                }
+                let opts = SpritesheetImportOptions {
+                    tile_width: *frame_width,
+                    tile_height: *frame_height,
+                    offset_x: *padding,
+                    offset_y: *padding,
+                    spacing_x: *spacing,
+                    spacing_y: *spacing,
+                    frame_duration_ms: SHEET_IMPORT_DURATION_MS,
+                    skip_empty_tiles: false,
+                    columns: *columns,
+                    rows: *rows,
+                    max_frames: *max_frames,
+                };
+                (import_spritesheet_grid(&name, bytes, &opts).map_err(import_error)?, Vec::new())
+            }
+        };
+        Ok((Self::from_document(doc).map_err(|e| {
+            if e.code == ErrorCode::LimitExceeded { e } else { EngineError::new(ErrorCode::DecodeFailed, format!("Imported file is not a valid sprite: {}", e.message)) }
+        })?, warnings))
+    }
+
+    /// Exports the sprite. Read only: the sprite is unchanged and no record is produced.
+    pub fn export(&self, opts: &ExportOptions) -> Result<Vec<ExportFile>, EngineError> {
+        crate::export::export(&self.doc, opts)
+    }
+
+    /// Replaces the palette with the colors of a palette file, as one undo step (like the
+    /// `set_palette` operation). In indexed mode pixels keep their palette index.
+    pub fn apply_palette_file(
+        &mut self,
+        bytes: &[u8],
+        format: PaletteFileFormat,
+    ) -> Result<(ApplyResult, UndoRecord), EngineError> {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| EngineError::invalid("Palette file is not UTF-8 text"))?;
+        let format = match format {
+            PaletteFileFormat::Gpl => PaletteFormat::Gpl,
+            PaletteFileFormat::Pal => PaletteFormat::JascPal,
+            PaletteFileFormat::Hex => PaletteFormat::Hex,
+        };
+        let palette = Palette::import_text(text, format)
+            .map_err(|e| EngineError::invalid(format!("Could not read the palette file: {e}")))?;
+        let colors = palette
+            .colors()
+            .iter()
+            .map(|c| ColorRef::Hex(c.to_hex(true)))
+            .collect();
+        self.apply(&[Op::SetPalette { colors: Some(colors), preset: None }], Some("import palette"))
     }
 
     /// Saves the sprite as a `.spritestudio` project.

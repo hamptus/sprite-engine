@@ -1,0 +1,16 @@
+{
+  "description": "Export a horizontal strip with a 2 px border and 1 px gaps, then import that PNG back as a grid of 8x8 frames.",
+  "create": { "width": 8, "height": 8, "palette": "pico-8", "name": "coin" },
+  "ops": [
+    { "op": "add_frame" },
+    { "op": "add_frame" },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 0 }, "from": [2, 2], "to": [5, 5], "color": "#ffec27", "filled": true },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 1 }, "from": [3, 2], "to": [4, 5], "color": "#ffec27", "filled": true },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 2 }, "from": [2, 2], "to": [5, 5], "color": "#ffa300", "filled": true }
+  ],
+  "export": { "format": "sheet", "sheet": { "border_padding": 2, "shape_padding": 1 } },
+  "import": {
+    "format": { "sheet": { "frame_width": 8, "frame_height": 8, "padding": 2, "spacing": 1 } },
+    "filename": "coin.png"
+  }
+}

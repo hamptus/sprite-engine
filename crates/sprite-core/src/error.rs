@@ -23,6 +23,9 @@ pub const LIMIT_FRAMES: &str = "frames";
 pub const LIMIT_LAYERS: &str = "layers";
 pub const LIMIT_CEL_BYTES: &str = "cel pixel bytes";
 pub const LIMIT_BUFFER_DIM: &str = "buffer dimension";
+pub const LIMIT_SPRITE_DIM: &str = "sprite dimension";
+pub const LIMIT_SHEET_FRAMES: &str = "sheet frames";
+pub const LIMIT_EXPORT_PIXELS: &str = "export pixels";
 
 /// Name of a capped quantity. The alias keeps serde from treating the field as borrowed from the
 /// input, so `SpriteError` still deserializes from any input lifetime.
@@ -78,7 +81,7 @@ impl SpriteError {
 /// Maps a serialized limit name back to its static name, so `LimitExceeded` round-trips.
 fn deserialize_limit_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<LimitName, D::Error> {
     let name = String::deserialize(deserializer)?;
-    Ok([LIMIT_FRAMES, LIMIT_LAYERS, LIMIT_CEL_BYTES, LIMIT_BUFFER_DIM]
+    Ok([LIMIT_FRAMES, LIMIT_LAYERS, LIMIT_CEL_BYTES, LIMIT_BUFFER_DIM, LIMIT_SPRITE_DIM, LIMIT_SHEET_FRAMES, LIMIT_EXPORT_PIXELS]
         .into_iter()
         .find(|known| *known == name)
         .unwrap_or("unknown"))
