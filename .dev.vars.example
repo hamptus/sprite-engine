@@ -1,0 +1,10 @@
+# Local development secrets, for local use only (never deploy them). Copy this file to .dev.vars, which is gitignored:
+#   cp .dev.vars.example .dev.vars
+#
+# API_KEYS maps a key id to the SHA-256 hex digest of its token. The entry below is the documented local dev token, so local requests send:
+#   Authorization: Bearer sk_dev_local_only_not_a_secret
+# Make real keys with: npx tsx scripts/new-api-key.ts <key_id>
+API_KEYS='{"dev":"6d42405be5fe2cf52660e9d8b718487af6874685ebea3c4d9500b8b693553030"}'
+
+# Signs file download URLs (HMAC-SHA256). Any long random string; production uses its own.
+FILE_URL_SECRET='local-dev-file-url-secret-change-me-in-production'

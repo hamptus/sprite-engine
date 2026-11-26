@@ -1,0 +1,231 @@
+import { env, exports } from 'cloudflare:workers';
+import { describe, expect, it } from 'vitest';
+import engineSchema from '../../../schema/engine.schema.json';
+import { signFileUrl } from '../files';
+import { CreateSpecSchema, ExportOptionsSchema, ImportSpecSchema, PreviewOptionsSchema, ReadRequestSchema } from '../schema';
+import { BASE, TOKEN_A, authed } from './keys';
+
+const fetchWorker = (path: string, init?: RequestInit) => exports.default.fetch(path.startsWith('http') ? path : `${BASE}${path}`, init);
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/** `durations.aseprite` from the sprite-core fixtures: 8x8, 3 frames with different durations. */
+const DURATIONS_ASEPRITE_BASE64 =
+  'fQQAAOClAwAIAAgAIAABAAAACgAAAAAAAAAAAAAAAAAAAQEBAAAAABAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB8AwAA+vEEAAoAAAAEAAAAFgAAAAcgAQAAAAAAAAAAAAAAAAAAAAoDAAAEAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAfAAAABCADAAAAAAAAAAAAAAD/AAAABwBMYXllciAxLQAAAAUgAAAAAAAA/wIAAAAAAAAAAAgACAB4nPsfwPCfgQD4P4zVAABD/xJxQAAAAPrxAQBkAAAAAQAAADAAAAAFIAAAAAAAAP8CAAAAAAAAAAAIAAgAeJxjYGBg+L+A4T8DATBc1QAANmsSU0EAAAD68QEA//8AAAEAAAAxAAAABSAAAAAAAAD/AgAAAAAAAAAACAAIAHicY2CAgP8fGP4zEABDUQ0hAADDYBGV';
+
+const fromBase64 = (b64: string) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+
+async function createSprite(spec: object = { width: 8, height: 8 }): Promise<string> {
+  const res = await fetchWorker('/v1/sprites', authed(TOKEN_A, { json: spec }));
+  expect(res.status).toBe(201);
+  return ((await res.json()) as { sprite_id: string }).sprite_id;
+}
+
+async function listIds(): Promise<string[]> {
+  const res = await fetchWorker('/v1/sprites', authed(TOKEN_A));
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { sprites: { sprite_id: string }[] }).sprites.map((s) => s.sprite_id);
+}
+
+interface Exported {
+  name: string;
+  mime: string;
+  size: number;
+  url: string;
+  expires_at: string;
+}
+
+describe('HTTP API', () => {
+  it('create_ops_preview_export_download', async () => {
+    const created = await fetchWorker('/v1/sprites', authed(TOKEN_A, { json: { width: 8, height: 8, name: 'flow' } }));
+    expect(created.status).toBe(201);
+    const { sprite_id, summary } = (await created.json()) as { sprite_id: string; summary: { width: number } };
+    expect(sprite_id).toMatch(/^spr_[A-Za-z0-9_-]{22}$/);
+    expect(summary.width).toBe(8);
+
+    const ops = [
+      { op: 'add_layer', name: 'ink' },
+      { op: 'pixels_grid', target: { layer: 'ink', frame: 0 }, x: 0, y: 0, rows: ['ab', 'ba'], legend: { a: '#ff0000', b: '#0000ff' } },
+    ];
+    const applied = await fetchWorker(`/v1/sprites/${sprite_id}/ops`, authed(TOKEN_A, { json: { ops, label: 'draw', preview: { scale: 2 } } }));
+    expect(applied.status).toBe(200);
+    const outcome = (await applied.json()) as { result: { applied: number }; preview: { png_base64: string; width: number } };
+    expect(outcome.result.applied).toBe(2);
+    expect(outcome.preview.width).toBe(16);
+    expect([...fromBase64(outcome.preview.png_base64).slice(0, 8)]).toEqual(PNG_SIGNATURE);
+
+    const preview = await fetchWorker(`/v1/sprites/${sprite_id}/preview`, authed(TOKEN_A, { json: { scale: 4 } }));
+    expect(preview.status).toBe(200);
+    expect(preview.headers.get('content-type')).toBe('image/png');
+    expect(preview.headers.get('x-image-width')).toBe('32');
+    expect([...new Uint8Array(await preview.arrayBuffer()).slice(0, 8)]).toEqual(PNG_SIGNATURE);
+
+    const read = await fetchWorker(`/v1/sprites/${sprite_id}/read`, authed(TOKEN_A, { json: { include: ['structure'] } }));
+    expect(read.status).toBe(200);
+    expect(((await read.json()) as { summary: { layers: unknown[] } }).summary.layers.length).toBe(2);
+
+    const undo = await fetchWorker(`/v1/sprites/${sprite_id}/undo`, authed(TOKEN_A, { method: 'POST' }));
+    expect(await undo.json()).toMatchObject({ undone: true, label: 'draw' });
+    const redo = await fetchWorker(`/v1/sprites/${sprite_id}/redo`, authed(TOKEN_A, { method: 'POST' }));
+    expect(await redo.json()).toMatchObject({ undone: true, label: 'draw' });
+
+    const exported = await fetchWorker(`/v1/sprites/${sprite_id}/export`, authed(TOKEN_A, { json: { format: 'png' } }));
+    expect(exported.status).toBe(200);
+    const { files } = (await exported.json()) as { files: Exported[] };
+    expect(files).toHaveLength(1);
+    const [file] = files;
+    expect(file.mime).toBe('image/png');
+    expect(file.url.startsWith(`${BASE}/v1/files/`)).toBe(true);
+    const expiresIn = Date.parse(file.expires_at) - Date.now();
+    expect(expiresIn).toBeGreaterThan(7 * 24 * 3600 * 1000 - 60_000);
+    expect(expiresIn).toBeLessThanOrEqual(7 * 24 * 3600 * 1000);
+
+    // The download needs no API key and returns the exported bytes.
+    const download = await fetchWorker(file.url);
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-type')).toBe('image/png');
+    expect(download.headers.get('content-disposition')).toBe(`attachment; filename="${file.name}"`);
+    const bytes = new Uint8Array(await download.arrayBuffer());
+    expect(bytes.length).toBe(file.size);
+    const stub = env.SPRITE_SESSION.get(env.SPRITE_SESSION.idFromName(`key_a:${sprite_id}`));
+    const direct = await stub.exportFiles({ format: 'png' });
+    expect(bytes).toEqual(direct[0].bytes);
+  });
+
+  it('expired_file_token_403', async () => {
+    const id = await createSprite();
+    const exported = await fetchWorker(`/v1/sprites/${id}/export`, authed(TOKEN_A, { json: { format: 'png' } }));
+    const { files } = (await exported.json()) as { files: Exported[] };
+    const path = atob(new URL(files[0].url).pathname.split('/').pop()!.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'));
+    expect(path.startsWith(`exports/key_a/${id}/`)).toBe(true);
+
+    const expired = await signFileUrl(env, path, new Date(Date.now() - 1000), BASE);
+    const res = await fetchWorker(expired);
+    expect(res.status).toBe(403);
+    expect(await res.json()).toMatchObject({ code: 'forbidden' });
+  });
+
+  it('tampered_file_token_403', async () => {
+    const id = await createSprite();
+    const exported = await fetchWorker(`/v1/sprites/${id}/export`, authed(TOKEN_A, { json: { format: 'png' } }));
+    const { files } = (await exported.json()) as { files: Exported[] };
+    const url = files[0].url;
+    const [pathPart, expPart, sigPart] = new URL(url).pathname.split('/').pop()!.split('.');
+
+    // A changed signature character.
+    const flipped = sigPart.slice(0, -2) + (sigPart.at(-2) === 'A' ? 'B' : 'A') + sigPart.at(-1);
+    expect((await fetchWorker(`${BASE}/v1/files/${pathPart}.${expPart}.${flipped}`)).status).toBe(403);
+    // A later expiry with the old signature.
+    expect((await fetchWorker(`${BASE}/v1/files/${pathPart}.${Number(expPart) + 3600}.${sigPart}`)).status).toBe(403);
+    // Another path with the old signature.
+    const other = btoa(`exports/key_b/${id}/x/Sprite.png`).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    expect((await fetchWorker(`${BASE}/v1/files/${other}.${expPart}.${sigPart}`)).status).toBe(403);
+    // Garbage.
+    expect((await fetchWorker(`${BASE}/v1/files/not-a-token`)).status).toBe(403);
+    // The untouched URL still works.
+    expect((await fetchWorker(url)).status).toBe(200);
+  });
+
+  it('upload_then_import_aseprite_fixture', async () => {
+    const upload = await fetchWorker('/v1/uploads', authed(TOKEN_A, { body: fromBase64(DURATIONS_ASEPRITE_BASE64), headers: { 'content-type': 'application/octet-stream' } }));
+    expect(upload.status).toBe(201);
+    const { upload_id, size } = (await upload.json()) as { upload_id: string; size: number };
+    expect(upload_id).toMatch(/^upl_[A-Za-z0-9_-]{22}$/);
+    expect(size).toBe(fromBase64(DURATIONS_ASEPRITE_BASE64).length);
+
+    const imported = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { upload_id, spec: { filename: 'durations.aseprite', format: 'aseprite' } } }));
+    expect(imported.status).toBe(201);
+    const body = (await imported.json()) as { sprite_id: string; summary: { width: number; height: number; frames: number }; warnings: string[] };
+    expect(body.summary).toMatchObject({ width: 8, height: 8, frames: 3 });
+    expect(Array.isArray(body.warnings)).toBe(true);
+    const list = (await (await fetchWorker('/v1/sprites', authed(TOKEN_A))).json()) as { sprites: { sprite_id: string; name: string }[] };
+    expect(list.sprites.find((s) => s.sprite_id === body.sprite_id)?.name).toBe('durations');
+
+    // Inline base64 works too.
+    const inline = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: DURATIONS_ASEPRITE_BASE64 } }));
+    expect(inline.status).toBe(201);
+    expect(((await inline.json()) as { summary: { frames: number } }).summary.frames).toBe(3);
+  });
+
+  it('palette_file_import_replaces_palette_of_existing_sprite', async () => {
+    const id = await createSprite();
+    const data_base64 = btoa('ff0000\n00ff00\n0000ff\n');
+    const res = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64, sprite_id: id, spec: { format: 'palette_hex' } } }));
+    expect(res.status).toBe(201);
+    expect(await res.json()).toMatchObject({ sprite_id: id, palette_replaced: true, summary: { palette_size: 3 } });
+    const undo = await fetchWorker(`/v1/sprites/${id}/undo`, authed(TOKEN_A, { method: 'POST' }));
+    expect(await undo.json()).toMatchObject({ undone: true, label: 'import palette' });
+
+    // A palette format needs a sprite, and a sprite id needs a palette format.
+    const noSprite = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64, spec: { format: 'palette_hex' } } }));
+    expect(noSprite.status).toBe(422);
+    const notPalette = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: DURATIONS_ASEPRITE_BASE64, sprite_id: id } }));
+    expect(notPalette.status).toBe(422);
+  });
+
+  it('inline_base64_over_256kb_413', async () => {
+    const big = new Uint8Array(256 * 1024 + 1);
+    let binary = '';
+    for (let i = 0; i < big.length; i += 0x8000) binary += String.fromCharCode(...big.subarray(i, i + 0x8000));
+    const res = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: btoa(binary) } }));
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ code: 'limit_exceeded' });
+
+    // Exactly 256 KB is allowed through to the engine (which then fails to decode zeros).
+    const atLimit = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: btoa(binary.slice(0, -1)) } }));
+    expect(atLimit.status).not.toBe(413);
+  });
+
+  it('upload_over_25mb_413', async () => {
+    const res = await fetchWorker('/v1/uploads', authed(TOKEN_A, { body: new Uint8Array(25 * 1024 * 1024 + 1) }));
+    expect(res.status).toBe(413);
+    expect(await res.json()).toMatchObject({ code: 'limit_exceeded' });
+  });
+
+  it('invalid_op_422_with_op_index', async () => {
+    const id = await createSprite();
+    const res = await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { json: { ops: [{ op: 'add_layer', name: 'ok' }, { op: 'no_such_op' }] } }));
+    expect(res.status).toBe(422);
+    const body = (await res.json()) as { code: string; op_index: number; message: string };
+    expect(body.code).toBe('invalid_input');
+    expect(body.op_index).toBe(1);
+
+    // Envelope problems are 422 too, with no op index.
+    const empty = await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { json: { ops: [] } }));
+    expect(empty.status).toBe(422);
+    const notJson = await fetchWorker(`/v1/sprites/${id}/ops`, authed(TOKEN_A, { body: '{oops', headers: { 'content-type': 'application/json' } }));
+    expect(notJson.status).toBe(422);
+    const badId = await fetchWorker('/v1/sprites/nope/read', authed(TOKEN_A, { json: {} }));
+    expect(badId.status).toBe(404);
+  });
+
+  it('delete_removes_from_list', async () => {
+    const id = await createSprite();
+    expect(await listIds()).toContain(id);
+    const res = await fetchWorker(`/v1/sprites/${id}`, authed(TOKEN_A, { method: 'DELETE' }));
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ sprite_id: id, deleted: true });
+    expect(await listIds()).not.toContain(id);
+    const again = await fetchWorker(`/v1/sprites/${id}`, authed(TOKEN_A, { method: 'DELETE' }));
+    expect(again.status).toBe(404);
+  });
+});
+
+describe('schema envelopes', () => {
+  type Definition = { properties: Record<string, unknown>; required?: string[] };
+  const definitions = (engineSchema as unknown as { definitions: Record<string, Definition> }).definitions;
+  const cases = [
+    ['CreateSpec', CreateSpecSchema],
+    ['ImportSpec', ImportSpecSchema],
+    ['PreviewOptions', PreviewOptionsSchema],
+    ['ReadRequest', ReadRequestSchema],
+    ['ExportOptions', ExportOptionsSchema],
+  ] as const;
+
+  it.each(cases)('zod_%s_matches_json_schema', (name, schema) => {
+    const def = definitions[name];
+    expect(Object.keys(schema.shape).sort()).toEqual(Object.keys(def.properties).sort());
+    const shape = schema.shape as Record<string, { safeParse(v: unknown): { success: boolean } }>;
+    const required = Object.keys(shape).filter((k) => !shape[k].safeParse(undefined).success);
+    expect(required.sort()).toEqual([...(def.required ?? [])].sort());
+  });
+});

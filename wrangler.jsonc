@@ -13,6 +13,10 @@
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["SpriteSession", "KeyIndex"] }
   ],
+  // Secrets (not stored here). Set them with `wrangler secret put <NAME>` before deploying, and in `.dev.vars` for local development (see `.dev.vars.example`):
+  //   API_KEYS         JSON object mapping each key id to the SHA-256 hex of its token (make keys with `npx tsx scripts/new-api-key.ts <key_id>`)
+  //   FILE_URL_SECRET  random string that signs file download URLs
+  // R2 lifecycle rules (README deploy steps): delete `exports/` after 7 days, `uploads/` after 1 day.
   "r2_buckets": [
     { "binding": "FILES", "bucket_name": "sprite-engine-files" }
   ],

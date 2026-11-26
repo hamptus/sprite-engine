@@ -26,6 +26,10 @@ export const ERROR_CODES = [
   'internal',
   // Worker level.
   'sprite_not_found',
+  'upload_not_found',
+  'not_found',
+  'unauthorized',
+  'forbidden',
 ] as const;
 
 export type EngineErrorCode = (typeof ERROR_CODES)[number];

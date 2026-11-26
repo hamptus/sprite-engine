@@ -47,3 +47,76 @@ npm run test:e2e
 npx wrangler deploy --dry-run
 npm run deploy
 ```
+
+## Sprite Engine API
+
+The Worker also serves a headless sprite engine for agents: a JSON HTTP API under `/v1` (and, in a later task, MCP) over one shared service layer (`src/worker/service.ts`). Each sprite lives in its own `SpriteSession` Durable Object; uploads and exports live in R2 (binding `FILES`).
+
+### Local development
+
+Local mode needs no Cloudflare account, credentials, or network: `wrangler dev` simulates Durable Objects and R2 on local disk.
+
+```bash
+cp .dev.vars.example .dev.vars   # local-only API_KEYS and FILE_URL_SECRET
+npm run dev
+curl -X POST http://127.0.0.1:8787/v1/sprites \
+  -H 'Authorization: Bearer sk_dev_local_only_not_a_secret' \
+  -H 'Content-Type: application/json' \
+  -d '{"width":32,"height":32}'
+```
+
+`.dev.vars` is gitignored. The dev token in `.dev.vars.example` is public and must never be configured in production.
+
+### API keys
+
+`API_KEYS` is a JSON object mapping a stable key id to the SHA-256 hex digest of its token, for example `{"agents":"<sha256>"}`. Sprites, uploads, and exports belong to the key id, so a key's token can be rotated without losing its sprites, and one key can never see another key's data. Make a key with:
+
+```bash
+npx tsx scripts/new-api-key.ts agents   # or: node scripts/new-api-key.ts agents (Node 22.18+)
+```
+
+It prints the token (give it to the caller, shown once) and the hash (put it in `API_KEYS`). Callers send `Authorization: Bearer <token>`.
+
+### HTTP routes
+
+All routes need the bearer token except `GET /api/health` and `GET /v1/files/:token`.
+
+| Route | Body | Response |
+| --- | --- | --- |
+| `POST /v1/sprites` | `CreateSpec` | 201 `{ sprite_id, summary }` |
+| `GET /v1/sprites` | | `{ sprites: [...] }`, most recently used first |
+| `DELETE /v1/sprites/:id` | | `{ sprite_id, deleted: true }` |
+| `POST /v1/sprites/:id/ops` | `{ ops, label?, preview? }` (`preview`: `true` or `PreviewOptions`) | `{ result, preview?: { png_base64, width, height, scale, frames }, preview_error? }` |
+| `POST /v1/sprites/:id/undo`, `/redo` | | `{ undone, reason?, label?, summary }` |
+| `POST /v1/sprites/:id/preview` | `PreviewOptions` | `image/png`, with `X-Image-Width`, `X-Image-Height`, `X-Image-Scale`, `X-Image-Frames` |
+| `POST /v1/sprites/:id/read` | `ReadRequest` | `ReadResult` |
+| `POST /v1/sprites/:id/export` | `ExportOptions` | `{ files: [{ name, mime, size, url, expires_at }] }` |
+| `POST /v1/uploads` | raw file bytes, at most 25 MB | 201 `{ upload_id, size }` |
+| `POST /v1/sprites/import` | `{ upload_id \| data_base64, spec?: ImportSpec, sprite_id? }` | 201 `{ sprite_id, summary, warnings }` |
+| `GET /v1/files/:token` | | the file, as an attachment |
+
+Request types are defined in `schema/engine.schema.json`. Inline `data_base64` imports may be at most 256 KB decoded; larger files go through `POST /v1/uploads`. To replace an existing sprite's palette from a `.gpl`, `.pal`, or `.hex` file, import with `spec.format` set to `palette_gpl`, `palette_pal`, or `palette_hex` and give its `sprite_id`. Download URLs are signed (HMAC-SHA256) and expire 7 days after the export.
+
+Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `invalid_input`, 404 `sprite_not_found`, `upload_not_found`, or `not_found`, 413 `limit_exceeded`, 401 `unauthorized`, 403 `forbidden` (bad or expired download link), 500 `internal`, and 400 for other engine errors.
+
+### Deploy
+
+Deploy only from a clean checkout of `main` that matches `origin/main`.
+
+```bash
+# 1. Create the R2 bucket (once).
+npx wrangler r2 bucket create sprite-engine-files
+
+# 2. Lifecycle rules (once): exports expire after 7 days, uploads after 1 day.
+npx wrangler r2 bucket lifecycle add sprite-engine-files expire-exports exports/ --expire-days 7
+npx wrangler r2 bucket lifecycle add sprite-engine-files expire-uploads uploads/ --expire-days 1
+
+# 3. Secrets (once, and again to rotate). Paste the values when prompted.
+npx wrangler secret put API_KEYS          # {"<key_id>":"<sha256 hex>", ...}
+openssl rand -base64 48 | npx wrangler secret put FILE_URL_SECRET
+
+# 4. Deploy.
+npm run deploy
+```
+
+Changing `FILE_URL_SECRET` invalidates every download link already handed out.
