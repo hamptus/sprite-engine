@@ -7,8 +7,10 @@
 pub mod apply;
 pub mod error;
 pub mod ops;
+pub mod read;
 pub mod record;
 pub mod refs;
+pub mod render;
 pub mod session;
 
 pub use error::{EngineError, ErrorCode};

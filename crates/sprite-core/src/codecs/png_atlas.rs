@@ -18,11 +18,15 @@ fn png_err(msg: impl Into<String>) -> SpriteError {
     }
 }
 
+/// Encodes `canvas` as an RGBA PNG, scaled up by `scale` with nearest neighbor. At scale 1 the
+/// canvas is encoded in place, with no copy.
 pub fn encode_png_canvas(canvas: &CanvasBuffer, scale: u32) -> Result<Vec<u8>, SpriteError> {
+    let scaled_copy;
     let scaled = if scale > 1 {
-        canvas.scale_integer(scale)?
+        scaled_copy = canvas.scale_integer(scale)?;
+        &scaled_copy
     } else {
-        canvas.clone()
+        canvas
     };
     let mut out = Vec::new();
     {

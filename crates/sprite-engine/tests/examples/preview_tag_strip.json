@@ -1,0 +1,21 @@
+{
+  "description": "Animate a bouncing dot over three frames, tag them, and preview the tag as a labeled strip with onion skin.",
+  "create": { "width": 16, "height": 16, "palette": "pico-8" },
+  "ops": [
+    { "op": "add_frame" },
+    { "op": "add_frame" },
+    { "op": "add_tag", "name": "bounce", "from": 0, "to": 2 },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 0 }, "from": [6, 2], "to": [9, 5], "color": "#ff004d", "filled": true },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 1 }, "from": [6, 7], "to": [9, 10], "color": "#ff004d", "filled": true },
+    { "op": "rect", "target": { "layer": "Layer 1", "frame": 2 }, "from": [6, 11], "to": [9, 14], "color": "#ff004d", "filled": true }
+  ],
+  "preview": {
+    "frames": { "tag": "bounce" },
+    "layout": "strip",
+    "scale": 8,
+    "grid": true,
+    "checkerboard": true,
+    "onion": { "prev": 1, "next": 0 },
+    "frame_labels": true
+  }
+}

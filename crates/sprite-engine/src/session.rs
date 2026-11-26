@@ -4,7 +4,9 @@ use crate::{
     apply::apply_op,
     error::EngineError,
     ops::{BlendModeSpec, DirectionSpec, Op},
+    read::{ReadRequest, ReadResult},
     refs::{parse_hex_color, resolve_color, ColorRef},
+    render::{PreviewOptions, RenderedImage},
 };
 pub use crate::record::UndoRecord;
 use schemars::JsonSchema;
@@ -108,6 +110,11 @@ pub struct SpriteSummary {
     pub layers: Vec<LayerSummary>,
     pub tags: Vec<TagSummary>,
     pub palette_size: usize,
+    /// In indexed mode, the palette index that means transparent. When a sprite is created with
+    /// an opaque first color, a transparent entry is put at index 0 and the given colors start at
+    /// index 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparent_index: Option<u8>,
     /// Bytes of cel data the sprite holds, out of a 32 MB cap.
     pub cel_bytes: u64,
     /// The active selection, or `None` when nothing is selected.
@@ -277,6 +284,16 @@ impl Session {
         Ok(inverse)
     }
 
+    /// Renders a PNG preview. Read only: the sprite is unchanged and no record is produced.
+    pub fn render(&self, opts: &PreviewOptions) -> Result<RenderedImage, EngineError> {
+        crate::render::render(&self.doc, opts)
+    }
+
+    /// Reads the sprite's structure, palette, or a pixel region. Read only.
+    pub fn read(&self, req: &ReadRequest) -> Result<ReadResult, EngineError> {
+        crate::read::read(self, req)
+    }
+
     /// Overview of the sprite: size, frames, layers, tags, palette, and memory use.
     pub fn summary(&self) -> SpriteSummary {
         let doc = &self.doc;
@@ -318,6 +335,7 @@ impl Session {
                 })
                 .collect(),
             palette_size: doc.palette.len(),
+            transparent_index: crate::read::transparent_index(doc),
             cel_bytes: doc.cel_pixel_bytes(),
             selection: doc.selection().and_then(|m| {
                 let (x, y, width, height) = m.bounds()?;

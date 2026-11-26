@@ -7,6 +7,8 @@ use sprite_core::{
 use sprite_engine::{
     error::ErrorCode,
     ops::Op,
+    read::ReadRequest,
+    render::PreviewOptions,
     session::{CreateSpec, CreatedRef, Session, UndoRecord},
 };
 use std::path::Path;
@@ -403,6 +405,16 @@ fn ops_deserialize_from_documented_json() {
             let parsed: Vec<Op> = serde_json::from_value(list.clone())
                 .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             s.apply(&parsed, None).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        }
+        if let Some(preview) = value.get("preview") {
+            let opts: PreviewOptions = serde_json::from_value(preview.clone())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            s.render(&opts).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
+        }
+        if let Some(request) = value.get("read") {
+            let req: ReadRequest = serde_json::from_value(request.clone())
+                .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            s.read(&req).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
         }
         seen += 1;
     }
