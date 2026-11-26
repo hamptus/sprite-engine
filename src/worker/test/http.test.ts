@@ -199,6 +199,18 @@ describe('HTTP API', () => {
     expect((await fetchWorker(url)).status).toBe(200);
   });
 
+  it('import_refuses_project_files', async () => {
+    // A stored project (magic "SPST") or raw project JSON is the service's storage format, not an import format.
+    for (const text of ['SPST\x01not-really-zlib', '{"name":"Sprite","width":4}']) {
+      const res = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: btoa(text) } }));
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { code: string; message: string; details: { supported: string[] } };
+      expect(body.code).toBe('invalid_input');
+      expect(body.message).toContain('Supported formats');
+      expect(body.details.supported).toContain('aseprite');
+    }
+  });
+
   it('upload_then_import_aseprite_fixture', async () => {
     const upload = await fetchWorker('/v1/uploads', authed(TOKEN_A, { body: fromBase64(DURATIONS_ASEPRITE_BASE64), headers: { 'content-type': 'application/octet-stream' } }));
     expect(upload.status).toBe(201);

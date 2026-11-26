@@ -86,8 +86,8 @@ pub struct CreateSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ImportFormat {
-    /// Detect the format from the file's first bytes: `.aseprite`/`.ase`, PNG (one frame), GIF,
-    /// or a `.spritestudio` project. The default.
+    /// Detect the format from the file's first bytes: `.aseprite`/`.ase`, PNG (one frame), or GIF.
+    /// The default.
     #[default]
     Auto,
     /// An Aseprite `.aseprite` or `.ase` file. Data the engine cannot keep is reported in the
@@ -444,6 +444,14 @@ impl Session {
     /// be kept. Files over the caps (1024 px per side, 512 frames, 256 layers, 32 MB of pixels)
     /// fail with `limit_exceeded`; unreadable files fail with `decode_failed`.
     pub fn import(bytes: &[u8], spec: &ImportSpec) -> Result<(Session, Vec<String>), EngineError> {
+        // Projects are the service's own storage format: a serialized document that skips every
+        // decoder check, so callers may not submit one.
+        if bytes.starts_with(b"SPST") || bytes.starts_with(b"{") {
+            return Err(EngineError::invalid(
+                "This file is a sprite project or JSON, which cannot be imported. Supported formats: .aseprite or .ase, PNG, GIF, and PNG sprite sheets (format \"sheet\"); palette files (.gpl, .pal, .hex) replace an existing sprite's palette.",
+            )
+            .with_details(serde_json::json!({ "supported": ["aseprite", "png", "gif", "sheet", "palette_gpl", "palette_pal", "palette_hex"] })));
+        }
         let name = import_name(&spec.filename);
         let (mut doc, mut warnings) = match &spec.format {
             ImportFormat::Auto => {

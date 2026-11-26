@@ -1069,7 +1069,7 @@
       "description": "File format of an import.",
       "oneOf": [
         {
-          "description": "Detect the format from the file's first bytes: `.aseprite`/`.ase`, PNG (one frame), GIF, or a `.spritestudio` project. The default.",
+          "description": "Detect the format from the file's first bytes: `.aseprite`/`.ase`, PNG (one frame), or GIF. The default.",
           "type": "string",
           "enum": [
             "auto"

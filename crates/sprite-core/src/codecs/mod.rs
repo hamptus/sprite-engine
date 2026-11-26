@@ -7,8 +7,9 @@ pub mod svg_codec;
 
 use crate::{document::Document, error::SpriteError};
 
-/// Auto-detects file format from magic bytes and loads a `Document`, plus warnings for any data
-/// that was dropped while decoding.
+/// Auto-detects file format from magic bytes (`.aseprite`, PNG, or GIF) and loads a `Document`,
+/// plus warnings for any data that was dropped while decoding. Projects are not detected: they are
+/// a storage format, loaded only with `project::load_project_bytes`, never imported.
 pub fn import_any_document(
     filename: &str,
     bytes: &[u8],
@@ -22,9 +23,6 @@ pub fn import_any_document(
         .filter(|s| !s.is_empty())
         .unwrap_or("Imported");
 
-    if bytes.starts_with(b"SPST") || bytes.starts_with(b"{") {
-        return project::load_project_bytes(bytes).map(|d| (d, Vec::new()));
-    }
     if bytes.len() >= 6 && u16::from_le_bytes([bytes[4], bytes[5]]) == 0xA5E0 {
         return aseprite::decode_aseprite_with_warnings(base_name, bytes);
     }

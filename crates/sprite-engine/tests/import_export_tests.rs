@@ -538,3 +538,19 @@ fn export_job_over_budget_fails_then_stops() {
     assert_eq!(err.code, ErrorCode::LimitExceeded);
     assert!(job.next_file().unwrap().is_none());
 }
+
+#[test]
+fn import_refuses_projects_and_json() {
+    let project = session(4, 4).save().unwrap();
+    let uncompressed = br#"{"name":"x"}"#.to_vec();
+    for bytes in [project.clone(), uncompressed] {
+        for format in [json!("auto"), json!("aseprite"), json!("png")] {
+            let err = import(&bytes, json!({ "format": format })).err().expect("refused");
+            assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
+            assert!(err.message.contains("Supported formats"), "{}", err.message);
+            assert_eq!(err.details.as_ref().unwrap()["supported"][0], "aseprite");
+        }
+    }
+    // Loading a saved project, the storage path, still works.
+    assert!(Session::load(&project).is_ok());
+}
