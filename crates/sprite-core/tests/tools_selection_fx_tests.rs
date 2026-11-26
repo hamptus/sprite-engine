@@ -301,7 +301,7 @@ fn floating_clipboard_and_rotsprite_rotation() {
 #[test]
 fn pixel_fx_outline_adjustments_and_history_undo_redo() {
     let mut doc = Document::new("FX", 8, 8, ColorMode::Rgba).unwrap();
-    let mut history = HistoryStack::new(50);
+    let mut history = HistoryStack::new(50, 32 * 1024 * 1024);
     let lid = doc.active_layer_id;
 
     history.record("Initial", &doc);

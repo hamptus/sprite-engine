@@ -1,10 +1,11 @@
 use crate::{
     blend::{blend_pixel, BlendMode},
     canvas::CanvasBuffer,
-    error::SpriteError,
+    error::{validate_dimensions, SpriteError},
     userdata::UserData,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub const ASE_TILE_INDEX_MASK: u32 = 0x1fff_ffff;
 pub const ASE_TILE_FLIP_X: u32 = 0x2000_0000;
@@ -68,8 +69,9 @@ pub struct Tileset {
     pub name: String,
     pub tile_width: u32,
     pub tile_height: u32,
-    /// `tiles[0]` is always the empty transparent tile.
-    pub tiles: Vec<CanvasBuffer>,
+    /// `tiles[0]` is always the empty transparent tile. Tiles are shared copy-on-write, so cloning
+    /// a tileset copies no pixels; mutate a tile through `Arc::make_mut`.
+    pub tiles: Vec<Arc<CanvasBuffer>>,
     /// Aseprite tileset flags. Bit 4 (tile 0 is the empty tile) is set for new tilesets. Bits 1 and 2
     /// are recomputed when saving.
     #[serde(default = "default_tileset_flags")]
@@ -109,7 +111,8 @@ pub struct ExternalTilesetRef {
 
 impl Tileset {
     pub fn new(id: u32, name: impl Into<String>, tile_width: u32, tile_height: u32) -> Result<Self, SpriteError> {
-        let empty = CanvasBuffer::new(tile_width, tile_height)?;
+        validate_dimensions(tile_width, tile_height)?;
+        let empty = Arc::new(CanvasBuffer::new(tile_width, tile_height)?);
         Ok(Self {
             id,
             name: name.into(),
@@ -131,7 +134,7 @@ impl Tileset {
                 height: tile.height(),
             });
         }
-        self.tiles.push(tile);
+        self.tiles.push(Arc::new(tile));
         Ok((self.tiles.len() - 1) as u32)
     }
 
@@ -147,7 +150,7 @@ impl Tileset {
                 height: tile.height(),
             });
         }
-        self.tiles[index as usize] = tile;
+        self.tiles[index as usize] = Arc::new(tile);
         Ok(())
     }
 }

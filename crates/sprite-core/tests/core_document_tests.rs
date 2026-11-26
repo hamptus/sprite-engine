@@ -244,7 +244,7 @@ fn tilemap_layer_and_onion_skin_compositing() {
     // Reference layer renders only when include_guides/reference is active
     let mut ref_buf = CanvasBuffer::new(8, 8).unwrap();
     ref_buf.set_pixel(5, 5, Rgba::new(10, 200, 10, 255));
-    let ref_id = doc.add_reference_layer("Sketch", ReferenceImage { buffer: ref_buf }).unwrap();
+    let ref_id = doc.add_reference_layer("Sketch", ReferenceImage::new(ref_buf)).unwrap();
     assert!(ref_id > 0);
     assert_eq!(doc.composite_frame(1, true).get_pixel(5, 5).g, 200);
     assert_eq!(doc.composite_frame(1, false).get_pixel(5, 5), Rgba::TRANSPARENT);

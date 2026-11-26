@@ -2,12 +2,13 @@ use crate::{
     blend::{blend_pixel, mul_un8, BlendMode},
     canvas::CanvasBuffer,
     color::Rgba,
-    error::{validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, check_layers, validate_dimensions, SpriteError},
     palette::Palette,
     tilemap::{TileGrid, TileRef, Tileset},
     userdata::UserData,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub type LayerId = u32;
 
@@ -283,7 +284,14 @@ fn scale_slice_size(size: u32, factor: f32) -> u32 {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceImage {
-    pub buffer: CanvasBuffer,
+    /// Shared copy-on-write, like cel images.
+    pub buffer: Arc<CanvasBuffer>,
+}
+
+impl ReferenceImage {
+    pub fn new(buffer: CanvasBuffer) -> Self {
+        Self { buffer: Arc::new(buffer) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,7 +305,9 @@ pub enum LayerKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CelData {
     Empty,
-    Image(CanvasBuffer),
+    /// Pixels shared copy-on-write: cloning a cel, layer, or document copies no pixels, and
+    /// mutating paths go through `Arc::make_mut`, which copies only a buffer that is shared.
+    Image(Arc<CanvasBuffer>),
     Linked { source_frame: usize },
     Tilemap(TileGrid),
 }
@@ -390,7 +400,7 @@ impl Cel {
             z_index: 0,
             x: 0,
             y: 0,
-            data: CelData::Image(buf),
+            data: CelData::Image(Arc::new(buf)),
             extra: None,
             user_data: UserData::default(),
         }
@@ -553,6 +563,8 @@ impl Document {
         grid: GridConfig,
     ) -> Result<Self, SpriteError> {
         validate_dimensions(width, height)?;
+        check_frames(frames.len())?;
+        check_layers(layers.len())?;
         let frames = if frames.is_empty() {
             vec![Frame { duration_ms: 100 }]
         } else {
@@ -560,6 +572,7 @@ impl Document {
         };
         let mut layers = layers;
         if layers.is_empty() {
+            check_cel_bytes(width as u64 * height as u64 * 4 * frames.len() as u64)?;
             let mut cels = Vec::with_capacity(frames.len());
             for _ in 0..frames.len() {
                 cels.push(Cel::with_image(CanvasBuffer::new(width, height)?));
@@ -633,6 +646,9 @@ impl Document {
     /// frame counts, acyclic layer parenting, linked cel targets, and tilemap dimensions).
     pub fn validate(&self) -> Result<(), SpriteError> {
         validate_dimensions(self.width, self.height)?;
+        check_frames(self.frames.len())?;
+        check_layers(self.layers.len())?;
+        check_cel_bytes(self.cel_pixel_bytes())?;
         if self.frames.is_empty() {
             return Err(SpriteError::InvalidArgument {
                 message: "Document must have at least one frame".into(),
@@ -799,6 +815,69 @@ impl Document {
         id
     }
 
+    /// RGBA bytes of one full-canvas image cel at the current size.
+    fn image_cel_bytes(&self) -> u64 {
+        self.width as u64 * self.height as u64 * 4
+    }
+
+    /// Total RGBA bytes of pixel data the sprite holds: every image cel, every tileset tile, and
+    /// every reference image. A linked cel points at its source cel and adds nothing, so linked cels
+    /// count once. Image cels that share one buffer copy-on-write (after duplicating a frame or a
+    /// layer) still count once per cel, because an edit splits them, so this is the most memory the
+    /// sprite can need without passing another cap check. Capped at `MAX_CEL_BYTES`.
+    pub fn cel_pixel_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        self.for_each_pixel_buffer(|buf| total += buf.raw_rgba().len() as u64);
+        total
+    }
+
+    /// Visits every pixel buffer the document holds: image cels in layer then frame order,
+    /// reference images, then tileset tiles. Used to measure memory and sharing.
+    pub fn for_each_pixel_buffer(&self, mut f: impl FnMut(&Arc<CanvasBuffer>)) {
+        for layer in &self.layers {
+            for cel in &layer.cels {
+                if let CelData::Image(buf) = &cel.data {
+                    f(buf);
+                }
+            }
+            if let Some(reference) = &layer.reference {
+                f(&reference.buffer);
+            }
+        }
+        for ts in &self.tilesets {
+            for tile in &ts.tiles {
+                f(tile);
+            }
+        }
+    }
+
+    /// Pixel bytes held by one layer's image cels and reference image.
+    fn layer_pixel_bytes(layer: &Layer) -> u64 {
+        let cels: u64 = layer
+            .cels
+            .iter()
+            .map(|c| match &c.data {
+                CelData::Image(buf) => buf.raw_rgba().len() as u64,
+                _ => 0,
+            })
+            .sum();
+        cels + layer.reference.as_ref().map_or(0, |r| r.buffer.raw_rgba().len() as u64)
+    }
+
+    /// Pixel bytes held by tileset tiles.
+    fn tileset_pixel_bytes(&self) -> u64 {
+        self.tilesets
+            .iter()
+            .flat_map(|ts| ts.tiles.iter())
+            .map(|t| t.raw_rgba().len() as u64)
+            .sum()
+    }
+
+    /// Fails with `LimitExceeded` when adding `additional` pixel bytes would pass `MAX_CEL_BYTES`.
+    fn check_added_pixel_bytes(&self, additional: u64) -> Result<(), SpriteError> {
+        check_cel_bytes(self.cel_pixel_bytes().saturating_add(additional))
+    }
+
     #[inline]
     pub fn width(&self) -> u32 {
         self.width
@@ -930,7 +1009,7 @@ impl Document {
         if let Some(layer) = self.layer_mut(layer_id) {
             if let Some(cel) = layer.cels.get_mut(src_frame) {
                 if let CelData::Image(buf) = &mut cel.data {
-                    for chunk in buf.raw_rgba_mut().chunks_exact_mut(4) {
+                    for chunk in Arc::make_mut(buf).raw_rgba_mut().chunks_exact_mut(4) {
                         if chunk[3] == 0 {
                             continue;
                         }
@@ -966,7 +1045,7 @@ impl Document {
         for layer in &mut self.layers {
             for cel in &mut layer.cels {
                 if let CelData::Image(buf) = &mut cel.data {
-                    for chunk in buf.raw_rgba_mut().chunks_exact_mut(4) {
+                    for chunk in Arc::make_mut(buf).raw_rgba_mut().chunks_exact_mut(4) {
                         if chunk[3] == 0 {
                             continue;
                         }
@@ -1006,6 +1085,8 @@ impl Document {
                 return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
             }
         }
+        check_layers(self.layers.len() + 1)?;
+        self.check_added_pixel_bytes(self.image_cel_bytes() * self.frames.len() as u64)?;
         let id = self.alloc_id();
         let mut cels = Vec::with_capacity(self.frames.len());
         for _ in 0..self.frames.len() {
@@ -1045,6 +1126,7 @@ impl Document {
                 return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
             }
         }
+        check_layers(self.layers.len() + 1)?;
         let id = self.alloc_id();
         self.layers.push(Layer {
             id,
@@ -1082,6 +1164,8 @@ impl Document {
                 return Err(SpriteError::IncompatibleLayerKind { layer_id: pid });
             }
         }
+        check_layers(self.layers.len() + 1)?;
+        self.check_added_pixel_bytes(tile_width as u64 * tile_height as u64 * 4)?;
         let tileset_id = self.alloc_id();
         let name_str = name.into();
         let tileset = Tileset::new(tileset_id, format!("{name_str} Tileset"), tile_width, tile_height)?;
@@ -1121,6 +1205,8 @@ impl Document {
         name: impl Into<String>,
         reference: ReferenceImage,
     ) -> Result<LayerId, SpriteError> {
+        check_layers(self.layers.len() + 1)?;
+        self.check_added_pixel_bytes(reference.buffer.raw_rgba().len() as u64)?;
         let id = self.alloc_id();
         self.layers.push(Layer {
             id,
@@ -1145,6 +1231,7 @@ impl Document {
     }
 
     pub fn add_tile_to_tileset(&mut self, tileset_id: u32, tile: CanvasBuffer) -> Result<u32, SpriteError> {
+        self.check_added_pixel_bytes(tile.raw_rgba().len() as u64)?;
         let ts = self
             .tileset_mut(tileset_id)
             .ok_or(SpriteError::TilesetNotFound { tileset_id })?;
@@ -1229,6 +1316,9 @@ impl Document {
             .iter()
             .position(|l| l.id == layer_id)
             .ok_or(SpriteError::LayerNotFound { layer_id })?;
+        check_layers(self.layers.len() + 1)?;
+        self.check_added_pixel_bytes(Self::layer_pixel_bytes(&self.layers[idx]))?;
+        // Shares the source layer's pixels copy-on-write.
         let mut cloned = self.layers[idx].clone();
         let new_id = self.alloc_id();
         cloned.id = new_id;
@@ -1310,6 +1400,10 @@ impl Document {
         }
 
         let frame_count = self.frames.len();
+        let freed = Self::layer_pixel_bytes(&self.layers[idx]) + Self::layer_pixel_bytes(&self.layers[idx - 1]);
+        check_cel_bytes(
+            (self.cel_pixel_bytes() - freed).saturating_add(self.image_cel_bytes() * frame_count as u64),
+        )?;
         let mut merged_cels = Vec::with_capacity(frame_count);
         for f in 0..frame_count {
             let mut canvas = CanvasBuffer::new(self.width, self.height)?;
@@ -1326,6 +1420,7 @@ impl Document {
 
     pub fn flatten_visible_layers(&mut self) -> Result<LayerId, SpriteError> {
         let frame_count = self.frames.len();
+        check_cel_bytes(self.tileset_pixel_bytes() + self.image_cel_bytes() * frame_count as u64)?;
         let mut cels = Vec::with_capacity(frame_count);
         for f in 0..frame_count {
             cels.push(Cel::with_image(self.composite_frame(f, false)));
@@ -1413,10 +1508,14 @@ impl Document {
             return Err(SpriteError::IncompatibleLayerKind { layer_id });
         }
         if matches!(layer.cels[src].data, CelData::Empty) {
-            layer.cels[src].data = CelData::Image(CanvasBuffer::new(w, h)?);
+            check_cel_bytes(self.cel_pixel_bytes().saturating_add(w as u64 * h as u64 * 4))?;
+            let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+            layer.cels[src].data = CelData::Image(Arc::new(CanvasBuffer::new(w, h)?));
         }
+        let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
         match &mut layer.cels[src].data {
-            CelData::Image(buf) => Ok(buf),
+            // Copies the pixels only when another cel or a history entry shares them.
+            CelData::Image(buf) => Ok(Arc::make_mut(buf)),
             _ => Err(SpriteError::IncompatibleLayerKind { layer_id }),
         }
     }
@@ -1451,9 +1550,28 @@ impl Document {
         let canonical = sorted[0].min(root);
         let w = self.width;
         let h = self.height;
+        let cel_bytes = self.image_cel_bytes();
+        let current_bytes = self.cel_pixel_bytes();
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
         if !matches!(layer.kind, LayerKind::Image | LayerKind::Tilemap { .. }) {
             return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
+        if layer.kind == LayerKind::Image {
+            // The canonical cel may gain a buffer; every other listed cel becomes a link.
+            let canonical_gains = match layer.cels[canonical].data {
+                CelData::Empty => true,
+                CelData::Linked { source_frame } => {
+                    matches!(layer.cels.get(source_frame).map(|c| &c.data), Some(CelData::Image(_)))
+                }
+                _ => false,
+            };
+            let freed = sorted
+                .iter()
+                .filter(|&&f| f != canonical && matches!(layer.cels[f].data, CelData::Image(_)))
+                .count() as u64
+                * cel_bytes;
+            let added = if canonical_gains { cel_bytes } else { 0 };
+            check_cel_bytes((current_bytes + added).saturating_sub(freed))?;
         }
 
         // Ensure canonical frame owns concrete data rather than a link
@@ -1461,7 +1579,7 @@ impl Document {
             let concrete = layer.cels[source_frame].data.clone();
             layer.cels[canonical].data = concrete;
         } else if matches!(layer.cels[canonical].data, CelData::Empty) && layer.kind == LayerKind::Image {
-            layer.cels[canonical].data = CelData::Image(CanvasBuffer::new(w, h)?);
+            layer.cels[canonical].data = CelData::Image(Arc::new(CanvasBuffer::new(w, h)?));
         }
 
         for &f in &sorted {
@@ -1479,7 +1597,12 @@ impl Document {
         if src == frame {
             return Ok(());
         }
+        let current_bytes = self.cel_pixel_bytes();
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if let CelData::Image(buf) = &layer.cels[src].data {
+            check_cel_bytes(current_bytes.saturating_add(buf.raw_rgba().len() as u64))?;
+        }
+        // Shares the source pixels copy-on-write until either cel is edited.
         let cloned_data = layer.cels[src].data.clone();
         layer.cels[frame].data = cloned_data;
         Ok(())
@@ -1499,10 +1622,15 @@ impl Document {
         let src = self.resolve_cel_source_frame(layer_id, frame)?;
         let w = self.width;
         let h = self.height;
+        let cel_bytes = self.image_cel_bytes();
+        let current_bytes = self.cel_pixel_bytes();
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
         match layer.kind {
             LayerKind::Image => {
-                layer.cels[src].data = CelData::Image(CanvasBuffer::new(w, h)?);
+                if !matches!(layer.cels[src].data, CelData::Image(_)) {
+                    check_cel_bytes(current_bytes.saturating_add(cel_bytes))?;
+                }
+                layer.cels[src].data = CelData::Image(Arc::new(CanvasBuffer::new(w, h)?));
             }
             LayerKind::Tilemap { tileset_id } => {
                 let (tw, th) = self
@@ -1553,6 +1681,13 @@ impl Document {
     pub fn add_frame(&mut self, duration_ms: u16) -> Result<usize, SpriteError> {
         let duration_ms = duration_ms.max(1);
         let insert_idx = self.frames.len();
+        check_frames(insert_idx + 1)?;
+        let new_image_cels = self
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::Image && !(l.continuous && insert_idx > 0))
+            .count() as u64;
+        self.check_added_pixel_bytes(new_image_cels * self.image_cel_bytes())?;
         self.frames.push(Frame { duration_ms });
 
         let tileset_dims: Vec<(u32, u32, u32)> = self
@@ -1609,6 +1744,23 @@ impl Document {
                 total: self.frames.len(),
             });
         }
+        check_frames(self.frames.len() + 1)?;
+        let copied_bytes: u64 = self
+            .layers
+            .iter()
+            .filter(|l| l.kind == LayerKind::Image && !l.continuous)
+            .map(|l| {
+                let concrete = match l.cels[source_frame].data {
+                    CelData::Linked { source_frame: sf } => sf,
+                    _ => source_frame,
+                };
+                match l.cels.get(concrete).map(|c| &c.data) {
+                    Some(CelData::Image(buf)) => buf.raw_rgba().len() as u64,
+                    _ => 0,
+                }
+            })
+            .sum();
+        self.check_added_pixel_bytes(copied_bytes)?;
         let duration_ms = self.frames[source_frame].duration_ms;
         let insert_at = source_frame + 1;
         self.frames.insert(insert_at, Frame { duration_ms });
@@ -1881,6 +2033,7 @@ impl Document {
 
     pub fn resize_canvas(&mut self, new_width: u32, new_height: u32, offset_x: i32, offset_y: i32) -> Result<(), SpriteError> {
         validate_dimensions(new_width, new_height)?;
+        self.check_resized_pixel_bytes(new_width, new_height)?;
         let ts_dims: std::collections::HashMap<u32, (u32, u32)> = self
             .tilesets
             .iter()
@@ -1894,7 +2047,7 @@ impl Document {
             for cel in &mut layer.cels {
                 match &mut cel.data {
                     CelData::Image(buf) => {
-                        *buf = buf.resize_canvas(new_width, new_height, offset_x, offset_y)?;
+                        *buf = Arc::new(buf.resize_canvas(new_width, new_height, offset_x, offset_y)?);
                     }
                     CelData::Tilemap(grid) => {
                         let new_cols = new_width.div_ceil(tile_wh.0);
@@ -1920,8 +2073,23 @@ impl Document {
         Ok(())
     }
 
+    /// Checks that every image cel resized to `new_width` x `new_height` still fits `MAX_CEL_BYTES`.
+    fn check_resized_pixel_bytes(&self, new_width: u32, new_height: u32) -> Result<(), SpriteError> {
+        let cel_bytes = self.image_cel_bytes();
+        let current = self.cel_pixel_bytes();
+        let image_cels = self
+            .layers
+            .iter()
+            .flat_map(|l| l.cels.iter())
+            .filter(|c| matches!(c.data, CelData::Image(_)))
+            .count() as u64;
+        let others = current - image_cels * cel_bytes;
+        check_cel_bytes(others.saturating_add(image_cels * new_width as u64 * new_height as u64 * 4))
+    }
+
     pub fn resize_sprite_nearest(&mut self, new_width: u32, new_height: u32) -> Result<(), SpriteError> {
         validate_dimensions(new_width, new_height)?;
+        self.check_resized_pixel_bytes(new_width, new_height)?;
         let sx = new_width as f32 / (self.width.max(1) as f32);
         let sy = new_height as f32 / (self.height.max(1) as f32);
         let ts_dims: std::collections::HashMap<u32, (u32, u32)> = self
@@ -1937,7 +2105,7 @@ impl Document {
             for cel in &mut layer.cels {
                 match &mut cel.data {
                     CelData::Image(buf) => {
-                        *buf = buf.scale_nearest(new_width, new_height)?;
+                        *buf = Arc::new(buf.scale_nearest(new_width, new_height)?);
                     }
                     CelData::Tilemap(grid) => {
                         let new_cols = new_width.div_ceil(tile_wh.0);

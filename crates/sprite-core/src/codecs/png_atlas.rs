@@ -1,7 +1,7 @@
 use crate::{
     canvas::CanvasBuffer,
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind, PlaybackDirection},
-    error::{validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError},
     palette::Palette,
     userdata::UserData,
     blend::BlendMode,
@@ -37,7 +37,18 @@ pub fn encode_png_canvas(canvas: &CanvasBuffer, scale: u32) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+/// Decodes a PNG into a buffer of at most `MAX_BUFFER_DIM` per side (sprite sheets can be wider
+/// than a sprite). `import_png_document` applies the tighter sprite cap.
 pub fn decode_png_canvas(bytes: &[u8]) -> Result<CanvasBuffer, SpriteError> {
+    decode_png_canvas_checked(bytes, validate_buffer_dimensions)
+}
+
+/// Decodes a PNG after `check` accepts its header dimensions, so nothing is allocated for an
+/// image that is too large.
+fn decode_png_canvas_checked(
+    bytes: &[u8],
+    check: fn(u32, u32) -> Result<(), SpriteError>,
+) -> Result<CanvasBuffer, SpriteError> {
     let mut decoder = png::Decoder::new(bytes);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
@@ -46,7 +57,7 @@ pub fn decode_png_canvas(bytes: &[u8]) -> Result<CanvasBuffer, SpriteError> {
     let info = reader.info();
     let width = info.width;
     let height = info.height;
-    validate_dimensions(width, height)?;
+    check(width, height)?;
 
     let mut raw = vec![0u8; reader.output_buffer_size()];
     let out_info = reader
@@ -87,7 +98,7 @@ pub fn decode_png_canvas(bytes: &[u8]) -> Result<CanvasBuffer, SpriteError> {
 }
 
 pub fn import_png_document(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {
-    let canvas = decode_png_canvas(bytes)?;
+    let canvas = decode_png_canvas_checked(bytes, validate_dimensions)?;
     let palette = Palette::quantize_from_canvas(&canvas, 32);
     let w = canvas.width();
     let h = canvas.height();
@@ -530,6 +541,10 @@ pub fn import_spritesheet_grid(
         {
             let cell = sheet.crop(x, y, opts.tile_width, opts.tile_height)?;
             if !opts.skip_empty_tiles || !cell.is_empty() {
+                check_frames(cels.len() + 1)?;
+                check_cel_bytes(
+                    (cels.len() as u64 + 1) * opts.tile_width as u64 * opts.tile_height as u64 * 4,
+                )?;
                 cels.push(Cel::with_image(cell));
                 frames.push(Frame { duration_ms: dur });
             }

@@ -6,7 +6,7 @@ use crate::{
         Cel, CelData, CelExtra, ColorMode, ColorProfile, Document, ExternalFile, Frame, FrameTag,
         GridConfig, Layer, LayerId, LayerKind, PlaybackDirection, RawChunk, Slice, SliceKey,
     },
-    error::{validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, check_layers, validate_dimensions, SpriteError},
     palette::Palette,
     tilemap::{
         ExternalTilesetRef, TileGrid, TileRef, Tileset, ASE_TILE_FLIP_DIAG, ASE_TILE_FLIP_X,
@@ -17,6 +17,7 @@ use crate::{
 use flate2::{read::ZlibDecoder, write::ZlibEncoder, Compression};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
+use std::sync::Arc;
 
 const ASE_FILE_MAGIC: u16 = 0xA5E0;
 const ASE_FRAME_MAGIC: u16 = 0xF1FA;
@@ -1190,6 +1191,10 @@ fn decode_impl(
     let width = r.u16()? as u32;
     let height = r.u16()? as u32;
     validate_dimensions(width, height)?;
+    check_frames(num_frames)?;
+    // Sprite pixel bytes decoded so far, checked against `MAX_CEL_BYTES` before each allocation.
+    let image_cel_bytes = width as u64 * height as u64 * 4;
+    let mut pixel_bytes: u64 = 0;
     let color_depth = r.u16()?;
     let header_flags = r.u32()?;
     let default_speed = r.u16()?.max(1);
@@ -1399,6 +1404,10 @@ fn decode_impl(
                     } else {
                         None
                     };
+                    validate_dimensions(tw, th)?;
+                    let tile_bytes = tw as u64 * th as u64 * 4;
+                    pixel_bytes = pixel_bytes.saturating_add(tile_bytes * num_tiles.max(1) as u64);
+                    check_cel_bytes(pixel_bytes)?;
                     let internal_id = alloc_id();
                     let mut ts = Tileset::new(internal_id, ts_name, tw, th)?;
                     ts.tiles.clear();
@@ -1437,11 +1446,11 @@ fn decode_impl(
                                 return Err(ase_err("Tileset buffer truncated"));
                             }
                             let slice = rgba_all[start..end].to_vec();
-                            ts.tiles.push(CanvasBuffer::from_rgba_vec(tw, th, slice)?);
+                            ts.tiles.push(Arc::new(CanvasBuffer::from_rgba_vec(tw, th, slice)?));
                         }
                     }
                     if ts.tiles.is_empty() {
-                        ts.tiles.push(CanvasBuffer::new(tw, th)?);
+                        ts.tiles.push(Arc::new(CanvasBuffer::new(tw, th)?));
                     }
                     tilesets.push((external_ts_id, ts));
                     last = LastObject::Tileset {
@@ -1450,6 +1459,7 @@ fn decode_impl(
                     };
                 }
                 CHUNK_LAYER => {
+                    check_layers(layers.len() + 1)?;
                     let flags = cr.u16()?;
                     let layer_type = cr.u16()?;
                     let child_level = cr.u16()?;
@@ -1632,6 +1642,10 @@ fn decode_impl(
                                 continue;
                             }
                             validate_dimensions(cw, ch)?;
+                            if !matches!(layer.cels[frame_idx].data, CelData::Image(_)) {
+                                pixel_bytes = pixel_bytes.saturating_add(image_cel_bytes);
+                                check_cel_bytes(pixel_bytes)?;
+                            }
                             let raw_pixels = if cel_type == 2 {
                                 zlib_decompress(rem, MAX_DECOMPRESSED_BYTES)?
                             } else {
@@ -1664,7 +1678,7 @@ fn decode_impl(
                                 z_index,
                                 x: 0,
                                 y: 0,
-                                data: CelData::Image(full),
+                                data: CelData::Image(Arc::new(full)),
                                 extra: None,
                                 user_data: UserData::default(),
                             };
@@ -2019,11 +2033,18 @@ fn decode_impl(
     }
 
     // Materialize empty image cels into blank CanvasBuffers for consistent layer structure
+    let empty_image_cels = layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Image)
+        .flat_map(|l| l.cels.iter())
+        .filter(|c| matches!(c.data, CelData::Empty))
+        .count() as u64;
+    check_cel_bytes(pixel_bytes.saturating_add(empty_image_cels * image_cel_bytes))?;
     for layer in &mut layers {
         if layer.kind == LayerKind::Image {
             for cel in &mut layer.cels {
                 if matches!(cel.data, CelData::Empty) {
-                    cel.data = CelData::Image(CanvasBuffer::new(width, height)?);
+                    cel.data = CelData::Image(Arc::new(CanvasBuffer::new(width, height)?));
                 }
             }
         }

@@ -3,7 +3,7 @@ use crate::{
     canvas::CanvasBuffer,
     color::Rgba,
     document::{Cel, ColorMode, Document, Frame, GridConfig, Layer, LayerKind},
-    error::{validate_dimensions, SpriteError},
+    error::{check_cel_bytes, check_frames, validate_buffer_dimensions, validate_dimensions, SpriteError},
     palette::Palette,
     userdata::UserData,
 };
@@ -41,7 +41,7 @@ pub fn encode_gif(doc: &Document, opts: &GifExportOptions) -> Result<Vec<u8>, Sp
             width: scaled_w,
             height: u32::MAX,
         })?;
-    validate_dimensions(scaled_w, scaled_h)?;
+    validate_buffer_dimensions(scaled_w, scaled_h)?;
     let out_w = scaled_w as u16;
     let out_h = scaled_h as u16;
 
@@ -141,6 +141,9 @@ pub fn decode_gif(name: &str, bytes: &[u8]) -> Result<Document, SpriteError> {
         .read_next_frame()
         .map_err(|e| gif_err(format!("Corrupt GIF frame data: {e}")))?
     {
+        // Each GIF frame becomes one full-canvas cel, so check both caps before decoding it.
+        check_frames(cels.len() + 1)?;
+        check_cel_bytes((cels.len() as u64 + 1) * width as u64 * height as u64 * 4)?;
         let prev_backup = accumulator.clone();
         let fx = frame.left as i32;
         let fy = frame.top as i32;

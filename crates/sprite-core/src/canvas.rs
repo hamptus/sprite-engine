@@ -1,6 +1,6 @@
 use crate::{
     color::Rgba,
-    error::{validate_dimensions, SpriteError},
+    error::{validate_buffer_dimensions, SpriteError},
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ pub struct CanvasBuffer {
 
 impl CanvasBuffer {
     pub fn new(width: u32, height: u32) -> Result<Self, SpriteError> {
-        validate_dimensions(width, height)?;
+        validate_buffer_dimensions(width, height)?;
         let byte_len = (width as usize)
             .checked_mul(height as usize)
             .and_then(|px| px.checked_mul(4))
@@ -26,7 +26,7 @@ impl CanvasBuffer {
     }
 
     pub fn from_rgba_vec(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, SpriteError> {
-        validate_dimensions(width, height)?;
+        validate_buffer_dimensions(width, height)?;
         let expected = (width as usize) * (height as usize) * 4;
         if pixels.len() != expected {
             return Err(SpriteError::InvalidArgument {
