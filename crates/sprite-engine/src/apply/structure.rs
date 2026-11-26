@@ -201,6 +201,7 @@ pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) 
                 }
             })
         }
+        other => Err(EngineError::internal(format!("'{}' is not a structural operation", other.name()))),
     }
 }
 

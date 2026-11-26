@@ -5,6 +5,11 @@ use crate::refs::{ColorRef, FrameSel, LayerRef, Target};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sprite_core::{blend::BlendMode, document::PlaybackDirection};
+use std::collections::BTreeMap;
+
+/// A canvas pixel position `[x, y]`. (0, 0) is the top-left pixel. Values are clamped to
+/// -4096..=4096; anything off the canvas is skipped unless `tiled` wraps it.
+pub type Point = [i32; 2];
 
 /// The kind of a new layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
@@ -173,6 +178,151 @@ pub enum ObjectRef {
         /// Tileset id, as returned when its tilemap layer was created.
         id: u32,
     },
+}
+
+fn default_brush_size() -> u8 {
+    1
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The tip stamped at every pixel of a drawing operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BrushSpec {
+    /// Brush diameter in pixels, 1..=64. Defaults to 1.
+    #[serde(default = "default_brush_size")]
+    pub size: u8,
+    /// `"square"` (default) or `"circle"`.
+    #[serde(default)]
+    pub shape: BrushShapeSpec,
+}
+
+/// Brush tip shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushShapeSpec {
+    /// A filled square (the default).
+    #[default]
+    Square,
+    /// A filled circle.
+    Circle,
+}
+
+/// How drawn pixels combine with the pixels already on the cel.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InkSpec {
+    /// Replace pixels with the color, alpha included (the default).
+    #[default]
+    Simple,
+    /// Recolor only pixels that are not transparent, keeping their alpha.
+    LockAlpha,
+    /// Move pixels whose color is in `ramp` one step along it; other pixels stay. The op's
+    /// `color` is ignored. Each pixel steps at most once per operation.
+    Shading {
+        /// At least two colors, ordered dark to light.
+        ramp: Vec<ColorRef>,
+        /// `"lighten"` steps toward the end of the ramp, `"darken"` toward the start.
+        direction: ShadeDirection,
+    },
+}
+
+/// Direction a shading ink steps along its ramp.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadeDirection {
+    /// One step toward the last (lightest) ramp color.
+    Lighten,
+    /// One step toward the first (darkest) ramp color.
+    Darken,
+}
+
+/// Mirror drawing across vertical and/or horizontal axes.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SymmetrySpec {
+    /// Mirror left and right across the vertical axis at `axis_x`.
+    #[serde(default)]
+    pub horizontal: bool,
+    /// Mirror top and bottom across the horizontal axis at `axis_y`.
+    #[serde(default)]
+    pub vertical: bool,
+    /// X of the vertical axis, measured on pixel edges: on a sprite 8 wide the default 4.0
+    /// mirrors x 0 to x 7. A multiple of 0.5 from 0 to the width. Defaults to width / 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_x: Option<f32>,
+    /// Y of the horizontal axis, measured on pixel edges. A multiple of 0.5 from 0 to the
+    /// height. Defaults to height / 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis_y: Option<f32>,
+}
+
+/// Wrap drawing around the canvas edges, for seamless tiles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TiledSpec {
+    /// No wrapping: pixels off the canvas are skipped.
+    #[default]
+    None,
+    /// Wrap left and right edges.
+    X,
+    /// Wrap top and bottom edges.
+    Y,
+    /// Wrap both.
+    Both,
+}
+
+/// Which pixels a fill compares against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FillSample {
+    /// Only the target cel (the default).
+    #[default]
+    Layer,
+    /// The visible image of the whole frame, all layers merged.
+    Composite,
+}
+
+/// Gradient shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GradientKindSpec {
+    /// Changes along the line from `from` to `to` (the default).
+    #[default]
+    Linear,
+    /// Rings around `from`, reaching the second color at the distance to `to`.
+    Radial,
+}
+
+/// How a gradient is reduced to two colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DitherSpec {
+    /// Smooth blend between the two colors (the default). In indexed mode each pixel snaps to
+    /// the nearest palette color.
+    #[default]
+    None,
+    /// Only the two colors, ordered 2x2 Bayer pattern.
+    Bayer2,
+    /// Only the two colors, ordered 4x4 Bayer pattern.
+    Bayer4,
+    /// Only the two colors, ordered 8x8 Bayer pattern.
+    Bayer8,
+    /// Only the two colors, checkerboard in the middle of the ramp.
+    Checker,
+}
+
+/// An inclusive rectangle between two corners.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RectArea {
+    /// One corner `[x, y]`.
+    pub from: Point,
+    /// The opposite corner `[x, y]` (inclusive).
+    pub to: Point,
 }
 
 /// One edit to the sprite. A batch of operations applies atomically: if any fails, none apply.
@@ -353,6 +503,241 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         properties: Option<serde_json::Map<String, serde_json::Value>>,
     },
+    /// Sets individual pixels. Points are not joined; use `line` for that.
+    Pixels {
+        /// The image cel to draw on.
+        target: Target,
+        /// Pixels to set, as `[x, y]`. At most 65536.
+        points: Vec<Point>,
+        /// Color to draw. `"transparent"` erases.
+        color: ColorRef,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0
+    /// of each row is at `x`. `.` and space are skipped; every other character must be a key of
+    /// `legend`.
+    PixelsGrid {
+        /// The image cel to draw on.
+        target: Target,
+        /// Canvas x of the first character of each row.
+        x: i32,
+        /// Canvas y of the first row.
+        y: i32,
+        /// Rows of characters, top to bottom. At most 2048 rows of 2048 characters.
+        rows: Vec<String>,
+        /// Color of each character, such as `{ "#": "#000000", "s": { "index": 3 } }`.
+        legend: BTreeMap<char, ColorRef>,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws a straight line (Bresenham), both ends included. At most 8192 pixels long.
+    Line {
+        /// The image cel to draw on.
+        target: Target,
+        /// Start `[x, y]`.
+        from: Point,
+        /// End `[x, y]`.
+        to: Point,
+        /// Color to draw.
+        color: ColorRef,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws a rectangle between two corners, both included.
+    Rect {
+        /// The image cel to draw on.
+        target: Target,
+        /// One corner `[x, y]`.
+        from: Point,
+        /// The opposite corner `[x, y]`.
+        to: Point,
+        /// Color to draw.
+        color: ColorRef,
+        /// Fill the inside instead of drawing the outline.
+        #[serde(default)]
+        filled: bool,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws the ellipse that fits the rectangle between two corners.
+    Ellipse {
+        /// The image cel to draw on.
+        target: Target,
+        /// One corner of the bounding box `[x, y]`.
+        from: Point,
+        /// The opposite corner `[x, y]`.
+        to: Point,
+        /// Color to draw.
+        color: ColorRef,
+        /// Fill the inside instead of drawing the outline.
+        #[serde(default)]
+        filled: bool,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws a closed polygon through the points (the last joins back to the first).
+    Polygon {
+        /// The image cel to draw on.
+        target: Target,
+        /// Vertices `[x, y]`, 1..=1024 of them.
+        points: Vec<Point>,
+        /// Color to draw.
+        color: ColorRef,
+        /// Fill the inside (even-odd rule) instead of drawing the outline.
+        #[serde(default)]
+        filled: bool,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws a bezier curve from `from` to `to`, bent toward one control point (quadratic) or
+    /// two (cubic). At most 8192 pixels long.
+    Curve {
+        /// The image cel to draw on.
+        target: Target,
+        /// Start `[x, y]`.
+        from: Point,
+        /// End `[x, y]`.
+        to: Point,
+        /// One or two control points `[x, y]`.
+        control: Vec<Point>,
+        /// Color to draw.
+        color: ColorRef,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Flood fills from a pixel, like the paint bucket.
+    Fill {
+        /// The image cel to draw on.
+        target: Target,
+        /// Seed pixel `[x, y]`. A seed off the canvas fills nothing.
+        at: Point,
+        /// Fill color.
+        color: ColorRef,
+        /// `true` (default) fills the connected area (4-way); `false` replaces every matching
+        /// pixel on the cel.
+        #[serde(default = "default_true")]
+        contiguous: bool,
+        /// Largest per-channel difference from the seed color that still counts as a match,
+        /// 0..=255. Defaults to 0 (exact).
+        #[serde(default)]
+        tolerance: u8,
+        /// Match against `"layer"` (default, the target cel) or `"composite"` (all visible
+        /// layers merged).
+        #[serde(default)]
+        sample: FillSample,
+    },
+    /// Fills the whole cel with a two-color gradient from `from` (first color) to `to` (second
+    /// color).
+    Gradient {
+        /// The image cel to draw on.
+        target: Target,
+        /// Where the first color is at full strength `[x, y]`.
+        from: Point,
+        /// Where the second color is at full strength `[x, y]`.
+        to: Point,
+        /// The two colors.
+        colors: [ColorRef; 2],
+        /// `"linear"` (default) or `"radial"`.
+        #[serde(default)]
+        kind: GradientKindSpec,
+        /// `"none"` (default, smooth), `"bayer2"`, `"bayer4"`, `"bayer8"`, or `"checker"`.
+        #[serde(default)]
+        dither: DitherSpec,
+        /// Only fill the current selection. Fails with `no_selection` when nothing is selected.
+        #[serde(default)]
+        selection_only: bool,
+    },
+    /// Erases pixels to transparent: individual `points`, or a filled `rect`. Give exactly one.
+    Erase {
+        /// The image cel to erase on.
+        target: Target,
+        /// Pixels to erase, as `[x, y]`. At most 65536.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        points: Option<Vec<Point>>,
+        /// A filled rectangle to erase.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rect: Option<RectArea>,
+        /// Brush tip. Defaults to a 1 px square.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        brush: Option<BrushSpec>,
+        /// Mirror the erasing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
 }
 
 impl Op {
@@ -377,6 +762,16 @@ impl Op {
             Op::AddTag { .. } => "add_tag",
             Op::RemoveTag { .. } => "remove_tag",
             Op::SetUserData { .. } => "set_user_data",
+            Op::Pixels { .. } => "pixels",
+            Op::PixelsGrid { .. } => "pixels_grid",
+            Op::Line { .. } => "line",
+            Op::Rect { .. } => "rect",
+            Op::Ellipse { .. } => "ellipse",
+            Op::Polygon { .. } => "polygon",
+            Op::Curve { .. } => "curve",
+            Op::Fill { .. } => "fill",
+            Op::Gradient { .. } => "gradient",
+            Op::Erase { .. } => "erase",
         }
     }
 }

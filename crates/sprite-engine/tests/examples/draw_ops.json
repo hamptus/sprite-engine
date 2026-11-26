@@ -1,0 +1,30 @@
+{
+  "description": "Draw a 16x16 potion bottle with a text grid, shapes, a dithered gradient, shading, and a mirrored highlight.",
+  "create": { "width": 16, "height": 16, "palette": "pico-8" },
+  "ops": [
+    { "op": "add_layer", "name": "sky", "index": 0 },
+    { "op": "gradient", "target": { "layer": "sky" }, "from": [0, 0], "to": [0, 15], "colors": ["#1d2b53", "#7e2553"], "dither": "bayer4" },
+    { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 5, "y": 1,
+      "rows": [
+        "..cc..",
+        "..cc..",
+        ".#..#.",
+        "#....#",
+        "#....#",
+        "#....#",
+        "#....#",
+        ".####."
+      ],
+      "legend": { "#": "#000000", "c": { "index": 4 } } },
+    { "op": "fill", "target": { "layer": "Layer 1" }, "at": [8, 6], "color": { "index": 8 } },
+    { "op": "rect", "target": { "layer": "Layer 1" }, "from": [6, 5], "to": [9, 5], "color": "#ff77a8", "filled": true },
+    { "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[6, 6]], "color": "#fff1e8", "symmetry": { "horizontal": true } },
+    { "op": "line", "target": { "layer": "Layer 1" }, "from": [6, 7], "to": [6, 8], "color": "#000000",
+      "ink": { "shading": { "ramp": ["#7e2553", "#ff004d", "#ff77a8"], "direction": "darken" } } },
+    { "op": "ellipse", "target": { "layer": "Layer 1" }, "from": [4, 13], "to": [11, 14], "color": "#5f574f" },
+    { "op": "curve", "target": { "layer": "Layer 1" }, "from": [0, 15], "to": [15, 15], "control": [[8, 10]], "color": "#00e436", "tiled": "x" },
+    { "op": "polygon", "target": { "layer": "Layer 1" }, "points": [[13, 1], [15, 3], [13, 5], [11, 3]], "color": "#ffec27", "filled": true },
+    { "op": "erase", "target": { "layer": "Layer 1" }, "points": [[13, 3]] },
+    { "op": "erase", "target": { "layer": "Layer 1" }, "rect": { "from": [0, 0], "to": [1, 1] }, "brush": { "size": 1, "shape": "square" } }
+  ]
+}

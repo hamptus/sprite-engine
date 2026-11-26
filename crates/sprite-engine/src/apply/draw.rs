@@ -1,0 +1,567 @@
+//! Drawing operations: pixels, text grids, shapes, fills, gradients, and erasing.
+//!
+//! Coordinates are canvas pixels, clamped to `-COORD_LIMIT..=COORD_LIMIT` before any arithmetic
+//! so nothing can overflow (including on 32-bit wasm). Shapes are generated only inside the
+//! area that can reach the cel (the cel buffer, its symmetry mirror, and the brush reach), so a
+//! huge shape costs canvas-sized work; what remains is capped by `MAX_SHAPE_PIXELS`.
+
+use crate::{
+    error::{EngineError, ErrorCode},
+    ops::{
+        BrushShapeSpec, BrushSpec, DitherSpec, FillSample, GradientKindSpec, InkSpec, Op, Point, RectArea, ShadeDirection,
+        SymmetrySpec, TiledSpec,
+    },
+    refs::{resolve_color, resolve_frame, resolve_layer, ColorRef, Target},
+};
+use sprite_core::{
+    color::Rgba,
+    document::{Document, LayerId, LayerKind, SymmetryConfig, TiledMode},
+    selection::SelectionMask,
+    tools::{
+        apply_dabs, apply_flood_fill, apply_gradient, bresenham_line, cubic_bezier_points, ellipse_points_in,
+        polygon_points_in, quadratic_bezier_points, rect_points, Brush, BrushShape, ClipRect, DitherMatrix,
+        FloodFillOptions, GradientKind, GradientOptions, InkMode, StrokeParams,
+    },
+};
+use std::collections::BTreeMap;
+
+/// Every input coordinate is clamped to this magnitude first.
+const COORD_LIMIT: i32 = 4096;
+/// Longest line or curve, in pixels.
+const MAX_LINE_POINTS: usize = 8192;
+/// Most points in one `pixels` or `erase` operation.
+const MAX_POINTS: usize = 65_536;
+/// Most polygon vertices.
+const MAX_POLYGON_VERTICES: usize = 1024;
+/// Most rows, and characters per row, in a `pixels_grid`.
+const MAX_GRID_SIDE: usize = 2048;
+/// Most pixels a filled shape (or an ellipse outline scan) may visit after clipping.
+const MAX_SHAPE_PIXELS: u64 = 2_097_152;
+/// Largest brush diameter.
+const MAX_BRUSH_SIZE: u8 = 64;
+/// Most colors in a shading ramp.
+const MAX_RAMP_COLORS: usize = 256;
+
+/// Applies one drawing operation. `selection`, when present and not empty, masks every
+/// operation except a gradient with `selection_only: false`.
+pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMask>) -> Result<(), EngineError> {
+    let selection = selection.filter(|m| !m.is_empty());
+    match op {
+        Op::Pixels {
+            target,
+            points,
+            color,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            check_count("points", points.len(), MAX_POINTS)?;
+            let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            let pts: Vec<(i32, i32)> = points.iter().map(|p| clamp(*p)).filter(|&p| in_clip(stroke.clip, p)).collect();
+            stroke.draw(doc, &pts, selection)
+        }
+        Op::PixelsGrid {
+            target,
+            x,
+            y,
+            rows,
+            legend,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            let groups = grid_points(rows, legend, *x, *y)?;
+            let base = Stroke::new(doc, target, None, *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            for (ch, pts) in groups {
+                let color = resolve_color(doc, &legend[&ch])?;
+                let mut stroke = base.clone();
+                stroke.params.primary = color;
+                let pts: Vec<(i32, i32)> = pts.into_iter().filter(|&p| in_clip(stroke.clip, p)).collect();
+                stroke.draw(doc, &pts, selection)?;
+            }
+            Ok(())
+        }
+        Op::Line {
+            target,
+            from,
+            to,
+            color,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            let pts = line_points(clamp(*from), clamp(*to))?;
+            stroke.draw(doc, &stroke.clipped(pts), selection)
+        }
+        Op::Rect {
+            target,
+            from,
+            to,
+            color,
+            filled,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            let pts = stroke.rect(doc, clamp(*from), clamp(*to), *filled)?;
+            stroke.draw(doc, &pts, selection)
+        }
+        Op::Ellipse {
+            target,
+            from,
+            to,
+            color,
+            filled,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            let (a, b) = (clamp(*from), clamp(*to));
+            let bbox = (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
+            check_area("ellipse", intersect(bbox, stroke.clip))?;
+            let pts = ellipse_points_in(a.0, a.1, b.0, b.1, *filled, stroke.clip);
+            stroke.draw(doc, &pts, selection)
+        }
+        Op::Polygon {
+            target,
+            points,
+            color,
+            filled,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            if points.is_empty() {
+                return Err(EngineError::invalid("polygon needs at least one point"));
+            }
+            check_count("polygon vertices", points.len(), MAX_POLYGON_VERTICES)?;
+            let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            let vertices: Vec<(i32, i32)> = points.iter().map(|p| clamp(*p)).collect();
+            let pts = if *filled {
+                check_area("polygon", intersect(bounds(&vertices), stroke.clip))?;
+                polygon_points_in(&vertices, stroke.clip)
+            } else {
+                stroke.outline(&vertices)
+            };
+            stroke.draw(doc, &pts, selection)
+        }
+        Op::Curve {
+            target,
+            from,
+            to,
+            control,
+            color,
+            brush,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            let (a, b) = (clamp(*from), clamp(*to));
+            let pts = match control.as_slice() {
+                [c] => quadratic_bezier_points(a, clamp(*c), b),
+                [c1, c2] => cubic_bezier_points(a, clamp(*c1), clamp(*c2), b),
+                _ => {
+                    return Err(EngineError::invalid(format!(
+                        "curve needs one control point (quadratic) or two (cubic), got {}",
+                        control.len()
+                    )))
+                }
+            };
+            check_count("curve points", pts.len(), MAX_LINE_POINTS)?;
+            let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            stroke.draw(doc, &stroke.clipped(pts), selection)
+        }
+        Op::Fill {
+            target,
+            at,
+            color,
+            contiguous,
+            tolerance,
+            sample,
+        } => {
+            let (layer, frame) = drawable(doc, target)?;
+            let color = resolve_color(doc, color)?;
+            let (x, y) = clamp(*at);
+            let opts = FloodFillOptions {
+                tolerance: *tolerance,
+                contiguous: *contiguous,
+                eight_connected: false,
+                sample_all_layers: *sample == FillSample::Composite,
+                stop_at_grid: false,
+            };
+            Ok(apply_flood_fill(doc, layer, frame, x, y, color, &opts, selection)?)
+        }
+        Op::Gradient {
+            target,
+            from,
+            to,
+            colors,
+            kind,
+            dither,
+            selection_only,
+        } => {
+            let (layer, frame) = drawable(doc, target)?;
+            let mask = if *selection_only {
+                Some(selection.ok_or_else(|| {
+                    EngineError::new(
+                        ErrorCode::NoSelection,
+                        "gradient has selection_only: true but nothing is selected; select an area first or set selection_only to false",
+                    )
+                })?)
+            } else {
+                None
+            };
+            let opts = GradientOptions {
+                kind: match kind {
+                    GradientKindSpec::Linear => GradientKind::Linear,
+                    GradientKindSpec::Radial => GradientKind::Radial,
+                },
+                dither: match dither {
+                    DitherSpec::None => DitherMatrix::None,
+                    DitherSpec::Bayer2 => DitherMatrix::Bayer2x2,
+                    DitherSpec::Bayer4 => DitherMatrix::Bayer4x4,
+                    DitherSpec::Bayer8 => DitherMatrix::Bayer8x8,
+                    DitherSpec::Checker => DitherMatrix::Checkerboard,
+                },
+                start: clamp(*from),
+                end: clamp(*to),
+                primary: resolve_color(doc, &colors[0])?,
+                secondary: resolve_color(doc, &colors[1])?,
+            };
+            Ok(apply_gradient(doc, layer, frame, &opts, mask)?)
+        }
+        Op::Erase {
+            target,
+            points,
+            rect,
+            brush,
+            symmetry,
+            tiled,
+        } => {
+            let mut stroke = Stroke::new(doc, target, None, *brush, None, symmetry.as_ref(), *tiled)?;
+            stroke.params.ink = InkMode::Eraser;
+            let pts = match (points, rect) {
+                (Some(points), None) => {
+                    check_count("points", points.len(), MAX_POINTS)?;
+                    points.iter().map(|p| clamp(*p)).filter(|&p| in_clip(stroke.clip, p)).collect()
+                }
+                (None, Some(RectArea { from, to })) => stroke.rect(doc, clamp(*from), clamp(*to), true)?,
+                _ => return Err(EngineError::invalid("erase needs exactly one of `points` or `rect`")),
+            };
+            stroke.draw(doc, &pts, selection)
+        }
+        other => Err(EngineError::internal(format!("'{}' is not a drawing operation", other.name()))),
+    }
+}
+
+/// Clamps a point so later arithmetic cannot overflow.
+fn clamp([x, y]: Point) -> (i32, i32) {
+    (x.clamp(-COORD_LIMIT, COORD_LIMIT), y.clamp(-COORD_LIMIT, COORD_LIMIT))
+}
+
+fn in_clip(clip: ClipRect, (x, y): (i32, i32)) -> bool {
+    x >= clip.0 && y >= clip.1 && x <= clip.2 && y <= clip.3
+}
+
+fn intersect(a: ClipRect, b: ClipRect) -> ClipRect {
+    (a.0.max(b.0), a.1.max(b.1), a.2.min(b.2), a.3.min(b.3))
+}
+
+fn bounds(points: &[(i32, i32)]) -> ClipRect {
+    points.iter().fold((i32::MAX, i32::MAX, i32::MIN, i32::MIN), |b, &(x, y)| {
+        (b.0.min(x), b.1.min(y), b.2.max(x), b.3.max(y))
+    })
+}
+
+fn limit_error(what: &str, limit: u64, requested: u64) -> EngineError {
+    EngineError::new(
+        ErrorCode::LimitExceeded,
+        format!("Too many {what}: {requested} (limit {limit}); split the drawing into smaller operations"),
+    )
+    .with_details(serde_json::json!({ "what": what, "limit": limit, "requested": requested }))
+}
+
+fn check_count(what: &str, count: usize, limit: usize) -> Result<(), EngineError> {
+    if count > limit {
+        return Err(limit_error(what, limit as u64, count as u64));
+    }
+    Ok(())
+}
+
+/// Rejects a clipped area that would visit more than `MAX_SHAPE_PIXELS` pixels.
+fn check_area(what: &str, area: ClipRect) -> Result<(), EngineError> {
+    let w = (i64::from(area.2) - i64::from(area.0) + 1).max(0) as u64;
+    let h = (i64::from(area.3) - i64::from(area.1) + 1).max(0) as u64;
+    if w * h > MAX_SHAPE_PIXELS {
+        return Err(limit_error(&format!("{what} pixels"), MAX_SHAPE_PIXELS, w * h));
+    }
+    Ok(())
+}
+
+/// A Bresenham line, rejected when longer than `MAX_LINE_POINTS`.
+fn line_points(a: (i32, i32), b: (i32, i32)) -> Result<Vec<(i32, i32)>, EngineError> {
+    let len = (a.0 - b.0).unsigned_abs().max((a.1 - b.1).unsigned_abs()) as usize + 1;
+    check_count("line points", len, MAX_LINE_POINTS)?;
+    Ok(bresenham_line(a.0, a.1, b.0, b.1))
+}
+
+/// Checks a text grid against its legend and groups the drawn pixels by character.
+fn grid_points(
+    rows: &[String],
+    legend: &BTreeMap<char, ColorRef>,
+    x: i32,
+    y: i32,
+) -> Result<BTreeMap<char, Vec<(i32, i32)>>, EngineError> {
+    check_count("grid rows", rows.len(), MAX_GRID_SIDE)?;
+    let (x, y) = clamp([x, y]);
+    let mut groups: BTreeMap<char, Vec<(i32, i32)>> = BTreeMap::new();
+    for (row, text) in rows.iter().enumerate() {
+        check_count("grid row characters", text.chars().count(), MAX_GRID_SIDE)?;
+        for (col, ch) in text.chars().enumerate() {
+            if ch == '.' || ch == ' ' {
+                continue;
+            }
+            if !legend.contains_key(&ch) {
+                let keys: String = legend.keys().collect();
+                return Err(EngineError::invalid(format!(
+                    "Character '{ch}' in row {row}, column {col} is not in the legend (legend has \"{keys}\"); add it to `legend` or use '.' for an empty pixel"
+                ))
+                .with_details(serde_json::json!({ "char": ch.to_string(), "row": row, "column": col })));
+            }
+            // Bounded by MAX_GRID_SIDE, so this cannot overflow.
+            let px = (x + col as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
+            let py = (y + row as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
+            groups.entry(ch).or_default().push((px, py));
+        }
+    }
+    Ok(groups)
+}
+
+/// Checks that a target is an editable image cel and returns its layer and frame.
+fn drawable(doc: &Document, target: &Target) -> Result<(LayerId, usize), EngineError> {
+    let id = resolve_layer(doc, &target.layer)?;
+    let frame = resolve_frame(doc, target.frame)?;
+    let layer = doc.layer(id).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
+    let name = &layer.name;
+    let kind = match layer.kind {
+        LayerKind::Image => None,
+        LayerKind::Group => Some("a group"),
+        LayerKind::Tilemap { .. } => Some("a tilemap layer"),
+        LayerKind::Reference => Some("a reference layer"),
+    };
+    if let Some(kind) = kind {
+        return Err(EngineError::new(
+            ErrorCode::IncompatibleLayer,
+            format!("Layer '{name}' is {kind}; drawing operations need an image layer"),
+        ));
+    }
+    if doc.is_layer_effectively_locked(id) {
+        return Err(EngineError::invalid(format!(
+            "Layer '{name}' is locked (or inside a locked group); unlock it with set_layer before drawing"
+        )));
+    }
+    if !doc.is_layer_effectively_visible(id) {
+        return Err(EngineError::invalid(format!(
+            "Layer '{name}' is hidden (or inside a hidden group); show it with set_layer before drawing"
+        )));
+    }
+    Ok((id, frame))
+}
+
+fn symmetry_axis(value: Option<f32>, size: u32, name: &str) -> Result<f32, EngineError> {
+    let axis = value.unwrap_or(size as f32 * 0.5);
+    if !axis.is_finite() || axis < 0.0 || axis > size as f32 || (axis * 2.0).fract() != 0.0 {
+        return Err(EngineError::invalid(format!(
+            "symmetry {name} must be a multiple of 0.5 from 0 to {size}, got {axis}"
+        )));
+    }
+    Ok(axis)
+}
+
+/// Everything a brush-based drawing op needs once its options are checked.
+#[derive(Clone)]
+struct Stroke {
+    layer: LayerId,
+    frame: usize,
+    params: StrokeParams,
+    symmetry: SymmetryConfig,
+    tiled: TiledMode,
+    /// Shape points outside this window cannot reach the cel.
+    clip: ClipRect,
+}
+
+impl Stroke {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        doc: &Document,
+        target: &Target,
+        color: Option<&ColorRef>,
+        brush: Option<BrushSpec>,
+        ink: Option<&InkSpec>,
+        symmetry: Option<&SymmetrySpec>,
+        tiled: Option<TiledSpec>,
+    ) -> Result<Stroke, EngineError> {
+        let (layer, frame) = drawable(doc, target)?;
+        let brush = brush.unwrap_or(BrushSpec {
+            size: 1,
+            shape: BrushShapeSpec::Square,
+        });
+        if brush.size == 0 || brush.size > MAX_BRUSH_SIZE {
+            return Err(EngineError::invalid(format!(
+                "brush size must be 1..={MAX_BRUSH_SIZE}, got {}",
+                brush.size
+            )));
+        }
+        let mut params = StrokeParams {
+            brush: Brush {
+                size: u32::from(brush.size),
+                shape: match brush.shape {
+                    BrushShapeSpec::Square => BrushShape::Square,
+                    BrushShapeSpec::Circle => BrushShape::Circle,
+                },
+                stamp: None,
+            },
+            ink: InkMode::Simple,
+            primary: match color {
+                Some(c) => resolve_color(doc, c)?,
+                None => Rgba::TRANSPARENT,
+            },
+            secondary: Rgba::TRANSPARENT,
+            use_secondary: false,
+            shading_ramp: Vec::new(),
+            pixel_perfect: false,
+        };
+        match ink {
+            None | Some(InkSpec::Simple) => {}
+            Some(InkSpec::LockAlpha) => params.ink = InkMode::LockAlpha,
+            Some(InkSpec::Shading { ramp, direction }) => {
+                if ramp.len() < 2 || ramp.len() > MAX_RAMP_COLORS {
+                    return Err(EngineError::invalid(format!(
+                        "shading ramp needs 2..={MAX_RAMP_COLORS} colors ordered dark to light, got {}",
+                        ramp.len()
+                    )));
+                }
+                params.ink = InkMode::Shading;
+                params.shading_ramp = ramp.iter().map(|c| resolve_color(doc, c)).collect::<Result<_, _>>()?;
+                // Core shading steps toward the start of the ramp when `use_secondary` is set.
+                params.use_secondary = *direction == ShadeDirection::Darken;
+            }
+        }
+        let symmetry = match symmetry {
+            None => doc.symmetry,
+            Some(spec) => SymmetryConfig {
+                horizontal: spec.horizontal,
+                vertical: spec.vertical,
+                diagonal: false,
+                x_axis: symmetry_axis(spec.axis_x, doc.width(), "axis_x")?,
+                y_axis: symmetry_axis(spec.axis_y, doc.height(), "axis_y")?,
+            },
+        };
+        let tiled = match tiled {
+            None => doc.tiled_mode,
+            Some(TiledSpec::None) => TiledMode::None,
+            Some(TiledSpec::X) => TiledMode::X,
+            Some(TiledSpec::Y) => TiledMode::Y,
+            Some(TiledSpec::Both) => TiledMode::Both,
+        };
+        let (off_x, off_y) = doc.cel(layer, frame).map_or((0, 0), |c| (c.x, c.y));
+        let reach = i64::from(brush.size);
+        let full = (-COORD_LIMIT, COORD_LIMIT);
+        let (x_lo, x_hi, y_lo, y_hi) = if symmetry.diagonal {
+            (full.0, full.1, full.0, full.1)
+        } else {
+            let (x_lo, x_hi) = axis_clip(doc.width(), off_x, tiled.wraps_x(), symmetry.horizontal.then_some(symmetry.x_axis), reach);
+            let (y_lo, y_hi) = axis_clip(doc.height(), off_y, tiled.wraps_y(), symmetry.vertical.then_some(symmetry.y_axis), reach);
+            (x_lo, x_hi, y_lo, y_hi)
+        };
+        Ok(Stroke {
+            layer,
+            frame,
+            params,
+            symmetry,
+            tiled,
+            clip: (x_lo, y_lo, x_hi, y_hi),
+        })
+    }
+
+    fn clipped(&self, pts: Vec<(i32, i32)>) -> Vec<(i32, i32)> {
+        pts.into_iter().filter(|&p| in_clip(self.clip, p)).collect()
+    }
+
+    /// Rectangle points inside the clip. On a wrapped axis a span at least as long as the
+    /// canvas already covers every column (or row), so it shrinks to exactly one canvas length.
+    fn rect(&self, doc: &Document, a: (i32, i32), b: (i32, i32), filled: bool) -> Result<Vec<(i32, i32)>, EngineError> {
+        let (mut x0, mut x1) = (a.0.min(b.0), a.0.max(b.0));
+        let (mut y0, mut y1) = (a.1.min(b.1), a.1.max(b.1));
+        if !filled {
+            return Ok(self.clipped(rect_points(x0, y0, x1, y1, false)));
+        }
+        let (w, h) = (doc.width() as i32, doc.height() as i32);
+        if self.tiled.wraps_x() && x1 - x0 + 1 >= w {
+            (x0, x1) = (0, w - 1);
+        }
+        if self.tiled.wraps_y() && y1 - y0 + 1 >= h {
+            (y0, y1) = (0, h - 1);
+        }
+        let area = intersect((x0, y0, x1, y1), self.clip);
+        check_area("rect", area)?;
+        Ok(rect_points(area.0, area.1, area.2, area.3, true))
+    }
+
+    /// The closed outline through `vertices`, inside the clip.
+    fn outline(&self, vertices: &[(i32, i32)]) -> Vec<(i32, i32)> {
+        let mut pts = Vec::new();
+        if vertices.len() == 1 {
+            pts.push(vertices[0]);
+        }
+        let edges = if vertices.len() == 2 { 1 } else { vertices.len() };
+        for i in 0..edges {
+            let (a, b) = (vertices[i], vertices[(i + 1) % vertices.len()]);
+            pts.extend(bresenham_line(a.0, a.1, b.0, b.1).into_iter().filter(|&p| in_clip(self.clip, p)));
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        pts
+    }
+
+    /// Stamps the brush at every point with this stroke's symmetry and tiling.
+    fn draw(&self, doc: &mut Document, pts: &[(i32, i32)], selection: Option<&SelectionMask>) -> Result<(), EngineError> {
+        let saved = (doc.symmetry, doc.tiled_mode);
+        doc.symmetry = self.symmetry;
+        doc.tiled_mode = self.tiled;
+        let result = apply_dabs(doc, self.layer, self.frame, pts, &self.params, selection);
+        (doc.symmetry, doc.tiled_mode) = saved;
+        Ok(result?)
+    }
+}
+
+/// The range of shape coordinates on one axis that can reach the cel buffer: the buffer's
+/// canvas span, joined with its mirror image, widened by the brush reach. Wrapped axes keep the
+/// whole coordinate range.
+fn axis_clip(size: u32, offset: i32, wraps: bool, mirror_axis: Option<f32>, reach: i64) -> (i32, i32) {
+    if wraps {
+        return (-COORD_LIMIT, COORD_LIMIT);
+    }
+    let mut lo = i64::from(offset);
+    let mut hi = lo + i64::from(size) - 1;
+    if let Some(axis) = mirror_axis {
+        // mirror(v) = 2 * axis - 1 - v; widen with floor and ceil for axes that are not on a
+        // half pixel (possible only for document-level symmetry).
+        let twice = 2.0 * f64::from(axis) - 1.0;
+        let m_lo = (twice - hi as f64).floor() as i64;
+        let m_hi = (twice - lo as f64).ceil() as i64;
+        lo = lo.min(m_lo);
+        hi = hi.max(m_hi);
+    }
+    let limit = i64::from(COORD_LIMIT);
+    ((lo - reach).clamp(-limit, limit) as i32, (hi + reach).clamp(-limit, limit) as i32)
+}

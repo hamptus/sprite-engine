@@ -2,7 +2,7 @@ use crate::{
     blend::{blend_pixel, BlendMode},
     canvas::CanvasBuffer,
     color::Rgba,
-    document::{Document, LayerId},
+    document::{Document, LayerId, SymmetryConfig},
     error::SpriteError,
     selection::SelectionMask,
 };
@@ -297,6 +297,139 @@ pub fn quadratic_bezier_points(
     filter_pixel_perfect(&raw)
 }
 
+/// Pixels along a cubic bezier from `p0` to `p3` with controls `p1` and `p2`, connected with
+/// Bresenham segments and cleaned with the pixel-perfect filter like `quadratic_bezier_points`.
+pub fn cubic_bezier_points(p0: (i32, i32), p1: (i32, i32), p2: (i32, i32), p3: (i32, i32)) -> Vec<(i32, i32)> {
+    let p0 = clamp_pt(p0.0, p0.1);
+    let p1 = clamp_pt(p1.0, p1.1);
+    let p2 = clamp_pt(p2.0, p2.1);
+    let p3 = clamp_pt(p3.0, p3.1);
+    let approx_len = ((p1.0 - p0.0).abs()
+        + (p1.1 - p0.1).abs()
+        + (p2.0 - p1.0).abs()
+        + (p2.1 - p1.1).abs()
+        + (p3.0 - p2.0).abs()
+        + (p3.1 - p2.1).abs())
+    .clamp(4, 16_384);
+    let steps = (approx_len * 2) as usize;
+    let mut raw = Vec::with_capacity(steps + 1);
+    let mut prev = p0;
+    raw.push(p0);
+    let at = |a: i32, b: i32, c: i32, d: i32, t: f32| {
+        let inv = 1.0 - t;
+        (inv * inv * inv * a as f32 + 3.0 * inv * inv * t * b as f32 + 3.0 * inv * t * t * c as f32 + t * t * t * d as f32)
+            .round() as i32
+    };
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        let x = at(p0.0, p1.0, p2.0, p3.0, t);
+        let y = at(p0.1, p1.1, p2.1, p3.1, t);
+        if (x, y) != prev {
+            raw.extend(bresenham_line(prev.0, prev.1, x, y).into_iter().skip(1));
+            prev = (x, y);
+        }
+    }
+    filter_pixel_perfect(&raw)
+}
+
+/// An inclusive clip window `(min_x, min_y, max_x, max_y)`.
+pub type ClipRect = (i32, i32, i32, i32);
+
+#[inline]
+fn in_clip(clip: ClipRect, (x, y): (i32, i32)) -> bool {
+    x >= clip.0 && y >= clip.1 && x <= clip.2 && y <= clip.3
+}
+
+/// The pixels of `ellipse_points(x0, y0, x1, y1, filled)` that fall inside `clip`, computed by
+/// visiting only the clipped part of the bounding box (so a huge ellipse clipped to the canvas
+/// costs canvas-sized work). Unlike `ellipse_points`, the bounding box is not capped at 4096.
+pub fn ellipse_points_in(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool, clip: ClipRect) -> Vec<(i32, i32)> {
+    let (x0, y0) = clamp_pt(x0, y0);
+    let (x1, y1) = clamp_pt(x1, y1);
+    let min_x = x0.min(x1);
+    let max_x = x0.max(x1);
+    let min_y = y0.min(y1);
+    let max_y = y0.max(y1);
+    let w = (max_x - min_x + 1) as f32;
+    let h = (max_y - min_y + 1) as f32;
+    let cx = min_x as f32 + w * 0.5;
+    let cy = min_y as f32 + h * 0.5;
+    let rx = (w * 0.5).max(0.5);
+    let ry = (h * 0.5).max(0.5);
+    // Pixel centers outside the bounding box are always outside, matching `ellipse_points`.
+    let inside = |x: i32, y: i32| {
+        let dx = x as f32 + 0.5 - cx;
+        let dy = y as f32 + 0.5 - cy;
+        (dx * dx) / (rx * rx) + (dy * dy) / (ry * ry) <= 1.0
+    };
+    let mut pts = Vec::new();
+    for y in min_y.max(clip.1)..=max_y.min(clip.3) {
+        for x in min_x.max(clip.0)..=max_x.min(clip.2) {
+            if !inside(x, y) {
+                continue;
+            }
+            if filled || !inside(x - 1, y) || !inside(x + 1, y) || !inside(x, y - 1) || !inside(x, y + 1) {
+                pts.push((x, y));
+            }
+        }
+    }
+    pts
+}
+
+/// The pixels of `contour_polygon_points(vertices)` that fall inside `clip`, computed with
+/// per-row crossings instead of a point-in-polygon test per pixel. Unlike
+/// `contour_polygon_points`, the bounding box is not capped at 4096.
+pub fn polygon_points_in(vertices: &[(i32, i32)], clip: ClipRect) -> Vec<(i32, i32)> {
+    let clamped: Vec<(i32, i32)> = vertices.iter().map(|&(x, y)| clamp_pt(x, y)).collect();
+    let keep = |pts: Vec<(i32, i32)>| pts.into_iter().filter(|&p| in_clip(clip, p)).collect::<Vec<_>>();
+    match clamped.len() {
+        0 => return Vec::new(),
+        1 => return keep(clamped),
+        2 => return keep(bresenham_line(clamped[0].0, clamped[0].1, clamped[1].0, clamped[1].1)),
+        _ => {}
+    }
+    let min_x = clamped.iter().map(|p| p.0).min().unwrap_or(0).max(clip.0);
+    let max_x = clamped.iter().map(|p| p.0).max().unwrap_or(0).min(clip.2);
+    let min_y = clamped.iter().map(|p| p.1).min().unwrap_or(0).max(clip.1);
+    let max_y = clamped.iter().map(|p| p.1).max().unwrap_or(0).min(clip.3);
+    let mut pts = Vec::new();
+    let mut crossings: Vec<f32> = Vec::with_capacity(clamped.len());
+    for py in min_y..=max_y {
+        let yf = py as f32 + 0.5;
+        crossings.clear();
+        let mut j = clamped.len() - 1;
+        for i in 0..clamped.len() {
+            let (xi, yi) = (clamped[i].0 as f32 + 0.5, clamped[i].1 as f32 + 0.5);
+            let (xj, yj) = (clamped[j].0 as f32 + 0.5, clamped[j].1 as f32 + 0.5);
+            if (yi > yf) != (yj > yf) {
+                // Same expression as `contour_polygon_points`, so results match bit for bit.
+                crossings.push((xj - xi) * (yf - yi) / (yj - yi) + xi);
+            }
+            j = i;
+        }
+        crossings.sort_unstable_by(f32::total_cmp);
+        // A pixel is inside when an odd number of crossings lie strictly right of its center.
+        let mut passed = 0usize;
+        for px in min_x..=max_x {
+            let xf = px as f32 + 0.5;
+            while passed < crossings.len() && crossings[passed] <= xf {
+                passed += 1;
+            }
+            if (crossings.len() - passed) % 2 == 1 {
+                pts.push((px, py));
+            }
+        }
+    }
+    for i in 0..clamped.len() {
+        let a = clamped[i];
+        let b = clamped[(i + 1) % clamped.len()];
+        pts.extend(bresenham_line(a.0, a.1, b.0, b.1).into_iter().filter(|&p| in_clip(clip, p)));
+    }
+    pts.sort_unstable();
+    pts.dedup();
+    pts
+}
+
 pub fn rect_points(x0: i32, y0: i32, x1: i32, y1: i32, filled: bool) -> Vec<(i32, i32)> {
     let (x0, y0) = clamp_pt(x0, y0);
     let (x1, y1) = clamp_pt(x1, y1);
@@ -454,29 +587,39 @@ pub fn spray_points(center: (i32, i32), radius: u32, density: u32, mut seed: u64
     pts
 }
 
-fn expand_symmetry_points(doc: &Document, x: i32, y: i32) -> Vec<(i32, i32)> {
-    let mut pts = vec![(x, y)];
-    let sym = doc.symmetry;
+/// Mirrors `v` across `axis` (in pixel-edge coordinates, so axis 4.0 maps 0 to 7).
+#[inline]
+fn mirror(axis: f32, v: i32) -> i32 {
+    (2.0 * axis - 1.0 - v as f32).round() as i32
+}
+
+/// Writes `(x, y)` and its symmetry images into `out`, de-duplicated.
+fn symmetry_images(sym: &SymmetryConfig, x: i32, y: i32, out: &mut Vec<(i32, i32)>) {
+    out.clear();
+    out.push((x, y));
     if sym.horizontal {
-        let mx = (2.0 * sym.x_axis - 1.0 - x as f32).round() as i32;
-        pts.push((mx, y));
+        out.push((mirror(sym.x_axis, x), y));
     }
     if sym.vertical {
-        let current = pts.clone();
-        for (px, py) in current {
-            let my = (2.0 * sym.y_axis - 1.0 - py as f32).round() as i32;
-            pts.push((px, my));
+        for i in 0..out.len() {
+            let (px, py) = out[i];
+            out.push((px, mirror(sym.y_axis, py)));
         }
     }
     if sym.diagonal {
-        let current = pts.clone();
-        for (px, py) in current {
-            pts.push((py, px));
+        for i in 0..out.len() {
+            let (px, py) = out[i];
+            out.push((py, px));
         }
     }
-    pts.sort_unstable();
-    pts.dedup();
-    pts
+    out.sort_unstable();
+    out.dedup();
+}
+
+/// The `(x, y)` offset of a cel. Cel buffers are canvas sized, and canvas pixel `(x, y)` shows
+/// buffer pixel `(x - cel.x, y - cel.y)`.
+fn cel_offset(doc: &Document, layer_id: LayerId, frame: usize) -> (i32, i32) {
+    doc.cel(layer_id, frame).map_or((0, 0), |c| (c.x, c.y))
 }
 
 fn apply_ink_pixel(existing: Rgba, draw_color: Rgba, params: &StrokeParams) -> Rgba {
@@ -525,6 +668,9 @@ fn apply_ink_pixel(existing: Rgba, draw_color: Rgba, params: &StrokeParams) -> R
     }
 }
 
+/// Draws a freehand stroke: consecutive points are joined with Bresenham segments, the
+/// pixel-perfect filter runs when enabled for a 1 px brush, and the result is stamped with
+/// `apply_dabs`.
 pub fn apply_stroke_points(
     doc: &mut Document,
     layer_id: LayerId,
@@ -536,16 +682,13 @@ pub fn apply_stroke_points(
     if raw_points.is_empty() {
         return Ok(());
     }
-    // Interpolate Bresenham segments between consecutive input points
     let mut expanded = Vec::new();
     for (idx, &pt) in raw_points.iter().enumerate() {
         if idx == 0 {
             expanded.push(pt);
         } else {
             let prev = raw_points[idx - 1];
-            for seg_pt in bresenham_line(prev.0, prev.1, pt.0, pt.1).into_iter().skip(1) {
-                expanded.push(seg_pt);
-            }
+            expanded.extend(bresenham_line(prev.0, prev.1, pt.0, pt.1).into_iter().skip(1));
         }
     }
     let points = if params.pixel_perfect && params.brush.size == 1 && params.brush.stamp.is_none() {
@@ -553,15 +696,29 @@ pub fn apply_stroke_points(
     } else {
         expanded
     };
+    apply_dabs(doc, layer_id, frame, &points, params, selection)
+}
 
+/// Stamps the brush once at each center, with no interpolation between centers. Centers are
+/// canvas coordinates: the document symmetry mirrors them in canvas space, the cel offset maps
+/// them into the cel buffer, tiled mode wraps them in buffer space, and the selection (also in
+/// canvas space) masks the result. Colors are mapped to the color mode first. Shading and
+/// alpha compositing touch each pixel at most once per call.
+pub fn apply_dabs(
+    doc: &mut Document,
+    layer_id: LayerId,
+    frame: usize,
+    centers: &[(i32, i32)],
+    params: &StrokeParams,
+    selection: Option<&SelectionMask>,
+) -> Result<(), SpriteError> {
+    if centers.is_empty() {
+        return Ok(());
+    }
     let mut coerced_params = params.clone();
     coerced_params.primary = doc.coerce_color(params.primary);
     coerced_params.secondary = doc.coerce_color(params.secondary);
-    coerced_params.shading_ramp = params
-        .shading_ramp
-        .iter()
-        .map(|&c| doc.coerce_color(c))
-        .collect();
+    coerced_params.shading_ramp = params.shading_ramp.iter().map(|&c| doc.coerce_color(c)).collect();
 
     let active_color = if coerced_params.use_secondary
         && !matches!(coerced_params.ink, InkMode::Shading | InkMode::ColorReplacer)
@@ -580,47 +737,41 @@ pub fn apply_stroke_points(
     let wrap_x = doc.tiled_mode.wraps_x();
     let wrap_y = doc.tiled_mode.wraps_y();
     let sel_active = selection.filter(|s| !s.is_empty());
+    let sym = doc.symmetry;
+    let (off_x, off_y) = cel_offset(doc, layer_id, frame);
 
-    // Expand centers via symmetry before borrowing mutable cel buffer
-    let mut all_centers = Vec::with_capacity(points.len() * 2);
-    for &(cx, cy) in &points {
-        all_centers.extend(expand_symmetry_points(doc, cx, cy));
-    }
-
-    // Track visited coordinates for Shading / AlphaCompositing so a single stroke doesn't re-apply per dab
-    let single_hit_per_stroke =
-        matches!(coerced_params.ink, InkMode::Shading | InkMode::AlphaCompositing);
+    // Shading and alpha compositing must not re-apply where dabs overlap.
+    let single_hit_per_stroke = matches!(coerced_params.ink, InkMode::Shading | InkMode::AlphaCompositing);
     let w = doc.width() as usize;
     let h = doc.height() as usize;
-    let mut visited = if single_hit_per_stroke {
-        vec![false; w * h]
-    } else {
-        Vec::new()
-    };
+    let mut visited = if single_hit_per_stroke { vec![false; w * h] } else { Vec::new() };
 
     {
         let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
-        for (cx, cy) in all_centers {
-            for &(ox, oy, stamp_px) in &footprint {
-                let Some((rx, ry)) = buf.resolve_coords(cx + ox, cy + oy, wrap_x, wrap_y) else {
-                    continue;
-                };
-                if let Some(mask) = sel_active {
-                    if !mask.contains(rx, ry) {
+        let mut images = Vec::with_capacity(8);
+        for &(cx, cy) in centers {
+            symmetry_images(&sym, cx, cy, &mut images);
+            for &(ix, iy) in &images {
+                for &(fx, fy, stamp_px) in &footprint {
+                    let bx = ix.saturating_add(fx).saturating_sub(off_x);
+                    let by = iy.saturating_add(fy).saturating_sub(off_y);
+                    let Some((rx, ry)) = buf.resolve_coords(bx, by, wrap_x, wrap_y) else {
+                        continue;
+                    };
+                    if sel_active.is_some_and(|m| !m.contains(rx.saturating_add(off_x), ry.saturating_add(off_y))) {
                         continue;
                     }
-                }
-                if single_hit_per_stroke {
-                    let v_idx = (ry as usize) * w + (rx as usize);
-                    if visited[v_idx] {
-                        continue;
+                    if single_hit_per_stroke {
+                        let v_idx = (ry as usize) * w + (rx as usize);
+                        if visited[v_idx] {
+                            continue;
+                        }
+                        visited[v_idx] = true;
                     }
-                    visited[v_idx] = true;
+                    let existing = buf.get_pixel(rx, ry);
+                    let draw_col = stamp_px.unwrap_or(active_color);
+                    buf.set_pixel(rx, ry, apply_ink_pixel(existing, draw_col, &coerced_params));
                 }
-                let existing = buf.get_pixel(rx, ry);
-                let draw_col = stamp_px.unwrap_or(active_color);
-                let out_col = apply_ink_pixel(existing, draw_col, &coerced_params);
-                buf.set_pixel(rx, ry, out_col);
             }
         }
     }
@@ -628,6 +779,7 @@ pub fn apply_stroke_points(
     Ok(())
 }
 
+/// Sets each point (and its symmetry images) to `color` with a 1 px brush and simple ink.
 pub fn apply_shape_points(
     doc: &mut Document,
     layer_id: LayerId,
@@ -645,27 +797,7 @@ pub fn apply_shape_points(
         shading_ramp: Vec::new(),
         pixel_perfect: false,
     };
-    let wrap_x = doc.tiled_mode.wraps_x();
-    let wrap_y = doc.tiled_mode.wraps_y();
-    let coerced = doc.coerce_color(color);
-    let sel_active = selection.filter(|s| !s.is_empty());
-
-    let mut sym_points = Vec::with_capacity(points.len() * 2);
-    for &(x, y) in points {
-        sym_points.extend(expand_symmetry_points(doc, x, y));
-    }
-
-    let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
-    for (x, y) in sym_points {
-        if let Some((rx, ry)) = buf.resolve_coords(x, y, wrap_x, wrap_y) {
-            if sel_active.is_some_and(|m| !m.contains(rx, ry)) {
-                continue;
-            }
-            let existing = buf.get_pixel(rx, ry);
-            buf.set_pixel(rx, ry, apply_ink_pixel(existing, coerced, &params));
-        }
-    }
-    Ok(())
+    apply_dabs(doc, layer_id, frame, points, &params, selection)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -784,6 +916,8 @@ impl Default for FloodFillOptions {
     }
 }
 
+/// Flood fills from canvas pixel `(seed_x, seed_y)`. The seed, the selection, the grid, and
+/// composite sampling are all in canvas space; the cel offset maps them onto the cel buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_flood_fill(
     doc: &mut Document,
@@ -797,9 +931,14 @@ pub fn apply_flood_fill(
 ) -> Result<(), SpriteError> {
     let w = doc.width() as i32;
     let h = doc.height() as i32;
-    if seed_x < 0 || seed_y < 0 || seed_x >= w || seed_y >= h {
+    let (off_x, off_y) = cel_offset(doc, layer_id, frame);
+    // Seed in buffer coordinates; canvas = buffer + offset.
+    let bsx = seed_x.saturating_sub(off_x);
+    let bsy = seed_y.saturating_sub(off_y);
+    if bsx < 0 || bsy < 0 || bsx >= w || bsy >= h {
         return Ok(());
     }
+    let canvas = |x: i32, y: i32| (x.saturating_add(off_x), y.saturating_add(off_y));
     let sel_active = selection.filter(|s| !s.is_empty());
     if sel_active.is_some_and(|m| !m.contains(seed_x, seed_y)) {
         return Ok(());
@@ -808,26 +947,41 @@ pub fn apply_flood_fill(
     let coerced_fill = doc.coerce_color(fill_color);
     let grid = doc.grid;
     let sample_buf = if opts.sample_all_layers {
-        doc.composite_frame(frame, false)
+        let comp = doc.composite_frame(frame, false);
+        if (off_x, off_y) == (0, 0) {
+            comp
+        } else {
+            let mut shifted = CanvasBuffer::new(w as u32, h as u32)?;
+            for y in 0..h {
+                for x in 0..w {
+                    let (cx, cy) = canvas(x, y);
+                    shifted.set_pixel(x, y, comp.get_pixel(cx, cy));
+                }
+            }
+            shifted
+        }
     } else {
         doc.ensure_editable_cel_buffer(layer_id, frame)?.clone()
     };
 
-    let target = sample_buf.get_pixel(seed_x, seed_y);
+    let target = sample_buf.get_pixel(bsx, bsy);
     if target == coerced_fill && opts.tolerance == 0 {
         return Ok(());
     }
 
-    let seed_cell = (
-        (seed_x - grid.offset_x).div_euclid(grid.grid_width.max(1) as i32),
-        (seed_y - grid.offset_y).div_euclid(grid.grid_height.max(1) as i32),
-    );
+    let cell = |(cx, cy): (i32, i32)| {
+        (
+            cx.saturating_sub(grid.offset_x).div_euclid(grid.grid_width.max(1) as i32),
+            cy.saturating_sub(grid.offset_y).div_euclid(grid.grid_height.max(1) as i32),
+        )
+    };
+    let seed_cell = cell((seed_x, seed_y));
 
     let mut to_fill = vec![false; (w as usize) * (h as usize)];
     if opts.contiguous {
         let mut queue = VecDeque::new();
-        queue.push_back((seed_x, seed_y));
-        to_fill[(seed_y as usize) * (w as usize) + (seed_x as usize)] = true;
+        queue.push_back((bsx, bsy));
+        to_fill[(bsy as usize) * (w as usize) + (bsx as usize)] = true;
 
         while let Some((cx, cy)) = queue.pop_front() {
             let neighbors: &[(i32, i32)] = if opts.eight_connected {
@@ -849,17 +1003,12 @@ pub fn apply_flood_fill(
                 if nx < 0 || ny < 0 || nx >= w || ny >= h {
                     continue;
                 }
-                if sel_active.is_some_and(|m| !m.contains(nx, ny)) {
+                let (canvas_x, canvas_y) = canvas(nx, ny);
+                if sel_active.is_some_and(|m| !m.contains(canvas_x, canvas_y)) {
                     continue;
                 }
-                if opts.stop_at_grid {
-                    let n_cell = (
-                        (nx - grid.offset_x).div_euclid(grid.grid_width.max(1) as i32),
-                        (ny - grid.offset_y).div_euclid(grid.grid_height.max(1) as i32),
-                    );
-                    if n_cell != seed_cell {
-                        continue;
-                    }
+                if opts.stop_at_grid && cell((canvas_x, canvas_y)) != seed_cell {
+                    continue;
                 }
                 let idx = (ny as usize) * (w as usize) + (nx as usize);
                 if to_fill[idx] {
@@ -874,7 +1023,8 @@ pub fn apply_flood_fill(
     } else {
         for y in 0..h {
             for x in 0..w {
-                if sel_active.is_some_and(|m| !m.contains(x, y)) {
+                let (canvas_x, canvas_y) = canvas(x, y);
+                if sel_active.is_some_and(|m| !m.contains(canvas_x, canvas_y)) {
                     continue;
                 }
                 if sample_buf.get_pixel(x, y).max_channel_diff(target) <= opts.tolerance {
@@ -956,6 +1106,9 @@ pub fn bayer_threshold(x: u32, y: u32, matrix: DitherMatrix) -> f32 {
     }
 }
 
+/// Fills the cel with a gradient from `start` to `end` (canvas coordinates). The gradient
+/// position, the dither pattern, and the selection are all in canvas space, and the result is
+/// mapped to the color mode (so undithered gradients in indexed mode use palette colors).
 pub fn apply_gradient(
     doc: &mut Document,
     layer_id: LayerId,
@@ -968,20 +1121,24 @@ pub fn apply_gradient(
     let sel_active = selection.filter(|s| !s.is_empty());
     let c0 = doc.coerce_color(opts.primary);
     let c1 = doc.coerce_color(opts.secondary);
+    let (off_x, off_y) = cel_offset(doc, layer_id, frame);
 
-    let dx = (opts.end.0 - opts.start.0) as f32;
-    let dy = (opts.end.1 - opts.start.1) as f32;
+    // Float arithmetic from the start so extreme endpoints cannot overflow.
+    let dx = opts.end.0 as f32 - opts.start.0 as f32;
+    let dy = opts.end.1 as f32 - opts.start.1 as f32;
     let len_sq = (dx * dx + dy * dy).max(1.0);
     let len = len_sq.sqrt();
 
     let buf = doc.ensure_editable_cel_buffer(layer_id, frame)?;
     for y in 0..h {
         for x in 0..w {
-            if sel_active.is_some_and(|m| !m.contains(x, y)) {
+            let cx = x.saturating_add(off_x);
+            let cy = y.saturating_add(off_y);
+            if sel_active.is_some_and(|m| !m.contains(cx, cy)) {
                 continue;
             }
-            let px = x as f32 - opts.start.0 as f32;
-            let py = y as f32 - opts.start.1 as f32;
+            let px = cx as f32 - opts.start.0 as f32;
+            let py = cy as f32 - opts.start.1 as f32;
             let t = match opts.kind {
                 GradientKind::Linear => ((px * dx + py * dy) / len_sq).clamp(0.0, 1.0),
                 GradientKind::Radial => ((px * px + py * py).sqrt() / len).clamp(0.0, 1.0),
@@ -990,7 +1147,8 @@ pub fn apply_gradient(
             let out = if opts.dither == DitherMatrix::None {
                 c0.lerp(c1, t)
             } else {
-                let thresh = bayer_threshold(x as u32, y as u32, opts.dither);
+                // Bit casts keep the pattern continuous across negative canvas coordinates.
+                let thresh = bayer_threshold(cx as u32, cy as u32, opts.dither);
                 if t > thresh {
                     c1
                 } else {
@@ -1000,5 +1158,6 @@ pub fn apply_gradient(
             buf.set_pixel(x, y, out);
         }
     }
+    doc.coerce_cel(layer_id, frame);
     Ok(())
 }
