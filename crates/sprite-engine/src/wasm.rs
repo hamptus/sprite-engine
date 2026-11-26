@@ -1,0 +1,204 @@
+//! WebAssembly bindings used by the Worker. Compiled only for `wasm32`.
+//!
+//! Every JSON input goes through [`crate::schema::parse_ops`] or [`crate::schema::parse_input`],
+//! so a bad field comes back as an `invalid_input` error naming the field path. Every failure is
+//! thrown to JavaScript as a string holding the serialized [`EngineError`]
+//! (`{ code, message, op_index?, details? }`).
+//!
+//! Panics: `wasm32-unknown-unknown` aborts on panic (there is no unwinding, so
+//! `std::panic::catch_unwind` cannot catch anything), and an abort is a WebAssembly trap. The
+//! engine is written so agent input cannot reach a panic, and the Worker test suite feeds every
+//! entry point malformed input to confirm each one returns an error instead of trapping. If a
+//! trap ever happens anyway, the Worker maps it to an `internal` error and must drop the
+//! instance, because a trap can leave Rust state half updated.
+
+use crate::error::EngineError;
+use crate::export::ExportOptions;
+use crate::read::ReadRequest;
+use crate::record::UndoRecord;
+use crate::render::PreviewOptions;
+use crate::schema::{parse_input, parse_ops};
+use crate::session::{ApplyResult, CreateSpec, ImportSpec, PaletteFileFormat, Session};
+use js_sys::{Array, Object, Reflect, Uint8Array};
+use serde::Serialize;
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen(typescript_custom_section)]
+const TS_TYPES: &'static str = r#"
+/** Result of `apply` and `apply_palette_file`. */
+export interface WasmApplyResult {
+  /** Serialized `ApplyResult`: `{ applied, summary, created }`. */
+  result_json: string;
+  /** Serialized `UndoRecord`; pass it to `revert` to undo this edit. */
+  undo_record: Uint8Array;
+}
+
+/** Result of `revert`. */
+export interface WasmRevertResult {
+  /** Serialized `SpriteSummary` after the revert. */
+  summary_json: string;
+  /** Serialized `UndoRecord` that reapplies the reverted edit (redo). */
+  inverse_record: Uint8Array;
+}
+
+/** Result of `WasmSession.import`. */
+export interface WasmImport {
+  /** The imported sprite. */
+  session: WasmSession;
+  /** JSON array of strings describing data that could not be kept. */
+  warnings_json: string;
+}
+
+/** One file produced by `export`. */
+export interface WasmExportFile {
+  name: string;
+  mime: string;
+  bytes: Uint8Array;
+}
+"#;
+
+/// Converts an engine error into the string thrown to JavaScript.
+fn throw(err: EngineError) -> JsValue {
+    JsValue::from_str(&json(&err))
+}
+
+/// Serializes engine output. Engine types serialize infallibly (plain structs, string keys), so
+/// a failure here is an engine bug, reported as a serialized `internal` error rather than a panic.
+fn json<T: Serialize>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|e| {
+        format!(
+            r#"{{"code":"internal","message":"could not serialize engine output: {}"}}"#,
+            e.to_string().replace(['"', '\\'], "'")
+        )
+    })
+}
+
+fn to_json<T: Serialize>(value: &T) -> Result<String, JsValue> {
+    serde_json::to_string(value)
+        .map_err(|e| throw(EngineError::internal(format!("could not serialize engine output: {e}"))))
+}
+
+/// Builds a plain JavaScript object from string keys and values.
+fn object(fields: &[(&str, JsValue)]) -> Result<JsValue, JsValue> {
+    let obj = Object::new();
+    for (key, value) in fields {
+        Reflect::set(&obj, &JsValue::from_str(key), value)
+            .map_err(|_| throw(EngineError::internal(format!("could not set {key} on a result object"))))?;
+    }
+    Ok(obj.into())
+}
+
+fn apply_output(result: &ApplyResult, record: &UndoRecord) -> Result<JsValue, JsValue> {
+    object(&[
+        ("result_json", JsValue::from_str(&to_json(result)?)),
+        ("undo_record", Uint8Array::from(record.to_bytes().as_slice()).into()),
+    ])
+}
+
+/// One sprite being edited. The session keeps no undo history: `apply` returns an undo record
+/// for the host to store and `revert` takes one back.
+#[wasm_bindgen]
+pub struct WasmSession {
+    inner: Session,
+}
+
+#[wasm_bindgen]
+impl WasmSession {
+    /// Creates a sprite from a `CreateSpec` JSON object.
+    pub fn create(spec_json: &str) -> Result<WasmSession, JsValue> {
+        let spec: CreateSpec = parse_input(spec_json).map_err(throw)?;
+        Ok(WasmSession {
+            inner: Session::create(&spec).map_err(throw)?,
+        })
+    }
+
+    /// Loads a project saved with `save`.
+    pub fn load(bytes: &[u8]) -> Result<WasmSession, JsValue> {
+        Ok(WasmSession {
+            inner: Session::load(bytes).map_err(throw)?,
+        })
+    }
+
+    /// Imports an `.aseprite`, PNG, GIF, or sprite sheet file described by an `ImportSpec` JSON
+    /// object. Returns `{ session, warnings_json }`.
+    #[wasm_bindgen(unchecked_return_type = "WasmImport")]
+    pub fn import(bytes: &[u8], spec_json: &str) -> Result<JsValue, JsValue> {
+        let spec: ImportSpec = parse_input(spec_json).map_err(throw)?;
+        let (inner, warnings) = Session::import(bytes, &spec).map_err(throw)?;
+        object(&[
+            ("session", WasmSession { inner }.into()),
+            ("warnings_json", JsValue::from_str(&to_json(&warnings)?)),
+        ])
+    }
+
+    /// Applies a JSON array of operations atomically. Returns `{ result_json, undo_record }`.
+    /// On failure the sprite is unchanged and the error's `op_index` names the failing operation.
+    #[wasm_bindgen(unchecked_return_type = "WasmApplyResult")]
+    pub fn apply(&mut self, ops_json: &str, label: Option<String>) -> Result<JsValue, JsValue> {
+        let ops = parse_ops(ops_json).map_err(throw)?;
+        let (result, record) = self.inner.apply(&ops, label.as_deref()).map_err(throw)?;
+        apply_output(&result, &record)
+    }
+
+    /// Replaces the palette with a palette file (`format` is `"gpl"`, `"pal"`, or `"hex"`) as
+    /// one undo step. Returns `{ result_json, undo_record }`.
+    #[wasm_bindgen(unchecked_return_type = "WasmApplyResult")]
+    pub fn apply_palette_file(&mut self, bytes: &[u8], format: &str) -> Result<JsValue, JsValue> {
+        let format: PaletteFileFormat = parse_input(&to_json(&format)?).map_err(throw)?;
+        let (result, record) = self.inner.apply_palette_file(bytes, format).map_err(throw)?;
+        apply_output(&result, &record)
+    }
+
+    /// Undoes the edit an undo record describes. Returns `{ summary_json, inverse_record }`,
+    /// where `inverse_record` redoes the edit. A record that does not match the current sprite
+    /// fails with `invalid_input` and changes nothing.
+    #[wasm_bindgen(unchecked_return_type = "WasmRevertResult")]
+    pub fn revert(&mut self, record_bytes: &[u8]) -> Result<JsValue, JsValue> {
+        let record = UndoRecord::from_bytes(record_bytes).map_err(throw)?;
+        let inverse = self.inner.revert(&record).map_err(throw)?;
+        object(&[
+            ("summary_json", JsValue::from_str(&to_json(&self.inner.summary())?)),
+            ("inverse_record", Uint8Array::from(inverse.to_bytes().as_slice()).into()),
+        ])
+    }
+
+    /// Renders a PNG preview from a `PreviewOptions` JSON object.
+    pub fn render(&self, opts_json: &str) -> Result<Vec<u8>, JsValue> {
+        let opts: PreviewOptions = parse_input(opts_json).map_err(throw)?;
+        Ok(self.inner.render(&opts).map_err(throw)?.png)
+    }
+
+    /// Reads structure, palette, or pixels from a `ReadRequest` JSON object. Returns a
+    /// serialized `ReadResult`.
+    pub fn read(&self, req_json: &str) -> Result<String, JsValue> {
+        let req: ReadRequest = parse_input(req_json).map_err(throw)?;
+        to_json(&self.inner.read(&req).map_err(throw)?)
+    }
+
+    /// Exports files described by an `ExportOptions` JSON object. Returns an array of
+    /// `{ name, mime, bytes }`.
+    #[wasm_bindgen(unchecked_return_type = "WasmExportFile[]")]
+    pub fn export(&self, opts_json: &str) -> Result<Array, JsValue> {
+        let opts: ExportOptions = parse_input(opts_json).map_err(throw)?;
+        let files = self.inner.export(&opts).map_err(throw)?;
+        let out = Array::new();
+        for file in files {
+            out.push(&object(&[
+                ("name", JsValue::from_str(&file.name)),
+                ("mime", JsValue::from_str(&file.mime)),
+                ("bytes", Uint8Array::from(file.bytes.as_slice()).into()),
+            ])?);
+        }
+        Ok(out)
+    }
+
+    /// Saves the sprite as a project that `load` reads back.
+    pub fn save(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner.save().map_err(throw)
+    }
+
+    /// Serialized `SpriteSummary`.
+    pub fn summary(&self) -> String {
+        json(&self.inner.summary())
+    }
+}
