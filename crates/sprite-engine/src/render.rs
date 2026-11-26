@@ -106,8 +106,10 @@ pub struct PreviewOptions {
     /// Render hidden layers too. Defaults to false.
     #[serde(default)]
     pub include_hidden: bool,
-    /// In `"strip"` and `"grid"` layouts, put 1 px separators between frames and a band with the
-    /// frame number above each one. Defaults to true.
+    /// In `"strip"` and `"grid"` layouts, put 1 px dark separators between frames and a dark band
+    /// above each frame showing its frame index (starting at 0, as in operations). The band and
+    /// separators are part of the image size but not of any frame. Never drawn in `"single"`.
+    /// Defaults to true.
     #[serde(default = "default_true")]
     pub frame_labels: bool,
 }

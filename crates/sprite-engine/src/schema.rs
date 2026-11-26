@@ -1,0 +1,302 @@
+//! The engine's JSON Schema and the functions that parse agent JSON into engine inputs.
+//!
+//! `schema/engine.schema.json` at the repository root is generated from [`engine_schema_json`]
+//! by `cargo run -p sprite-engine --bin gen_schema > schema/engine.schema.json`, and a test fails
+//! when the committed file is stale. The Worker validates inputs against it and builds its tool
+//! descriptions from it.
+//!
+//! [`parse_ops`] and [`parse_input`] turn JSON text into engine inputs. Their errors are
+//! `invalid_input` and name the failing field and the accepted forms, which plain serde errors
+//! for values like `"layer"` or `"color"` (that take several shapes) do not.
+
+use crate::{
+    error::EngineError,
+    export::ExportOptions,
+    ops::Op,
+    read::{ReadRequest, ReadResult},
+    refs::{ColorRef, FrameSel, LayerRef},
+    render::{PreviewOptions, RenderedImage},
+    session::{ApplyResult, CreateSpec, ImportSpec, PaletteFileFormat, PaletteSpec, SpriteSummary},
+};
+use schemars::{
+    gen::{SchemaGenerator, SchemaSettings},
+    schema::{InstanceType, Metadata, RootSchema, Schema, SchemaObject, SingleOrVec},
+    visit::{visit_schema_object, Visitor},
+};
+use serde::{de::DeserializeOwned, Deserialize};
+use serde_json::Value;
+use std::sync::OnceLock;
+
+/// The top-level definitions of the schema, inputs first, then outputs.
+pub const DEFINITIONS: &[&str] = &[
+    "Op",
+    "CreateSpec",
+    "ImportSpec",
+    "PreviewOptions",
+    "ReadRequest",
+    "ExportOptions",
+    "PaletteFileFormat",
+    "ApplyResult",
+    "SpriteSummary",
+    "ReadResult",
+    "RenderedImage",
+    "EngineError",
+];
+
+const ROOT_DESCRIPTION: &str = "Inputs and outputs of the headless sprite engine. An edit is a JSON array of `Op` objects, each naming its operation in `\"op\"`; the batch applies atomically and returns an `ApplyResult`. A new sprite takes a `CreateSpec`, an imported file an `ImportSpec`, a preview image `PreviewOptions`, a read `ReadRequest` (returns `ReadResult`), and an export `ExportOptions`. Failures are `EngineError` objects `{ code, message, op_index?, details? }`. Unknown fields are rejected everywhere. Frame indexes start at 0, pixel coordinates are `[x, y]` with (0, 0) at the top left, and colors are `\"#rrggbb\"`, `\"#rrggbbaa\"`, `\"transparent\"`, or a palette entry `{ \"index\": n }`.";
+
+/// The schema for `FrameSel::All`: only the string `"all"`.
+pub(crate) fn all_keyword_schema(_: &mut SchemaGenerator) -> Schema {
+    Schema::Object(SchemaObject {
+        instance_type: Some(SingleOrVec::Single(Box::new(InstanceType::String))),
+        enum_values: Some(vec![Value::from("all")]),
+        ..Default::default()
+    })
+}
+
+/// Replaces schemars' numeric formats (such as `uint8`), which strict validators reject as
+/// unknown, with explicit bounds: `minimum` and `maximum` for 8 and 16 bit integers, `minimum`
+/// 0 for wider unsigned ones (their documented ranges are far smaller than the type's).
+struct NumericBounds;
+
+impl Visitor for NumericBounds {
+    fn visit_schema_object(&mut self, schema: &mut SchemaObject) {
+        let range: Option<(f64, Option<f64>)> = match schema.format.as_deref() {
+            Some("uint8") => Some((0.0, Some(f64::from(u8::MAX)))),
+            Some("int8") => Some((f64::from(i8::MIN), Some(f64::from(i8::MAX)))),
+            Some("uint16") => Some((0.0, Some(f64::from(u16::MAX)))),
+            Some("int16") => Some((f64::from(i16::MIN), Some(f64::from(i16::MAX)))),
+            Some("uint32" | "uint" | "uint64") => Some((0.0, None)),
+            _ => None,
+        };
+        if let Some((min, max)) = range {
+            let number = schema.number();
+            number.minimum.get_or_insert(min);
+            if let Some(max) = max {
+                number.maximum.get_or_insert(max);
+            }
+        }
+        if matches!(
+            schema.format.as_deref(),
+            Some("uint8" | "int8" | "uint16" | "int16" | "uint32" | "int32" | "uint" | "uint64" | "int" | "int64" | "float" | "double")
+        ) {
+            schema.format = None;
+        }
+        visit_schema_object(self, schema);
+    }
+}
+
+/// The engine's JSON Schema (draft-07) with every input and output type under `definitions`.
+pub fn engine_schema() -> RootSchema {
+    let mut gen = SchemaSettings::draft07().into_generator();
+    gen.subschema_for::<Op>();
+    gen.subschema_for::<CreateSpec>();
+    gen.subschema_for::<ImportSpec>();
+    gen.subschema_for::<PreviewOptions>();
+    gen.subschema_for::<ReadRequest>();
+    gen.subschema_for::<ExportOptions>();
+    gen.subschema_for::<PaletteFileFormat>();
+    gen.subschema_for::<ApplyResult>();
+    gen.subschema_for::<SpriteSummary>();
+    gen.subschema_for::<ReadResult>();
+    gen.subschema_for::<RenderedImage>();
+    gen.subschema_for::<EngineError>();
+    let mut root = RootSchema {
+        meta_schema: gen.settings().meta_schema.clone(),
+        schema: SchemaObject {
+            metadata: Some(Box::new(Metadata {
+                title: Some("Sprite engine".into()),
+                description: Some(ROOT_DESCRIPTION.into()),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        definitions: gen.take_definitions(),
+    };
+    NumericBounds.visit_root_schema(&mut root);
+    root
+}
+
+/// [`engine_schema`] as pretty-printed JSON with a trailing newline, exactly as committed in
+/// `schema/engine.schema.json`.
+pub fn engine_schema_json() -> String {
+    let mut text = serde_json::to_string_pretty(&engine_schema()).unwrap_or_default();
+    text.push('\n');
+    text
+}
+
+fn cached_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| serde_json::to_value(engine_schema()).unwrap_or(Value::Null))
+}
+
+/// The accepted forms of a value that can take several shapes, by its type name.
+fn accepted_forms(type_name: &str) -> Option<&'static str> {
+    Some(match type_name {
+        "LayerRef" => "a layer is a number id (such as 3) or an exact layer name string (such as \"body\")",
+        "ColorRef" => "a color is \"#rgb\", \"#rrggbb\", \"#rrggbbaa\", \"transparent\", or a palette entry {\"index\": n} with n from 0 to 255",
+        "FrameSel" => "frames are a frame index (such as 2), a list of indexes (such as [0, 2]), a range {\"from\": 0, \"to\": 3}, a tag {\"tag\": \"walk\"}, or \"all\"",
+        "PaletteSpec" => "a palette is a preset name string (such as \"pico-8\") or a list of 1 to 256 hex color strings (such as [\"#000000\", \"#ffffff\"])",
+        _ => return None,
+    })
+}
+
+/// Whether `value` deserializes as the multi-shape type named `type_name`.
+fn matches_type(type_name: &str, value: &Value) -> bool {
+    fn ok<T: DeserializeOwned>(value: &Value) -> bool {
+        T::deserialize(value).is_ok()
+    }
+    match type_name {
+        "LayerRef" => ok::<LayerRef>(value),
+        "ColorRef" => ok::<ColorRef>(value),
+        "FrameSel" => ok::<FrameSel>(value),
+        "PaletteSpec" => ok::<PaletteSpec>(value),
+        _ => true,
+    }
+}
+
+/// The multi-shape type named in a serde "did not match any variant of untagged enum X" error.
+fn untagged_type(message: &str) -> Option<&str> {
+    let rest = message.split("untagged enum ").nth(1)?;
+    let name = rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next()?;
+    accepted_forms(name).map(|_| name)
+}
+
+/// Walks `value` alongside `schema`, collecting the paths where a value that should be the
+/// definition `type_name` does not parse as it. Used for operations, whose internal `"op"` tag
+/// hides field paths from serde.
+fn find_bad_values(schema: &Value, value: &Value, type_name: &str, path: &str, depth: usize, out: &mut Vec<String>) {
+    if depth > 32 || out.len() >= 8 {
+        return;
+    }
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let name = reference.trim_start_matches("#/definitions/");
+        if name == type_name {
+            if !matches_type(type_name, value) && !out.iter().any(|p| p == path) {
+                out.push(path.to_owned());
+            }
+        } else if let Some(def) = cached_schema()["definitions"].get(name) {
+            find_bad_values(def, value, type_name, path, depth + 1, out);
+        }
+        return;
+    }
+    for list in ["allOf", "anyOf", "oneOf"] {
+        let subs = schema.get(list).and_then(Value::as_array);
+        // `null` for an optional field is valid, so it is never the bad value.
+        if list != "allOf" && value.is_null() && subs.into_iter().flatten().any(|s| s["type"] == "null") {
+            return;
+        }
+        for sub in subs.into_iter().flatten() {
+            find_bad_values(sub, value, type_name, path, depth + 1, out);
+        }
+    }
+    let join = |key: &str| if path.is_empty() { key.to_owned() } else { format!("{path}.{key}") };
+    if let Value::Object(fields) = value {
+        let props = schema.get("properties").and_then(Value::as_object);
+        for (key, field) in fields {
+            match props.and_then(|p| p.get(key)) {
+                Some(sub) => find_bad_values(sub, field, type_name, &join(key), depth + 1, out),
+                None => {
+                    if let Some(extra) = schema.get("additionalProperties").filter(|s| s.is_object()) {
+                        find_bad_values(extra, field, type_name, &join(key), depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+    if let (Value::Array(items), Some(item_schema)) = (value, schema.get("items")) {
+        for (i, item) in items.iter().enumerate() {
+            let sub = match item_schema {
+                Value::Array(tuple) => match tuple.get(i) {
+                    Some(s) => s,
+                    None => continue,
+                },
+                s => s,
+            };
+            find_bad_values(sub, item, type_name, &format!("{path}[{i}]"), depth + 1, out);
+        }
+    }
+}
+
+/// The schema of the operation named `name`, from the `Op` definition.
+fn op_variant_schema(name: &str) -> Option<&'static Value> {
+    cached_schema()["definitions"]["Op"]["oneOf"]
+        .as_array()?
+        .iter()
+        .find(|v| v["properties"]["op"]["enum"][0] == name)
+}
+
+/// Removes serde_json's " at line N column M" suffix, which points into the caller's text rather
+/// than at a field.
+fn strip_position(message: &str) -> &str {
+    match message.rfind(" at line ") {
+        Some(i) if message[i..].contains(" column ") => &message[..i],
+        _ => message,
+    }
+}
+
+/// Parses a JSON array of operations. Failures are `invalid_input` with `op_index` set to the
+/// failing operation and a message naming the operation, the field, and the accepted forms.
+pub fn parse_ops(json: &str) -> Result<Vec<Op>, EngineError> {
+    let value: Value = serde_json::from_str(json)
+        .map_err(|e| EngineError::invalid(format!("Operations are not valid JSON: {e}")))?;
+    let Value::Array(list) = value else {
+        return Err(EngineError::invalid(
+            "Operations must be a JSON array of operation objects, such as [{\"op\": \"add_frame\"}]",
+        ));
+    };
+    list.iter()
+        .enumerate()
+        .map(|(i, item)| Op::deserialize(item).map_err(|e| op_error(i, item, &e.to_string())))
+        .collect()
+}
+
+fn op_error(index: usize, item: &Value, raw: &str) -> EngineError {
+    let raw = strip_position(raw);
+    let name = item.get("op").and_then(Value::as_str);
+    let label = match name {
+        Some(n) => format!("Operation {index} ({n})"),
+        None => format!("Operation {index}"),
+    };
+    let message = if !item.is_object() {
+        format!("{label} must be an object with an \"op\" field, such as {{\"op\": \"add_frame\"}}")
+    } else if let Some(type_name) = untagged_type(raw) {
+        let forms = accepted_forms(type_name).unwrap_or_default();
+        let mut paths = Vec::new();
+        if let Some(schema) = name.and_then(op_variant_schema) {
+            find_bad_values(schema, item, type_name, "", 0, &mut paths);
+        }
+        match paths.as_slice() {
+            [] => format!("{label}: invalid value: {forms}"),
+            [one] => format!("{label}: invalid value at {one}: {forms}"),
+            many => format!("{label}: invalid values at {}: {forms}", many.join(", ")),
+        }
+    } else {
+        format!("{label}: {raw}")
+    };
+    EngineError::invalid(message).at_op(index)
+}
+
+/// Parses one JSON input, such as a `CreateSpec`, `ImportSpec`, `PreviewOptions`,
+/// `ReadRequest`, or `ExportOptions`. Failures are `invalid_input` with a message naming the
+/// path of the failing field (such as `layers[1]`) and, for values that take several shapes,
+/// the accepted forms.
+pub fn parse_input<T: DeserializeOwned>(json: &str) -> Result<T, EngineError> {
+    let mut de = serde_json::Deserializer::from_str(json);
+    let result: Result<T, _> = serde_path_to_error::deserialize(&mut de);
+    let value = result.map_err(|e| {
+        let path = e.path().to_string();
+        let raw = e.inner().to_string();
+        let raw = strip_position(&raw);
+        let at = if path.is_empty() || path == "." { String::new() } else { format!(" at {path}") };
+        match untagged_type(raw).and_then(accepted_forms) {
+            Some(forms) => EngineError::invalid(format!("Invalid value{at}: {forms}")),
+            None if e.inner().is_syntax() || e.inner().is_eof() => {
+                EngineError::invalid(format!("Input is not valid JSON: {}", e.inner()))
+            }
+            None => EngineError::invalid(format!("Invalid input{at}: {raw}")),
+        }
+    })?;
+    de.end().map_err(|e| EngineError::invalid(format!("Input is not valid JSON: {e}")))?;
+    Ok(value)
+}

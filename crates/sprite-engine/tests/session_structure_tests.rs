@@ -375,6 +375,8 @@ fn add_frame_inserts_empty_frame_mid_sequence() {
 fn unknown_fields_and_bad_colors_are_rejected() {
     let parsed: Result<Vec<Op>, _> = serde_json::from_value(json!([{ "op": "add_frame", "duration": 10 }]));
     assert!(parsed.is_err());
+    let parsed: Result<Vec<Op>, _> = serde_json::from_value(json!([{ "op": "set_frame_duration", "frames": "most", "duration_ms": 5 }]));
+    assert!(parsed.is_err(), "only the keyword \"all\" is a frame selection string");
     let mut s = session(8, 8);
     for color in ["#12", "red", "#\u{20ac}\u{20ac}", "#gggggg"] {
         let err = s
@@ -458,7 +460,6 @@ fn invalid_structure_edits_fail_cleanly() {
         (json!({ "op": "duplicate_layer", "layer": "outer" }), ErrorCode::IncompatibleLayer),
         (json!({ "op": "clear_cel", "target": { "layer": "outer" } }), ErrorCode::IncompatibleLayer),
         (json!({ "op": "delete_frame", "frames": "all" }), ErrorCode::InvalidInput),
-        (json!({ "op": "set_frame_duration", "frames": "most", "duration_ms": 5 }), ErrorCode::InvalidInput),
         (json!({ "op": "remove_tag", "name": "nope" }), ErrorCode::TagNotFound),
         (json!({ "op": "set_layer", "layer": "inner", "blend_mode": "screen" }), ErrorCode::InvalidInput),
         (json!({ "op": "add_layer", "name": "t", "kind": { "tilemap": { "tile_width": 0, "tile_height": 8 } } }), ErrorCode::InvalidInput),

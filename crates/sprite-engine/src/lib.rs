@@ -12,6 +12,7 @@ pub mod read;
 pub mod record;
 pub mod refs;
 pub mod render;
+pub mod schema;
 pub mod session;
 
 pub use error::{EngineError, ErrorCode};

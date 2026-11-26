@@ -34,14 +34,18 @@ pub enum ColorModeSpec {
     /// Full color with alpha (the default).
     #[default]
     Rgba,
-    /// Palette indexes. Index 0 is the transparent color.
+    /// Palette indexes. One palette entry is the transparent color (see `transparent_index` in the
+    /// sprite summary), normally index 0.
     Indexed,
     /// Shades of gray with alpha.
     Grayscale,
 }
 
 /// A palette: a preset name (`"endesga-32"`, `"pico-8"`, `"sweetie-16"`, `"db16"`, `"db32"`,
-/// `"gameboy"`, `"grayscale-16"`) or a list of 1 to 256 hex colors.
+/// `"gameboy"`, `"grayscale-16"`) or a list of 1 to 256 hex colors. In indexed mode, when the
+/// first color is opaque a transparent entry is put in front of it at index 0, so every given
+/// color (and every preset color) moves up one index: `{ "index": 1 }` is then the first color.
+/// The sprite summary's `transparent_index` tells which case applies.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(untagged)]
 pub enum PaletteSpec {
@@ -63,7 +67,9 @@ pub struct CreateSpec {
     #[serde(default)]
     pub color_mode: ColorModeSpec,
     /// Palette preset or color list. Defaults to `"endesga-32"` (`"grayscale-16"` in grayscale).
-    /// In indexed mode a transparent entry is added at index 0 when the first color is opaque.
+    /// In indexed mode a transparent entry is added at index 0 when the first color is opaque,
+    /// which shifts every given or preset color up one index; check `transparent_index` in the
+    /// summary before using `{ "index": n }` colors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette: Option<PaletteSpec>,
     /// Fill the first frame of the bottom layer (renamed `"Background"`) with this color.
@@ -227,20 +233,36 @@ fn import_name(filename: &str) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum LayerKindName {
+    /// A layer of pixels; the only kind drawing operations accept.
     Image,
+    /// A folder that holds other layers.
     Group,
+    /// A grid of tiles from a tileset.
     Tilemap,
+    /// A reference image used as a drawing guide (from imported Aseprite files); image exports
+    /// leave it out.
     Reference,
 }
 
 /// One layer in a sprite summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct LayerSummary {
+    /// Layer id. Ids never change, so they are the safest way to refer to a layer.
     pub id: LayerId,
+    /// Layer name. Names need not be unique; a name shared by two layers must be replaced by
+    /// the id when referring to them.
     pub name: String,
+    /// `"image"`, `"group"`, `"tilemap"`, or `"reference"`.
     pub kind: LayerKindName,
+    /// Whether the layer is shown. Hidden layers (or layers in a hidden group) reject drawing
+    /// with `invalid_input`; show them with `set_layer` first.
     pub visible: bool,
+    /// Whether the layer is locked. Locked layers (or layers in a locked group) reject drawing
+    /// with `invalid_input`; unlock them with `set_layer` first.
+    pub locked: bool,
+    /// Layer opacity, 0..=255.
     pub opacity: u8,
+    /// How the layer combines with the layers below it.
     pub blend_mode: BlendModeSpec,
     /// Id of the group this layer is in, if any.
     pub parent: Option<LayerId>,
@@ -249,23 +271,32 @@ pub struct LayerSummary {
 /// One tag in a sprite summary.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TagSummary {
+    /// Tag name, usable as `{ "tag": name }` wherever frames are selected.
     pub name: String,
+    /// First frame of the tag.
     pub from: usize,
+    /// Last frame of the tag (inclusive).
     pub to: usize,
+    /// Playback direction.
     pub direction: DirectionSpec,
 }
 
 /// Overview of a sprite.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SpriteSummary {
+    /// Canvas width in pixels.
     pub width: u32,
+    /// Canvas height in pixels.
     pub height: u32,
+    /// `"rgba"`, `"indexed"`, or `"grayscale"`.
     pub color_mode: ColorModeSpec,
     /// Number of frames.
     pub frames: usize,
     /// Layers from bottom to top. Group children follow the order of this list.
     pub layers: Vec<LayerSummary>,
+    /// Animation tags, in timeline order.
     pub tags: Vec<TagSummary>,
+    /// Number of palette entries; `{ "index": n }` colors take n from 0 to one less than this.
     pub palette_size: usize,
     /// In indexed mode, the palette index that means transparent. When a sprite is created with
     /// an opaque first color, a transparent entry is put at index 0 and the given colors start at
@@ -300,19 +331,40 @@ pub struct SelectionSummary {
 pub enum CreatedRef {
     /// A new layer. `tileset_id` is set for tilemap layers.
     Layer {
+        /// Id of the new layer.
         id: LayerId,
+        /// Name of the new layer.
         name: String,
+        /// Id of the new layer's tileset, for tilemap layers.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tileset_id: Option<u32>,
     },
     /// A new frame at this index (as of the end of the operation that made it).
-    Frame { index: usize },
+    Frame {
+        /// Frame index, starting at 0.
+        index: usize,
+    },
     /// A new tag.
-    Tag { id: u32, name: String },
+    Tag {
+        /// Internal tag id (tags are referred to by name).
+        id: u32,
+        /// Tag name.
+        name: String,
+    },
     /// A new slice.
-    Slice { id: u32, name: String },
+    Slice {
+        /// Internal slice id (slices are referred to by name).
+        id: u32,
+        /// Slice name.
+        name: String,
+    },
     /// Palette entries appended at indexes `first..first + count`.
-    PaletteEntries { first: usize, count: usize },
+    PaletteEntries {
+        /// Index of the first new entry.
+        first: usize,
+        /// Number of new entries.
+        count: usize,
+    },
 }
 
 /// Result of a successful batch.
@@ -320,7 +372,9 @@ pub enum CreatedRef {
 pub struct ApplyResult {
     /// Number of operations applied (the whole batch).
     pub applied: usize,
+    /// The sprite after the batch.
     pub summary: SpriteSummary,
+    /// Layers, frames, tags, slices, and palette entries the batch created, in order.
     pub created: Vec<CreatedRef>,
 }
 
@@ -560,6 +614,7 @@ impl Session {
                         LayerKind::Reference => LayerKindName::Reference,
                     },
                     visible: l.visible,
+                    locked: l.locked,
                     opacity: l.opacity,
                     blend_mode: l.blend_mode.into(),
                     parent: l.parent_id,

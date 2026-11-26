@@ -68,7 +68,9 @@ fn default_include() -> Vec<ReadInclude> {
 
 /// A region of pixels. With at most 62 distinct colors, `rows` holds one string per row with
 /// `.` for fully transparent pixels and `legend` maps every other character to its color; this
-/// is exactly the `pixels_grid` input format. With more colors, `hex_rows` holds every pixel as
+/// is exactly the `pixels_grid` input format. Note that `pixels_grid` treats `.` as "leave
+/// unchanged", so writing these rows back onto a layer that is not blank keeps whatever is under
+/// the `.` cells. With more colors, `hex_rows` holds every pixel as
 /// `#rrggbbaa` (`#00000000` when transparent) and `legend` is empty.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PixelGrid {

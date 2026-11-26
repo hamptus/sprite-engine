@@ -36,25 +36,44 @@ pub enum LayerKindSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendModeSpec {
+    /// Plain alpha compositing (the default).
     #[default]
     Normal,
+    /// Multiplies colors; always darker.
     Multiply,
+    /// Inverse multiply; always lighter.
     Screen,
+    /// Multiply on dark areas below, screen on light ones.
     Overlay,
+    /// Keeps the darker of the two colors per channel.
     Darken,
+    /// Keeps the lighter of the two colors per channel.
     Lighten,
+    /// Brightens the color below to reflect this layer.
     ColorDodge,
+    /// Darkens the color below to reflect this layer.
     ColorBurn,
+    /// Multiply or screen, chosen by this layer's color.
     HardLight,
+    /// A gentler hard light.
     SoftLight,
+    /// Absolute difference of the two colors.
     Difference,
+    /// Like difference, with lower contrast.
     Exclusion,
+    /// Hue of this layer, saturation and luminosity of the color below.
     Hue,
+    /// Saturation of this layer, hue and luminosity of the color below.
     Saturation,
+    /// Hue and saturation of this layer, luminosity of the color below.
     Color,
+    /// Luminosity of this layer, hue and saturation of the color below.
     Luminosity,
+    /// Adds the colors, clipped to white.
     Addition,
+    /// Subtracts this layer's color from the color below, clipped to black.
     Subtract,
+    /// Divides the color below by this layer's color.
     Divide,
 }
 
@@ -547,7 +566,7 @@ pub enum Op {
     SetLayer {
         /// Layer id or exact name.
         layer: LayerRef,
-        /// Show or hide the layer.
+        /// Show or hide the layer. Drawing on a hidden layer fails with `invalid_input`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visible: Option<bool>,
         /// Layer opacity, 0..=255.
@@ -556,7 +575,7 @@ pub enum Op {
         /// Blend mode, such as `"normal"`, `"multiply"`, or `"screen"`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blend_mode: Option<BlendModeSpec>,
-        /// Lock the layer against edits.
+        /// Lock the layer against edits. Drawing on a locked layer fails with `invalid_input`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locked: Option<bool>,
     },
@@ -696,8 +715,10 @@ pub enum Op {
         tiled: Option<TiledSpec>,
     },
     /// Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0
-    /// of each row is at `x`. `.` and space are skipped; every other character must be a key of
-    /// `legend`.
+    /// of each row is at `x`. `.` and space leave the pixel below unchanged (they do not erase);
+    /// every other character must be a key of `legend`. So writing a grid from `read` back onto a
+    /// layer that already has pixels does not clear the pixels under its `.` cells: `clear` the
+    /// area first, or map a character to `"transparent"` to erase on purpose.
     PixelsGrid {
         /// The image cel to draw on.
         target: Target,

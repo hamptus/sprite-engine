@@ -37,7 +37,9 @@ pub enum ErrorCode {
 /// An engine error, serialized as `{ code, message, op_index?, details? }`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct EngineError {
+    /// Machine-readable category, such as `"invalid_input"` or `"layer_not_found"`.
     pub code: ErrorCode,
+    /// What went wrong and how to fix it, written for the caller to read.
     pub message: String,
     /// Index of the failing operation within its batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]

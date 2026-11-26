@@ -1,0 +1,4818 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Sprite engine",
+  "description": "Inputs and outputs of the headless sprite engine. An edit is a JSON array of `Op` objects, each naming its operation in `\"op\"`; the batch applies atomically and returns an `ApplyResult`. A new sprite takes a `CreateSpec`, an imported file an `ImportSpec`, a preview image `PreviewOptions`, a read `ReadRequest` (returns `ReadResult`), and an export `ExportOptions`. Failures are `EngineError` objects `{ code, message, op_index?, details? }`. Unknown fields are rejected everywhere. Frame indexes start at 0, pixel coordinates are `[x, y]` with (0, 0) at the top left, and colors are `\"#rrggbb\"`, `\"#rrggbbaa\"`, `\"transparent\"`, or a palette entry `{ \"index\": n }`.",
+  "definitions": {
+    "AnchorSpec": {
+      "description": "Where the old image sits on a resized canvas.",
+      "oneOf": [
+        {
+          "description": "Keep the top-left corner in place.",
+          "type": "string",
+          "enum": [
+            "top_left"
+          ]
+        },
+        {
+          "description": "Centered horizontally, top edge in place.",
+          "type": "string",
+          "enum": [
+            "top"
+          ]
+        },
+        {
+          "description": "Keep the top-right corner in place.",
+          "type": "string",
+          "enum": [
+            "top_right"
+          ]
+        },
+        {
+          "description": "Left edge in place, centered vertically.",
+          "type": "string",
+          "enum": [
+            "left"
+          ]
+        },
+        {
+          "description": "Centered (the default). An odd difference puts the extra pixel on the right or bottom.",
+          "type": "string",
+          "enum": [
+            "center"
+          ]
+        },
+        {
+          "description": "Right edge in place, centered vertically.",
+          "type": "string",
+          "enum": [
+            "right"
+          ]
+        },
+        {
+          "description": "Keep the bottom-left corner in place.",
+          "type": "string",
+          "enum": [
+            "bottom_left"
+          ]
+        },
+        {
+          "description": "Centered horizontally, bottom edge in place.",
+          "type": "string",
+          "enum": [
+            "bottom"
+          ]
+        },
+        {
+          "description": "Keep the bottom-right corner in place.",
+          "type": "string",
+          "enum": [
+            "bottom_right"
+          ]
+        }
+      ]
+    },
+    "ApplyResult": {
+      "description": "Result of a successful batch.",
+      "type": "object",
+      "required": [
+        "applied",
+        "created",
+        "summary"
+      ],
+      "properties": {
+        "applied": {
+          "description": "Number of operations applied (the whole batch).",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "created": {
+          "description": "Layers, frames, tags, slices, and palette entries the batch created, in order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CreatedRef"
+          }
+        },
+        "summary": {
+          "description": "The sprite after the batch.",
+          "$ref": "#/definitions/SpriteSummary"
+        }
+      }
+    },
+    "BlendModeSpec": {
+      "description": "How a layer's pixels combine with the layers below it.",
+      "oneOf": [
+        {
+          "description": "Plain alpha compositing (the default).",
+          "type": "string",
+          "enum": [
+            "normal"
+          ]
+        },
+        {
+          "description": "Multiplies colors; always darker.",
+          "type": "string",
+          "enum": [
+            "multiply"
+          ]
+        },
+        {
+          "description": "Inverse multiply; always lighter.",
+          "type": "string",
+          "enum": [
+            "screen"
+          ]
+        },
+        {
+          "description": "Multiply on dark areas below, screen on light ones.",
+          "type": "string",
+          "enum": [
+            "overlay"
+          ]
+        },
+        {
+          "description": "Keeps the darker of the two colors per channel.",
+          "type": "string",
+          "enum": [
+            "darken"
+          ]
+        },
+        {
+          "description": "Keeps the lighter of the two colors per channel.",
+          "type": "string",
+          "enum": [
+            "lighten"
+          ]
+        },
+        {
+          "description": "Brightens the color below to reflect this layer.",
+          "type": "string",
+          "enum": [
+            "color_dodge"
+          ]
+        },
+        {
+          "description": "Darkens the color below to reflect this layer.",
+          "type": "string",
+          "enum": [
+            "color_burn"
+          ]
+        },
+        {
+          "description": "Multiply or screen, chosen by this layer's color.",
+          "type": "string",
+          "enum": [
+            "hard_light"
+          ]
+        },
+        {
+          "description": "A gentler hard light.",
+          "type": "string",
+          "enum": [
+            "soft_light"
+          ]
+        },
+        {
+          "description": "Absolute difference of the two colors.",
+          "type": "string",
+          "enum": [
+            "difference"
+          ]
+        },
+        {
+          "description": "Like difference, with lower contrast.",
+          "type": "string",
+          "enum": [
+            "exclusion"
+          ]
+        },
+        {
+          "description": "Hue of this layer, saturation and luminosity of the color below.",
+          "type": "string",
+          "enum": [
+            "hue"
+          ]
+        },
+        {
+          "description": "Saturation of this layer, hue and luminosity of the color below.",
+          "type": "string",
+          "enum": [
+            "saturation"
+          ]
+        },
+        {
+          "description": "Hue and saturation of this layer, luminosity of the color below.",
+          "type": "string",
+          "enum": [
+            "color"
+          ]
+        },
+        {
+          "description": "Luminosity of this layer, hue and saturation of the color below.",
+          "type": "string",
+          "enum": [
+            "luminosity"
+          ]
+        },
+        {
+          "description": "Adds the colors, clipped to white.",
+          "type": "string",
+          "enum": [
+            "addition"
+          ]
+        },
+        {
+          "description": "Subtracts this layer's color from the color below, clipped to black.",
+          "type": "string",
+          "enum": [
+            "subtract"
+          ]
+        },
+        {
+          "description": "Divides the color below by this layer's color.",
+          "type": "string",
+          "enum": [
+            "divide"
+          ]
+        }
+      ]
+    },
+    "Bounds": {
+      "description": "A rectangle by its top-left corner and size, in canvas pixels.",
+      "type": "object",
+      "required": [
+        "h",
+        "w",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "h": {
+          "description": "Height in pixels, at least 1.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "w": {
+          "description": "Width in pixels, at least 1.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "x": {
+          "description": "Left edge (x of the first column).",
+          "type": "integer"
+        },
+        "y": {
+          "description": "Top edge (y of the first row).",
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BrushShapeSpec": {
+      "description": "Brush tip shape.",
+      "oneOf": [
+        {
+          "description": "A filled square (the default).",
+          "type": "string",
+          "enum": [
+            "square"
+          ]
+        },
+        {
+          "description": "A filled circle.",
+          "type": "string",
+          "enum": [
+            "circle"
+          ]
+        }
+      ]
+    },
+    "BrushSpec": {
+      "description": "The tip stamped at every pixel of a drawing operation.",
+      "type": "object",
+      "properties": {
+        "shape": {
+          "description": "`\"square\"` (default) or `\"circle\"`.",
+          "default": "square",
+          "$ref": "#/definitions/BrushShapeSpec"
+        },
+        "size": {
+          "description": "Brush diameter in pixels, 1..=64. Defaults to 1.",
+          "default": 1,
+          "type": "integer",
+          "maximum": 255.0,
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ColorDitherSpec": {
+      "description": "How colors are reduced when converting to indexed mode.",
+      "oneOf": [
+        {
+          "description": "Each pixel becomes the nearest palette color (the default).",
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        },
+        {
+          "description": "Ordered 8x8 Bayer pattern between nearby palette colors.",
+          "type": "string",
+          "enum": [
+            "ordered"
+          ]
+        },
+        {
+          "description": "Floyd-Steinberg error diffusion.",
+          "type": "string",
+          "enum": [
+            "floyd_steinberg"
+          ]
+        }
+      ]
+    },
+    "ColorModeSpec": {
+      "description": "Pixel format of a sprite.",
+      "oneOf": [
+        {
+          "description": "Full color with alpha (the default).",
+          "type": "string",
+          "enum": [
+            "rgba"
+          ]
+        },
+        {
+          "description": "Palette indexes. One palette entry is the transparent color (see `transparent_index` in the sprite summary), normally index 0.",
+          "type": "string",
+          "enum": [
+            "indexed"
+          ]
+        },
+        {
+          "description": "Shades of gray with alpha.",
+          "type": "string",
+          "enum": [
+            "grayscale"
+          ]
+        }
+      ]
+    },
+    "ColorRef": {
+      "description": "A color: a hex string (`\"#rgb\"`, `\"#rrggbb\"`, `\"#rrggbbaa\"`) or `\"transparent\"`, or a palette entry as `{ \"index\": n }`.",
+      "anyOf": [
+        {
+          "description": "`\"#rgb\"`, `\"#rrggbb\"`, `\"#rrggbbaa\"`, or `\"transparent\"`.",
+          "type": "string"
+        },
+        {
+          "description": "A palette entry. In indexed mode a palette given with an opaque first color gets a transparent entry in front of it, so its colors start at index 1 (see `transparent_index` in the sprite summary).",
+          "type": "object",
+          "required": [
+            "index"
+          ],
+          "properties": {
+            "index": {
+              "description": "Palette index, starting at 0.",
+              "type": "integer",
+              "maximum": 255.0,
+              "minimum": 0.0
+            }
+          }
+        }
+      ]
+    },
+    "ConvolvePreset": {
+      "description": "A 3x3 convolution filter.",
+      "oneOf": [
+        {
+          "description": "Soft blur (alpha aware, transparent pixels can become partly opaque).",
+          "type": "string",
+          "enum": [
+            "blur"
+          ]
+        },
+        {
+          "description": "Sharpen edges.",
+          "type": "string",
+          "enum": [
+            "sharpen"
+          ]
+        },
+        {
+          "description": "Raised relief.",
+          "type": "string",
+          "enum": [
+            "emboss"
+          ]
+        },
+        {
+          "description": "Edge detection.",
+          "type": "string",
+          "enum": [
+            "edge"
+          ]
+        }
+      ]
+    },
+    "CreateSpec": {
+      "description": "Settings for a new sprite.",
+      "type": "object",
+      "required": [
+        "height",
+        "width"
+      ],
+      "properties": {
+        "background": {
+          "description": "Fill the first frame of the bottom layer (renamed `\"Background\"`) with this color.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ColorRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "color_mode": {
+          "description": "`\"rgba\"` (default), `\"indexed\"`, or `\"grayscale\"`.",
+          "default": "rgba",
+          "$ref": "#/definitions/ColorModeSpec"
+        },
+        "height": {
+          "description": "Height in pixels, 1..=1024.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "name": {
+          "description": "Sprite name, at most 256 characters. Defaults to `\"Sprite\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "palette": {
+          "description": "Palette preset or color list. Defaults to `\"endesga-32\"` (`\"grayscale-16\"` in grayscale). In indexed mode a transparent entry is added at index 0 when the first color is opaque, which shifts every given or preset color up one index; check `transparent_index` in the summary before using `{ \"index\": n }` colors.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PaletteSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "width": {
+          "description": "Width in pixels, 1..=1024.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "CreatedRef": {
+      "description": "Something an operation created.",
+      "oneOf": [
+        {
+          "description": "A new layer. `tileset_id` is set for tilemap layers.",
+          "type": "object",
+          "required": [
+            "id",
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "description": "Id of the new layer.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "layer"
+              ]
+            },
+            "name": {
+              "description": "Name of the new layer.",
+              "type": "string"
+            },
+            "tileset_id": {
+              "description": "Id of the new layer's tileset, for tilemap layers.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "A new frame at this index (as of the end of the operation that made it).",
+          "type": "object",
+          "required": [
+            "index",
+            "kind"
+          ],
+          "properties": {
+            "index": {
+              "description": "Frame index, starting at 0.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "frame"
+              ]
+            }
+          }
+        },
+        {
+          "description": "A new tag.",
+          "type": "object",
+          "required": [
+            "id",
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "description": "Internal tag id (tags are referred to by name).",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "tag"
+              ]
+            },
+            "name": {
+              "description": "Tag name.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "A new slice.",
+          "type": "object",
+          "required": [
+            "id",
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "id": {
+              "description": "Internal slice id (slices are referred to by name).",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "slice"
+              ]
+            },
+            "name": {
+              "description": "Slice name.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "Palette entries appended at indexes `first..first + count`.",
+          "type": "object",
+          "required": [
+            "count",
+            "first",
+            "kind"
+          ],
+          "properties": {
+            "count": {
+              "description": "Number of new entries.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "first": {
+              "description": "Index of the first new entry.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "palette_entries"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "DirectionSpec": {
+      "description": "Animation direction of a tag.",
+      "oneOf": [
+        {
+          "description": "First frame to last (the default).",
+          "type": "string",
+          "enum": [
+            "forward"
+          ]
+        },
+        {
+          "description": "Last frame to first.",
+          "type": "string",
+          "enum": [
+            "reverse"
+          ]
+        },
+        {
+          "description": "Forward, then back.",
+          "type": "string",
+          "enum": [
+            "ping_pong"
+          ]
+        },
+        {
+          "description": "Backward, then forward.",
+          "type": "string",
+          "enum": [
+            "ping_pong_reverse"
+          ]
+        }
+      ]
+    },
+    "DitherSpec": {
+      "description": "How a gradient is reduced to two colors.",
+      "oneOf": [
+        {
+          "description": "Smooth blend between the two colors (the default). In indexed mode each pixel snaps to the nearest palette color.",
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        },
+        {
+          "description": "Only the two colors, ordered 2x2 Bayer pattern.",
+          "type": "string",
+          "enum": [
+            "bayer2"
+          ]
+        },
+        {
+          "description": "Only the two colors, ordered 4x4 Bayer pattern.",
+          "type": "string",
+          "enum": [
+            "bayer4"
+          ]
+        },
+        {
+          "description": "Only the two colors, ordered 8x8 Bayer pattern.",
+          "type": "string",
+          "enum": [
+            "bayer8"
+          ]
+        },
+        {
+          "description": "Only the two colors, checkerboard in the middle of the ramp.",
+          "type": "string",
+          "enum": [
+            "checker"
+          ]
+        }
+      ]
+    },
+    "EngineError": {
+      "description": "An engine error, serialized as `{ code, message, op_index?, details? }`.",
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "description": "Machine-readable category, such as `\"invalid_input\"` or `\"layer_not_found\"`.",
+          "$ref": "#/definitions/ErrorCode"
+        },
+        "details": {
+          "description": "Extra structured data, such as the layer listing on a failed layer reference."
+        },
+        "message": {
+          "description": "What went wrong and how to fix it, written for the caller to read.",
+          "type": "string"
+        },
+        "op_index": {
+          "description": "Index of the failing operation within its batch.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0.0
+        }
+      }
+    },
+    "ErrorCode": {
+      "description": "Machine-readable error category.",
+      "oneOf": [
+        {
+          "description": "A field is missing, malformed, or out of its allowed range.",
+          "type": "string",
+          "enum": [
+            "invalid_input"
+          ]
+        },
+        {
+          "description": "No layer matches the reference. `details.layers` lists every layer.",
+          "type": "string",
+          "enum": [
+            "layer_not_found"
+          ]
+        },
+        {
+          "description": "More than one layer has the referenced name. `details.layers` lists every layer.",
+          "type": "string",
+          "enum": [
+            "layer_ambiguous"
+          ]
+        },
+        {
+          "description": "A frame index is past the last frame.",
+          "type": "string",
+          "enum": [
+            "frame_out_of_range"
+          ]
+        },
+        {
+          "description": "No tag has the referenced name.",
+          "type": "string",
+          "enum": [
+            "tag_not_found"
+          ]
+        },
+        {
+          "description": "A size cap (canvas, frames, layers, pixel bytes) would be exceeded.",
+          "type": "string",
+          "enum": [
+            "limit_exceeded"
+          ]
+        },
+        {
+          "description": "The operation does not apply to this kind of layer.",
+          "type": "string",
+          "enum": [
+            "incompatible_layer"
+          ]
+        },
+        {
+          "description": "The operation needs a selection and there is none.",
+          "type": "string",
+          "enum": [
+            "no_selection"
+          ]
+        },
+        {
+          "description": "Input bytes could not be decoded.",
+          "type": "string",
+          "enum": [
+            "decode_failed"
+          ]
+        },
+        {
+          "description": "There is nothing to undo or redo.",
+          "type": "string",
+          "enum": [
+            "history_empty"
+          ]
+        },
+        {
+          "description": "An engine bug. The document is unchanged.",
+          "type": "string",
+          "enum": [
+            "internal"
+          ]
+        }
+      ]
+    },
+    "ExportFormat": {
+      "description": "File format of an export.",
+      "oneOf": [
+        {
+          "description": "The whole sprite as an `.aseprite` file, readable by Aseprite and by `import`.",
+          "type": "string",
+          "enum": [
+            "aseprite"
+          ]
+        },
+        {
+          "description": "One PNG per selected frame.",
+          "type": "string",
+          "enum": [
+            "png"
+          ]
+        },
+        {
+          "description": "One animated GIF of the selected frames (a tag plays in its direction).",
+          "type": "string",
+          "enum": [
+            "gif"
+          ]
+        },
+        {
+          "description": "A sprite sheet PNG and its JSON data, identical to Aseprite's `--sheet --data` output.",
+          "type": "string",
+          "enum": [
+            "sheet"
+          ]
+        },
+        {
+          "description": "One SVG per selected frame, one rectangle per run of same-colored pixels.",
+          "type": "string",
+          "enum": [
+            "svg"
+          ]
+        }
+      ]
+    },
+    "ExportOptions": {
+      "description": "What to export.",
+      "type": "object",
+      "required": [
+        "format"
+      ],
+      "properties": {
+        "filename": {
+          "description": "Base name of the output files (no extension). Defaults to the sprite name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "format": {
+          "description": "`\"aseprite\"`, `\"png\"`, `\"gif\"`, `\"sheet\"`, or `\"svg\"`.",
+          "$ref": "#/definitions/ExportFormat"
+        },
+        "frames": {
+          "description": "Frames to export: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\": \"walk\" }`, or `\"all\"` (the default). Must be `\"all\"` for `aseprite`. In a sheet, a tag names its frames with the tag, like Aseprite's `--tag`.",
+          "default": "all",
+          "$ref": "#/definitions/FrameSel"
+        },
+        "layers": {
+          "description": "Render only these layers (ids or exact names), even hidden ones, plus the visible children of listed groups. Defaults to the visible layers. Not allowed for `aseprite`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/LayerRef"
+          }
+        },
+        "scale": {
+          "description": "Nearest-neighbor scale, 1..=16 (default 1). Output images may be at most 2048 px per side. For `svg` only the width and height attributes change. Must be 1 for `aseprite`.",
+          "default": 1,
+          "type": "integer",
+          "maximum": 255.0,
+          "minimum": 0.0
+        },
+        "sheet": {
+          "description": "Sprite sheet settings. Only for `sheet`; defaults apply when left out.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SheetOptions"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "FillSample": {
+      "description": "Which pixels a fill compares against.",
+      "oneOf": [
+        {
+          "description": "Only the target cel (the default).",
+          "type": "string",
+          "enum": [
+            "layer"
+          ]
+        },
+        {
+          "description": "The visible image of the whole frame, all layers merged.",
+          "type": "string",
+          "enum": [
+            "composite"
+          ]
+        }
+      ]
+    },
+    "FlipAxis": {
+      "description": "Mirror direction.",
+      "oneOf": [
+        {
+          "description": "Mirror left and right.",
+          "type": "string",
+          "enum": [
+            "horizontal"
+          ]
+        },
+        {
+          "description": "Mirror top and bottom.",
+          "type": "string",
+          "enum": [
+            "vertical"
+          ]
+        }
+      ]
+    },
+    "FrameSel": {
+      "description": "A set of frames: one index, a list of indexes, an inclusive range `{ \"from\", \"to\" }`, the frames of a tag `{ \"tag\": \"walk\" }`, or `\"all\"`.",
+      "anyOf": [
+        {
+          "description": "One frame index.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        {
+          "description": "Several frame indexes.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0.0
+          }
+        },
+        {
+          "description": "Inclusive range of frame indexes.",
+          "type": "object",
+          "required": [
+            "from",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "description": "First frame.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "to": {
+              "description": "Last frame (inclusive).",
+              "type": "integer",
+              "minimum": 0.0
+            }
+          }
+        },
+        {
+          "description": "Every frame of the named tag.",
+          "type": "object",
+          "required": [
+            "tag"
+          ],
+          "properties": {
+            "tag": {
+              "description": "Tag name.",
+              "type": "string"
+            }
+          }
+        },
+        {
+          "description": "The keyword `\"all\"`: every frame.",
+          "type": "string",
+          "enum": [
+            "all"
+          ]
+        }
+      ]
+    },
+    "GradientKindSpec": {
+      "description": "Gradient shape.",
+      "oneOf": [
+        {
+          "description": "Changes along the line from `from` to `to` (the default).",
+          "type": "string",
+          "enum": [
+            "linear"
+          ]
+        },
+        {
+          "description": "Rings around `from`, reaching the second color at the distance to `to`.",
+          "type": "string",
+          "enum": [
+            "radial"
+          ]
+        }
+      ]
+    },
+    "ImportFormat": {
+      "description": "File format of an import.",
+      "oneOf": [
+        {
+          "description": "Detect the format from the file's first bytes: `.aseprite`/`.ase`, PNG (one frame), GIF, or a `.spritestudio` project. The default.",
+          "type": "string",
+          "enum": [
+            "auto"
+          ]
+        },
+        {
+          "description": "An Aseprite `.aseprite` or `.ase` file. Data the engine cannot keep is reported in the warnings.",
+          "type": "string",
+          "enum": [
+            "aseprite"
+          ]
+        },
+        {
+          "description": "A PNG image, imported as a one-frame sprite with one layer.",
+          "type": "string",
+          "enum": [
+            "png"
+          ]
+        },
+        {
+          "description": "An animated or still GIF; frame delays become frame durations.",
+          "type": "string",
+          "enum": [
+            "gif"
+          ]
+        },
+        {
+          "description": "A PNG sprite sheet cut into a grid of equal frames, read left to right, then top to bottom.",
+          "type": "object",
+          "required": [
+            "sheet"
+          ],
+          "properties": {
+            "sheet": {
+              "type": "object",
+              "required": [
+                "frame_height",
+                "frame_width"
+              ],
+              "properties": {
+                "columns": {
+                  "description": "Frames per row to read. Defaults to every frame that fits across the sheet.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0.0
+                },
+                "frame_height": {
+                  "description": "Height of one frame in pixels, 1..=1024.",
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                "frame_width": {
+                  "description": "Width of one frame in pixels, 1..=1024.",
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                "max_frames": {
+                  "description": "Most frames to create, in reading order (at most 512). Defaults to all of them; a sheet with more than 512 frames fails unless this limits it.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0.0
+                },
+                "padding": {
+                  "description": "Transparent border around the whole sheet before the first frame, in pixels (an export's `border_padding`). Default 0.",
+                  "default": 0,
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                "rows": {
+                  "description": "Rows to read. Defaults to every row that fits.",
+                  "type": [
+                    "integer",
+                    "null"
+                  ],
+                  "minimum": 0.0
+                },
+                "spacing": {
+                  "description": "Gap between frames, in pixels (an export's `shape_padding`). Default 0.",
+                  "default": 0,
+                  "type": "integer",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ImportSpec": {
+      "description": "How to read an imported file.",
+      "type": "object",
+      "properties": {
+        "filename": {
+          "description": "Original file name, such as `\"walk.png\"`. The sprite is named after it, without folders or extension. Defaults to `\"Imported\"`.",
+          "default": "",
+          "type": "string"
+        },
+        "format": {
+          "description": "`\"auto\"` (default), `\"aseprite\"`, `\"png\"`, `\"gif\"`, or `{ \"sheet\": { \"frame_width\", \"frame_height\", ... } }`.",
+          "default": "auto",
+          "$ref": "#/definitions/ImportFormat"
+        }
+      },
+      "additionalProperties": false
+    },
+    "InkSpec": {
+      "description": "How drawn pixels combine with the pixels already on the cel.",
+      "oneOf": [
+        {
+          "description": "Replace pixels with the color, alpha included (the default).",
+          "type": "string",
+          "enum": [
+            "simple"
+          ]
+        },
+        {
+          "description": "Recolor only pixels that are not transparent, keeping their alpha.",
+          "type": "string",
+          "enum": [
+            "lock_alpha"
+          ]
+        },
+        {
+          "description": "Move pixels whose color is in `ramp` one step along it; other pixels stay. The op's `color` is ignored. Each pixel steps at most once per operation.",
+          "type": "object",
+          "required": [
+            "shading"
+          ],
+          "properties": {
+            "shading": {
+              "type": "object",
+              "required": [
+                "direction",
+                "ramp"
+              ],
+              "properties": {
+                "direction": {
+                  "description": "`\"lighten\"` steps toward the end of the ramp, `\"darken\"` toward the start.",
+                  "$ref": "#/definitions/ShadeDirection"
+                },
+                "ramp": {
+                  "description": "At least two colors, ordered dark to light.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/definitions/ColorRef"
+                  }
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LayerKindName": {
+      "description": "Kind of a layer, as reported in summaries.",
+      "oneOf": [
+        {
+          "description": "A layer of pixels; the only kind drawing operations accept.",
+          "type": "string",
+          "enum": [
+            "image"
+          ]
+        },
+        {
+          "description": "A folder that holds other layers.",
+          "type": "string",
+          "enum": [
+            "group"
+          ]
+        },
+        {
+          "description": "A grid of tiles from a tileset.",
+          "type": "string",
+          "enum": [
+            "tilemap"
+          ]
+        },
+        {
+          "description": "A reference image used as a drawing guide (from imported Aseprite files); image exports leave it out.",
+          "type": "string",
+          "enum": [
+            "reference"
+          ]
+        }
+      ]
+    },
+    "LayerKindSpec": {
+      "description": "The kind of a new layer.",
+      "oneOf": [
+        {
+          "description": "A layer of pixels (the default).",
+          "type": "string",
+          "enum": [
+            "image"
+          ]
+        },
+        {
+          "description": "A folder that holds other layers.",
+          "type": "string",
+          "enum": [
+            "group"
+          ]
+        },
+        {
+          "description": "A grid of tiles drawn from a new tileset.",
+          "type": "object",
+          "required": [
+            "tilemap"
+          ],
+          "properties": {
+            "tilemap": {
+              "type": "object",
+              "required": [
+                "tile_height",
+                "tile_width"
+              ],
+              "properties": {
+                "tile_height": {
+                  "description": "Tile height in pixels (1..=1024).",
+                  "type": "integer",
+                  "minimum": 0.0
+                },
+                "tile_width": {
+                  "description": "Tile width in pixels (1..=1024).",
+                  "type": "integer",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "LayerRef": {
+      "description": "A layer, by numeric id or by exact name. A name must match exactly one layer.",
+      "anyOf": [
+        {
+          "description": "Layer id, as listed in the sprite summary.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        {
+          "description": "Exact layer name (case sensitive).",
+          "type": "string"
+        }
+      ]
+    },
+    "LayerSummary": {
+      "description": "One layer in a sprite summary.",
+      "type": "object",
+      "required": [
+        "blend_mode",
+        "id",
+        "kind",
+        "locked",
+        "name",
+        "opacity",
+        "visible"
+      ],
+      "properties": {
+        "blend_mode": {
+          "description": "How the layer combines with the layers below it.",
+          "$ref": "#/definitions/BlendModeSpec"
+        },
+        "id": {
+          "description": "Layer id. Ids never change, so they are the safest way to refer to a layer.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "kind": {
+          "description": "`\"image\"`, `\"group\"`, `\"tilemap\"`, or `\"reference\"`.",
+          "$ref": "#/definitions/LayerKindName"
+        },
+        "locked": {
+          "description": "Whether the layer is locked. Locked layers (or layers in a locked group) reject drawing with `invalid_input`; unlock them with `set_layer` first.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Layer name. Names need not be unique; a name shared by two layers must be replaced by the id when referring to them.",
+          "type": "string"
+        },
+        "opacity": {
+          "description": "Layer opacity, 0..=255.",
+          "type": "integer",
+          "maximum": 255.0,
+          "minimum": 0.0
+        },
+        "parent": {
+          "description": "Id of the group this layer is in, if any.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0.0
+        },
+        "visible": {
+          "description": "Whether the layer is shown. Hidden layers (or layers in a hidden group) reject drawing with `invalid_input`; show them with `set_layer` first.",
+          "type": "boolean"
+        }
+      }
+    },
+    "ObjectRef": {
+      "description": "An object that can carry user data, named by `\"kind\"`.",
+      "oneOf": [
+        {
+          "description": "The sprite itself.",
+          "type": "object",
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "sprite"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A layer.",
+          "type": "object",
+          "required": [
+            "kind",
+            "layer"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "layer"
+              ]
+            },
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "One cel.",
+          "type": "object",
+          "required": [
+            "kind",
+            "layer"
+          ],
+          "properties": {
+            "frame": {
+              "description": "Frame index, starting at 0. Defaults to 0.",
+              "default": 0,
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "cel"
+              ]
+            },
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A tag, by name.",
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "tag"
+              ]
+            },
+            "name": {
+              "description": "Tag name.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A slice, by name.",
+          "type": "object",
+          "required": [
+            "kind",
+            "name"
+          ],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": [
+                "slice"
+              ]
+            },
+            "name": {
+              "description": "Slice name.",
+              "type": "string"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A tileset, by id.",
+          "type": "object",
+          "required": [
+            "id",
+            "kind"
+          ],
+          "properties": {
+            "id": {
+              "description": "Tileset id, as returned when its tilemap layer was created.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "kind": {
+              "type": "string",
+              "enum": [
+                "tileset"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "OnionSpec": {
+      "description": "Onion skin: neighboring frames drawn faintly behind each rendered frame.",
+      "type": "object",
+      "properties": {
+        "next": {
+          "description": "Next frames to show, 0..=8, tinted blue, with the same falloff.",
+          "default": 0,
+          "type": "integer",
+          "maximum": 255.0,
+          "minimum": 0.0
+        },
+        "prev": {
+          "description": "Previous frames to show, 0..=8, tinted red. The nearest is drawn at 96/255 opacity and the frame `n` steps back at `96 / n`.",
+          "default": 0,
+          "type": "integer",
+          "maximum": 255.0,
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "Op": {
+      "description": "One edit to the sprite. A batch of operations applies atomically: if any fails, none apply. Frame indexes start at 0 and refer to the frames as they are when the operation runs, after earlier operations in the same batch.",
+      "oneOf": [
+        {
+          "description": "Adds a layer. It becomes the topmost layer of its parent unless `index` is given.",
+          "type": "object",
+          "required": [
+            "name",
+            "op"
+          ],
+          "properties": {
+            "index": {
+              "description": "Position among the parent's children, 0 = bottom. Omit to put it on top.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0.0
+            },
+            "kind": {
+              "description": "`\"image\"` (default), `\"group\"`, or `{ \"tilemap\": { \"tile_width\", \"tile_height\" } }`.",
+              "default": "image",
+              "$ref": "#/definitions/LayerKindSpec"
+            },
+            "name": {
+              "description": "Name of the new layer, at most 256 characters.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "add_layer"
+              ]
+            },
+            "parent": {
+              "description": "Group layer to put the new layer in. Omit for the top level.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/LayerRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Renames a layer.",
+          "type": "object",
+          "required": [
+            "layer",
+            "name",
+            "op"
+          ],
+          "properties": {
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "name": {
+              "description": "New name, at most 256 characters.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "rename_layer"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Deletes a layer. Deleting a group deletes everything in it. The last image or tilemap layer cannot be deleted.",
+          "type": "object",
+          "required": [
+            "layer",
+            "op"
+          ],
+          "properties": {
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "delete_layer"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Moves a layer to a new position, optionally into another group.",
+          "type": "object",
+          "required": [
+            "index",
+            "layer",
+            "op"
+          ],
+          "properties": {
+            "index": {
+              "description": "Position among the destination's children, 0 = bottom. Past the end means top.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "move_layer"
+              ]
+            },
+            "parent": {
+              "description": "Group to move into. Omit to stay in the current parent.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/LayerRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to_root": {
+              "description": "Move to the top level, out of any group. Cannot be combined with `parent`.",
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Changes layer properties. Omitted fields stay as they are. Group layers keep opacity 255 and blend mode `normal`, because Aseprite ignores both on groups.",
+          "type": "object",
+          "required": [
+            "layer",
+            "op"
+          ],
+          "properties": {
+            "blend_mode": {
+              "description": "Blend mode, such as `\"normal\"`, `\"multiply\"`, or `\"screen\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BlendModeSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "locked": {
+              "description": "Lock the layer against edits. Drawing on a locked layer fails with `invalid_input`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_layer"
+              ]
+            },
+            "opacity": {
+              "description": "Layer opacity, 0..=255.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "maximum": 255.0,
+              "minimum": 0.0
+            },
+            "visible": {
+              "description": "Show or hide the layer. Drawing on a hidden layer fails with `invalid_input`.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Copies an image or tilemap layer, placed just above it and named `\"<name> Copy\"`.",
+          "type": "object",
+          "required": [
+            "layer",
+            "op"
+          ],
+          "properties": {
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "duplicate_layer"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Merges an image layer into the image layer directly below it in the same group.",
+          "type": "object",
+          "required": [
+            "layer",
+            "op"
+          ],
+          "properties": {
+            "layer": {
+              "description": "The upper layer, by id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "merge_down"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Replaces every layer with one image layer holding the visible composite of each frame.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "flatten"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Adds a frame after `after` (default: after the last frame).",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "after": {
+              "description": "Insert after this frame. Omit to append at the end.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0.0
+            },
+            "copy": {
+              "description": "Copy the cels of frame `after` (shared until edited) instead of adding empty cels. A copied frame inside or at the end of a tag extends the tag; an empty frame extends it only when inserted inside it.",
+              "default": false,
+              "type": "boolean"
+            },
+            "duration_ms": {
+              "description": "Frame duration in milliseconds. Defaults to the duration of frame `after`.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "maximum": 65535.0,
+              "minimum": 0.0
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "add_frame"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Deletes frames. At least one frame must remain.",
+          "type": "object",
+          "required": [
+            "frames",
+            "op"
+          ],
+          "properties": {
+            "frames": {
+              "description": "Frames to delete: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`.",
+              "$ref": "#/definitions/FrameSel"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "delete_frame"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Sets how long frames show, in milliseconds.",
+          "type": "object",
+          "required": [
+            "duration_ms",
+            "frames",
+            "op"
+          ],
+          "properties": {
+            "duration_ms": {
+              "description": "Duration in milliseconds, 1..=65535.",
+              "type": "integer",
+              "maximum": 65535.0,
+              "minimum": 0.0
+            },
+            "frames": {
+              "description": "Frames to change: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`.",
+              "$ref": "#/definitions/FrameSel"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_frame_duration"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Links the cels of a layer across frames so they share one image. The earliest frame's image is kept.",
+          "type": "object",
+          "required": [
+            "frames",
+            "layer",
+            "op"
+          ],
+          "properties": {
+            "frames": {
+              "description": "At least two frames.",
+              "$ref": "#/definitions/FrameSel"
+            },
+            "layer": {
+              "description": "Layer id or exact name.",
+              "$ref": "#/definitions/LayerRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "link_cels"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Gives a linked cel its own copy of the image.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "unlink_cel"
+              ]
+            },
+            "target": {
+              "description": "The cel to unlink.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Changes cel properties. Omitted fields stay as they are.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_cel"
+              ]
+            },
+            "opacity": {
+              "description": "Cel opacity, 0..=255.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "maximum": 255.0,
+              "minimum": 0.0
+            },
+            "target": {
+              "description": "The cel to change.",
+              "$ref": "#/definitions/Target"
+            },
+            "x": {
+              "description": "Horizontal offset of the cel in pixels.",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "y": {
+              "description": "Vertical offset of the cel in pixels.",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "z_index": {
+              "description": "Draw order within the frame relative to other layers (Aseprite z-index).",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "maximum": 32767.0,
+              "minimum": -32768.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Erases a cel to empty. On a linked cel this clears every frame it is linked with.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "clear_cel"
+              ]
+            },
+            "target": {
+              "description": "The cel to clear.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Adds an animation tag over an inclusive frame range. Tag names must be unique.",
+          "type": "object",
+          "required": [
+            "from",
+            "name",
+            "op",
+            "to"
+          ],
+          "properties": {
+            "color": {
+              "description": "Tag color shown in Aseprite's timeline. Defaults to black.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ColorRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "direction": {
+              "description": "`\"forward\"` (default), `\"reverse\"`, `\"ping_pong\"`, or `\"ping_pong_reverse\"`.",
+              "default": "forward",
+              "$ref": "#/definitions/DirectionSpec"
+            },
+            "from": {
+              "description": "First frame of the tag.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "name": {
+              "description": "Tag name, at most 256 characters.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "add_tag"
+              ]
+            },
+            "repeat": {
+              "description": "Times to play the tag, 0 = loop forever (default).",
+              "default": 0,
+              "type": "integer",
+              "maximum": 65535.0,
+              "minimum": 0.0
+            },
+            "to": {
+              "description": "Last frame of the tag (inclusive).",
+              "type": "integer",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Removes a tag by name. The frames stay.",
+          "type": "object",
+          "required": [
+            "name",
+            "op"
+          ],
+          "properties": {
+            "name": {
+              "description": "Tag name.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "remove_tag"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Sets user data (text, color, properties) that Aseprite stores with an object. Omitted fields stay as they are.",
+          "type": "object",
+          "required": [
+            "object",
+            "op"
+          ],
+          "properties": {
+            "color": {
+              "description": "Color. `\"transparent\"` clears it.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ColorRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "object": {
+              "description": "The object: `{ \"kind\": \"sprite\" }`, `{ \"kind\": \"layer\", \"layer\" }`, `{ \"kind\": \"cel\", \"layer\", \"frame\" }`, `{ \"kind\": \"tag\", \"name\" }`, `{ \"kind\": \"slice\", \"name\" }`, or `{ \"kind\": \"tileset\", \"id\" }`.",
+              "$ref": "#/definitions/ObjectRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_user_data"
+              ]
+            },
+            "properties": {
+              "description": "Replaces the user properties with this object. Values may be booleans, numbers, strings, arrays, or objects (not null). An empty object clears them.",
+              "type": [
+                "object",
+                "null"
+              ],
+              "additionalProperties": true
+            },
+            "text": {
+              "description": "Text, at most 256 characters. An empty string clears it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Sets individual pixels. Points are not joined; use `line` for that.",
+          "type": "object",
+          "required": [
+            "color",
+            "op",
+            "points",
+            "target"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Color to draw. `\"transparent\"` erases.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "pixels"
+              ]
+            },
+            "points": {
+              "description": "Pixels to set, as `[x, y]`. At most 65536.",
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0 of each row is at `x`. `.` and space leave the pixel below unchanged (they do not erase); every other character must be a key of `legend`. So writing a grid from `read` back onto a layer that already has pixels does not clear the pixels under its `.` cells: `clear` the area first, or map a character to `\"transparent\"` to erase on purpose.",
+          "type": "object",
+          "required": [
+            "legend",
+            "op",
+            "rows",
+            "target",
+            "x",
+            "y"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "legend": {
+              "description": "Color of each character, such as `{ \"#\": \"#000000\", \"s\": { \"index\": 3 } }`.",
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/definitions/ColorRef"
+              }
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "pixels_grid"
+              ]
+            },
+            "rows": {
+              "description": "Rows of characters, top to bottom. At most 2048 rows of 2048 characters.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "x": {
+              "description": "Canvas x of the first character of each row.",
+              "type": "integer"
+            },
+            "y": {
+              "description": "Canvas y of the first row.",
+              "type": "integer"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws a straight line (Bresenham), both ends included. At most 8192 pixels long.",
+          "type": "object",
+          "required": [
+            "color",
+            "from",
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Color to draw.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "from": {
+              "description": "Start `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "line"
+              ]
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to": {
+              "description": "End `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws a rectangle between two corners, both included.",
+          "type": "object",
+          "required": [
+            "color",
+            "from",
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Color to draw.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "filled": {
+              "description": "Fill the inside instead of drawing the outline.",
+              "default": false,
+              "type": "boolean"
+            },
+            "from": {
+              "description": "One corner `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "rect"
+              ]
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to": {
+              "description": "The opposite corner `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws the ellipse that fits the rectangle between two corners.",
+          "type": "object",
+          "required": [
+            "color",
+            "from",
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Color to draw.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "filled": {
+              "description": "Fill the inside instead of drawing the outline.",
+              "default": false,
+              "type": "boolean"
+            },
+            "from": {
+              "description": "One corner of the bounding box `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "ellipse"
+              ]
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to": {
+              "description": "The opposite corner `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws a closed polygon through the points (the last joins back to the first).",
+          "type": "object",
+          "required": [
+            "color",
+            "op",
+            "points",
+            "target"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Color to draw.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "filled": {
+              "description": "Fill the inside (even-odd rule) instead of drawing the outline.",
+              "default": false,
+              "type": "boolean"
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "polygon"
+              ]
+            },
+            "points": {
+              "description": "Vertices `[x, y]`, 1..=1024 of them.",
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws a bezier curve from `from` to `to`, bent toward one control point (quadratic) or two (cubic). At most 8192 pixels long.",
+          "type": "object",
+          "required": [
+            "color",
+            "control",
+            "from",
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Color to draw.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "control": {
+              "description": "One or two control points `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            },
+            "from": {
+              "description": "Start `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "curve"
+              ]
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "to": {
+              "description": "End `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Flood fills from a pixel, like the paint bucket.",
+          "type": "object",
+          "required": [
+            "at",
+            "color",
+            "op",
+            "target"
+          ],
+          "properties": {
+            "at": {
+              "description": "Seed pixel `[x, y]`. A seed off the canvas fills nothing.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "color": {
+              "description": "Fill color.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "contiguous": {
+              "description": "`true` (default) fills the connected area (4-way); `false` replaces every matching pixel on the cel.",
+              "default": true,
+              "type": "boolean"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "fill"
+              ]
+            },
+            "sample": {
+              "description": "Match against `\"layer\"` (default, the target cel) or `\"composite\"` (all visible layers merged).",
+              "default": "layer",
+              "$ref": "#/definitions/FillSample"
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tolerance": {
+              "description": "Largest per-channel difference from the seed color that still counts as a match, 0..=255. Defaults to 0 (exact).",
+              "default": 0,
+              "type": "integer",
+              "maximum": 255.0,
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Fills the cel with a two-color gradient from `from` (first color) to `to` (second color). While something is selected only the selection is filled.",
+          "type": "object",
+          "required": [
+            "colors",
+            "from",
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "colors": {
+              "description": "The two colors.",
+              "type": "array",
+              "items": {
+                "$ref": "#/definitions/ColorRef"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "dither": {
+              "description": "`\"none\"` (default, smooth), `\"bayer2\"`, `\"bayer4\"`, `\"bayer8\"`, or `\"checker\"`.",
+              "default": "none",
+              "$ref": "#/definitions/DitherSpec"
+            },
+            "from": {
+              "description": "Where the first color is at full strength `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            },
+            "kind": {
+              "description": "`\"linear\"` (default) or `\"radial\"`.",
+              "default": "linear",
+              "$ref": "#/definitions/GradientKindSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "gradient"
+              ]
+            },
+            "selection_only": {
+              "description": "Require a selection: fails with `no_selection` when nothing is selected. (An active selection always limits the gradient, with or without this.)",
+              "default": false,
+              "type": "boolean"
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "to": {
+              "description": "Where the second color is at full strength `[x, y]`.",
+              "type": "array",
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Erases pixels to transparent: individual `points`, or a filled `rect`. Give exactly one.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "brush": {
+              "description": "Brush tip. Defaults to a 1 px square.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/BrushSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "erase"
+              ]
+            },
+            "points": {
+              "description": "Pixels to erase, as `[x, y]`. At most 65536.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "integer"
+                },
+                "maxItems": 2,
+                "minItems": 2
+              }
+            },
+            "rect": {
+              "description": "A filled rectangle to erase.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/RectArea"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "symmetry": {
+              "description": "Mirror the erasing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to erase on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Selects pixels. While something is selected, every drawing operation, effect, and transform only touches selected pixels. The selection is saved with the sprite and is part of undo; changing the canvas size clears it.",
+          "type": "object",
+          "required": [
+            "op",
+            "shape"
+          ],
+          "properties": {
+            "mode": {
+              "description": "`\"replace\"` (default), `\"add\"`, `\"subtract\"`, or `\"intersect\"`.",
+              "default": "replace",
+              "$ref": "#/definitions/SelectModeSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "select"
+              ]
+            },
+            "shape": {
+              "description": "`{ \"rect\": {x, y, w, h} }`, `{ \"ellipse\": {x, y, w, h} }`, `{ \"polygon\": { \"points\" } }`, `{ \"color\": { \"target\", \"at\", \"tolerance\", \"contiguous\" } }`, or `\"all\"`.",
+              "$ref": "#/definitions/SelectShape"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Clears the selection, so operations affect whole cels again.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "deselect"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Selects everything that was not selected (everything, when nothing was).",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "invert_selection"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Grows the selection by `px` pixels in each of the four side directions (a diamond). Fails with `no_selection` when nothing is selected.",
+          "type": "object",
+          "required": [
+            "op",
+            "px"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "grow_selection"
+              ]
+            },
+            "px": {
+              "description": "Pixels to grow by.",
+              "type": "integer",
+              "maximum": 65535.0,
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Shrinks the selection by `px` pixels from every unselected pixel and from the canvas edge. Fails with `no_selection` when nothing is selected.",
+          "type": "object",
+          "required": [
+            "op",
+            "px"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "shrink_selection"
+              ]
+            },
+            "px": {
+              "description": "Pixels to shrink by.",
+              "type": "integer",
+              "maximum": 65535.0,
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Moves the selected pixels (or the whole cel when nothing is selected) by `dx`, `dy`. The source is cleared, moved pixels are drawn over what is below them, and the selection moves too. Pixels moved off the canvas are lost.",
+          "type": "object",
+          "required": [
+            "dx",
+            "dy",
+            "op",
+            "target"
+          ],
+          "properties": {
+            "dx": {
+              "description": "Pixels to move right (negative is left).",
+              "type": "integer"
+            },
+            "dy": {
+              "description": "Pixels to move down (negative is up).",
+              "type": "integer"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "move"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Copies the selected pixels (or the whole cel) of `target` onto the cel `to`, shifted by `dx`, `dy`, drawn over what is there. The source and the selection stay.",
+          "type": "object",
+          "required": [
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "dx": {
+              "description": "Pixels to shift right. Defaults to 0.",
+              "default": 0,
+              "type": "integer"
+            },
+            "dy": {
+              "description": "Pixels to shift down. Defaults to 0.",
+              "default": 0,
+              "type": "integer"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "copy_to"
+              ]
+            },
+            "target": {
+              "description": "The cel to copy from (any image layer).",
+              "$ref": "#/definitions/Target"
+            },
+            "to": {
+              "description": "The image cel to paste onto. May be the same cel.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Mirrors the selected pixels within the selection's bounding box (or the whole cel).",
+          "type": "object",
+          "required": [
+            "axis",
+            "op",
+            "target"
+          ],
+          "properties": {
+            "axis": {
+              "description": "`\"horizontal\"` (left and right swap) or `\"vertical\"` (top and bottom swap).",
+              "$ref": "#/definitions/FlipAxis"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "flip"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Rotates the selected pixels (or the whole cel) clockwise around the center of the selection's bounding box (or the canvas). Multiples of 90 degrees are exact; other angles are resampled. The selection rotates with the pixels.",
+          "type": "object",
+          "required": [
+            "degrees",
+            "op",
+            "target"
+          ],
+          "properties": {
+            "algorithm": {
+              "description": "`\"rotsprite\"` (default) or `\"nearest\"`. Ignored for multiples of 90 degrees.",
+              "default": "rotsprite",
+              "$ref": "#/definitions/RotationSpec"
+            },
+            "degrees": {
+              "description": "Clockwise angle in degrees; negative turns counterclockwise.",
+              "type": "number"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "rotate"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Scales the selected pixels (or the whole cel) by `sx`, `sy` with nearest neighbor sampling, keeping the top-left corner of the selection's bounding box (or the canvas) in place. The scaled block may be at most 2048 pixels on each side.",
+          "type": "object",
+          "required": [
+            "op",
+            "sx",
+            "sy",
+            "target"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "scale"
+              ]
+            },
+            "sx": {
+              "description": "Horizontal factor, such as 2 or 0.5. Must be more than 0.",
+              "type": "number"
+            },
+            "sy": {
+              "description": "Vertical factor. Must be more than 0.",
+              "type": "number"
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Erases the selected pixels, or empties the whole cel when nothing is selected.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "clear"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Draws an outline around the opaque shapes of a cel.",
+          "type": "object",
+          "required": [
+            "color",
+            "op",
+            "target"
+          ],
+          "properties": {
+            "color": {
+              "description": "Outline color.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "matrix": {
+              "description": "`\"cross\"` (default, 4 side neighbors) or `\"square\"` (8 neighbors).",
+              "default": "cross",
+              "$ref": "#/definitions/OutlineMatrixSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "outline"
+              ]
+            },
+            "place": {
+              "description": "`\"outside\"` (default) or `\"inside\"`.",
+              "default": "outside",
+              "$ref": "#/definitions/OutlinePlace"
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Adjusts brightness and contrast of opaque pixels.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "brightness": {
+              "description": "-100..=100. Defaults to 0.",
+              "default": 0,
+              "type": "integer",
+              "maximum": 32767.0,
+              "minimum": -32768.0
+            },
+            "contrast": {
+              "description": "-100..=100. Defaults to 0.",
+              "default": 0,
+              "type": "integer",
+              "maximum": 32767.0,
+              "minimum": -32768.0
+            },
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "brightness_contrast"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Shifts hue, saturation, and value of opaque pixels.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "hue": {
+              "description": "Hue shift in degrees, -180..=180. Defaults to 0.",
+              "default": 0.0,
+              "type": "number"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "hsv"
+              ]
+            },
+            "saturation": {
+              "description": "Saturation change, -1..=1 (added to the 0..1 saturation). Defaults to 0.",
+              "default": 0.0,
+              "type": "number"
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            },
+            "value": {
+              "description": "Value (brightness) change, -1..=1. Defaults to 0.",
+              "default": 0.0,
+              "type": "number"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Inverts the colors of opaque pixels (alpha stays).",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "invert"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Replaces one color with another. Matching pixels (alpha included) become exactly `to`.",
+          "type": "object",
+          "required": [
+            "from",
+            "op",
+            "target",
+            "to"
+          ],
+          "properties": {
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "from": {
+              "description": "Color to find. `\"transparent\"` matches empty pixels.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "replace_color"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            },
+            "to": {
+              "description": "Replacement color.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "tolerance": {
+              "description": "Largest per-channel difference (alpha included) that still matches, 0..=255. Defaults to 0 (exact).",
+              "default": 0,
+              "type": "integer",
+              "maximum": 255.0,
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Applies a 3x3 filter.",
+          "type": "object",
+          "required": [
+            "op",
+            "preset",
+            "target"
+          ],
+          "properties": {
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "convolve"
+              ]
+            },
+            "preset": {
+              "description": "`\"blur\"`, `\"sharpen\"`, `\"emboss\"`, or `\"edge\"`.",
+              "$ref": "#/definitions/ConvolvePreset"
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Removes stray pixels with a 3x3 median filter over opaque pixels.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "despeckle"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Replaces the palette with a list of colors or a preset. Give exactly one. In indexed mode pixels keep their palette index (so they take the new color at that index), and a transparent entry is added at index 0 when the first color is opaque.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "colors": {
+              "description": "1 to 256 colors.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/ColorRef"
+              }
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_palette"
+              ]
+            },
+            "preset": {
+              "description": "Preset name: `\"endesga-32\"`, `\"pico-8\"`, `\"sweetie-16\"`, `\"db16\"`, `\"db32\"`, `\"gameboy\"`, or `\"grayscale-16\"`.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Changes one palette entry. In indexed mode every pixel using that index changes color. Pixels are matched to indexes by color, so if this color appears twice in the palette, pixels are treated as using the first of the two.",
+          "type": "object",
+          "required": [
+            "color",
+            "index",
+            "op"
+          ],
+          "properties": {
+            "color": {
+              "description": "New color.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "index": {
+              "description": "Palette index, starting at 0.",
+              "type": "integer",
+              "maximum": 255.0,
+              "minimum": 0.0
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_palette_color"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Sorts the palette. In indexed mode the transparent entry stays at index 0. The sprite looks the same afterwards.",
+          "type": "object",
+          "required": [
+            "by",
+            "op"
+          ],
+          "properties": {
+            "by": {
+              "description": "`\"hue\"`, `\"luminance\"`, or `\"saturation\"`.",
+              "$ref": "#/definitions/PaletteSortSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "sort_palette"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Appends `steps` colors blending from `from` to `to`, both included. The palette may hold at most 256 colors.",
+          "type": "object",
+          "required": [
+            "from",
+            "op",
+            "steps",
+            "to"
+          ],
+          "properties": {
+            "from": {
+              "description": "First color of the ramp.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "add_ramp"
+              ]
+            },
+            "steps": {
+              "description": "Number of colors to add, 2..=256.",
+              "type": "integer",
+              "maximum": 65535.0,
+              "minimum": 0.0
+            },
+            "to": {
+              "description": "Last color of the ramp.",
+              "$ref": "#/definitions/ColorRef"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Replaces the palette with at most `max_colors` colors picked from the sprite's pixels (median cut). In indexed mode pixels are remapped to the new palette and index 0 stays transparent (counted in `max_colors`).",
+          "type": "object",
+          "required": [
+            "max_colors",
+            "op"
+          ],
+          "properties": {
+            "max_colors": {
+              "description": "2..=256 (3..=256 in indexed mode).",
+              "type": "integer",
+              "maximum": 65535.0,
+              "minimum": 0.0
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "quantize_palette"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Changes the canvas size without scaling. Content is placed by `anchor`; pixels outside the new canvas are cut off. Clears the selection.",
+          "type": "object",
+          "required": [
+            "height",
+            "op",
+            "width"
+          ],
+          "properties": {
+            "anchor": {
+              "description": "`\"center\"` (default), `\"top_left\"`, `\"top\"`, `\"top_right\"`, `\"left\"`, `\"right\"`, `\"bottom_left\"`, `\"bottom\"`, or `\"bottom_right\"`.",
+              "default": "center",
+              "$ref": "#/definitions/AnchorSpec"
+            },
+            "height": {
+              "description": "New height, 1..=1024.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "resize_canvas"
+              ]
+            },
+            "width": {
+              "description": "New width, 1..=1024.",
+              "type": "integer",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Scales the whole sprite (every cel and slice) with nearest neighbor sampling. Clears the selection.",
+          "type": "object",
+          "required": [
+            "height",
+            "op",
+            "width"
+          ],
+          "properties": {
+            "height": {
+              "description": "New height, 1..=1024.",
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "scale_sprite"
+              ]
+            },
+            "width": {
+              "description": "New width, 1..=1024.",
+              "type": "integer",
+              "minimum": 0.0
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Converts the sprite to another color mode. To indexed, pixels map to the nearest palette color (optionally dithered) and a transparent entry is added at index 0 when the first palette color is opaque. Back to RGBA, pixels keep their colors exactly.",
+          "type": "object",
+          "required": [
+            "mode",
+            "op"
+          ],
+          "properties": {
+            "dither": {
+              "description": "`\"none\"` (default), `\"ordered\"`, or `\"floyd_steinberg\"`. Only for `\"indexed\"`.",
+              "default": "none",
+              "$ref": "#/definitions/ColorDitherSpec"
+            },
+            "mode": {
+              "description": "`\"rgba\"`, `\"indexed\"`, or `\"grayscale\"`.",
+              "$ref": "#/definitions/ColorModeSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_color_mode"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Adds a named slice (a marked region, such as a hitbox or 9-slice). If a slice with this name exists, adds or replaces its key from `frame` on, so slices can animate.",
+          "type": "object",
+          "required": [
+            "bounds",
+            "name",
+            "op"
+          ],
+          "properties": {
+            "bounds": {
+              "description": "Slice rectangle in canvas pixels.",
+              "$ref": "#/definitions/Bounds"
+            },
+            "center": {
+              "description": "9-slice center, relative to the slice's top-left corner; must fit inside it.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Bounds"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "color": {
+              "description": "Slice color shown in Aseprite. Defaults to blue for a new slice; an existing slice keeps its color unless this is given.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ColorRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "frame": {
+              "description": "First frame this key applies to. Defaults to 0.",
+              "default": 0,
+              "type": "integer",
+              "minimum": 0.0
+            },
+            "name": {
+              "description": "Slice name, at most 256 characters.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "add_slice"
+              ]
+            },
+            "pivot": {
+              "description": "Pivot point `[x, y]`, relative to the slice's top-left corner.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "integer"
+              },
+              "maxItems": 2,
+              "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Removes every slice with this name.",
+          "type": "object",
+          "required": [
+            "name",
+            "op"
+          ],
+          "properties": {
+            "name": {
+              "description": "Slice name.",
+              "type": "string"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "remove_slice"
+              ]
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "OutlineMatrixSpec": {
+      "description": "Which neighbors make a pixel part of an outline.",
+      "oneOf": [
+        {
+          "description": "The 4 side neighbors (the default): no diagonal corners.",
+          "type": "string",
+          "enum": [
+            "cross"
+          ]
+        },
+        {
+          "description": "All 8 neighbors, diagonals included.",
+          "type": "string",
+          "enum": [
+            "square"
+          ]
+        }
+      ]
+    },
+    "OutlinePlace": {
+      "description": "Where an outline is drawn.",
+      "oneOf": [
+        {
+          "description": "On transparent pixels next to the shape (the default).",
+          "type": "string",
+          "enum": [
+            "outside"
+          ]
+        },
+        {
+          "description": "On the shape's own edge pixels (those next to a transparent pixel or the canvas edge).",
+          "type": "string",
+          "enum": [
+            "inside"
+          ]
+        }
+      ]
+    },
+    "PaletteFileFormat": {
+      "description": "Palette file format.",
+      "oneOf": [
+        {
+          "description": "GIMP palette (`.gpl`).",
+          "type": "string",
+          "enum": [
+            "gpl"
+          ]
+        },
+        {
+          "description": "JASC / Paint Shop Pro palette (`.pal`).",
+          "type": "string",
+          "enum": [
+            "pal"
+          ]
+        },
+        {
+          "description": "One `rrggbb` hex color per line (`.hex`).",
+          "type": "string",
+          "enum": [
+            "hex"
+          ]
+        }
+      ]
+    },
+    "PaletteSortSpec": {
+      "description": "Palette sort key.",
+      "oneOf": [
+        {
+          "description": "Hue, then brightness.",
+          "type": "string",
+          "enum": [
+            "hue"
+          ]
+        },
+        {
+          "description": "Perceived brightness, dark to light.",
+          "type": "string",
+          "enum": [
+            "luminance"
+          ]
+        },
+        {
+          "description": "Saturation, then brightness.",
+          "type": "string",
+          "enum": [
+            "saturation"
+          ]
+        }
+      ]
+    },
+    "PaletteSpec": {
+      "description": "A palette: a preset name (`\"endesga-32\"`, `\"pico-8\"`, `\"sweetie-16\"`, `\"db16\"`, `\"db32\"`, `\"gameboy\"`, `\"grayscale-16\"`) or a list of 1 to 256 hex colors. In indexed mode, when the first color is opaque a transparent entry is put in front of it at index 0, so every given color (and every preset color) moves up one index: `{ \"index\": 1 }` is then the first color. The sprite summary's `transparent_index` tells which case applies.",
+      "anyOf": [
+        {
+          "description": "Preset name.",
+          "type": "string"
+        },
+        {
+          "description": "Hex colors such as `\"#1a1c2c\"`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "PixelGrid": {
+      "description": "A region of pixels. With at most 62 distinct colors, `rows` holds one string per row with `.` for fully transparent pixels and `legend` maps every other character to its color; this is exactly the `pixels_grid` input format. Note that `pixels_grid` treats `.` as \"leave unchanged\", so writing these rows back onto a layer that is not blank keeps whatever is under the `.` cells. With more colors, `hex_rows` holds every pixel as `#rrggbbaa` (`#00000000` when transparent) and `legend` is empty.",
+      "type": "object",
+      "required": [
+        "h",
+        "w",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "h": {
+          "description": "Region height.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "hex_rows": {
+          "description": "Rows of `#rrggbbaa` colors, used instead of `rows` when the region has over 62 colors.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "legend": {
+          "description": "Character to `#rrggbbaa` color, assigned from `a-z`, `A-Z`, `0-9` in first-seen order (row by row, left to right).",
+          "default": {},
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "rows": {
+          "description": "Rows of legend characters, top to bottom.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "w": {
+          "description": "Region width.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "x": {
+          "description": "Canvas x of the first column.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "y": {
+          "description": "Canvas y of the first row.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
+    },
+    "PixelsRequest": {
+      "description": "Which pixels to read.",
+      "type": "object",
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "composite": {
+          "description": "Read the flattened frame (visible layers, as exported) instead of one layer's cel. Defaults to false.",
+          "default": false,
+          "type": "boolean"
+        },
+        "region": {
+          "description": "Region in canvas pixels, at most 64x64 and inside the canvas. Defaults to the whole sprite when it is at most 64x64; larger sprites need a region.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Bounds"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "target": {
+          "description": "The layer and frame to read. With `composite: true` only the frame is used.",
+          "$ref": "#/definitions/Target"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PreviewLayout": {
+      "description": "How several frames are arranged.",
+      "oneOf": [
+        {
+          "description": "One frame on its own.",
+          "type": "string",
+          "enum": [
+            "single"
+          ]
+        },
+        {
+          "description": "All frames in one row, left to right.",
+          "type": "string",
+          "enum": [
+            "strip"
+          ]
+        },
+        {
+          "description": "Frames in rows of `ceil(sqrt(n))` columns, left to right then top to bottom.",
+          "type": "string",
+          "enum": [
+            "grid"
+          ]
+        }
+      ]
+    },
+    "PreviewOptions": {
+      "description": "What to render and how.",
+      "type": "object",
+      "properties": {
+        "checkerboard": {
+          "description": "Draw a gray checkerboard behind transparent pixels. Defaults to true. When false, transparent pixels stay transparent in the PNG.",
+          "default": true,
+          "type": "boolean"
+        },
+        "frame_labels": {
+          "description": "In `\"strip\"` and `\"grid\"` layouts, put 1 px dark separators between frames and a dark band above each frame showing its frame index (starting at 0, as in operations). The band and separators are part of the image size but not of any frame. Never drawn in `\"single\"`. Defaults to true.",
+          "default": true,
+          "type": "boolean"
+        },
+        "frames": {
+          "description": "Frames to render: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\": \"walk\" }`, or `\"all\"`. Defaults to frame 0. Frames are rendered in ascending order.",
+          "default": 0,
+          "$ref": "#/definitions/FrameSel"
+        },
+        "grid": {
+          "description": "Draw a 1 px pixel grid (mid gray, 40% alpha) on each sprite pixel's top and left edge, inside the frame. Defaults to on when the scale is 4 or more; never drawn at scale 1.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "include_hidden": {
+          "description": "Render hidden layers too. Defaults to false.",
+          "default": false,
+          "type": "boolean"
+        },
+        "layers": {
+          "description": "Render only these layers (ids or exact names). Named layers render even when hidden; the children of a named group render when visible (or always with `include_hidden`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/LayerRef"
+          }
+        },
+        "layout": {
+          "description": "`\"single\"`, `\"strip\"`, or `\"grid\"`. Defaults to `\"single\"` for one frame and `\"grid\"` for several. `\"single\"` with more than one frame is an error.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PreviewLayout"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "onion": {
+          "description": "Onion skin of neighboring frames behind each rendered frame. Frames past either end are skipped (no wrap around).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OnionSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scale": {
+          "description": "Output pixels per sprite pixel, 1..=16. Defaults to the largest scale that keeps the whole image within 512 px per side (at least 1). The image may not exceed 2048 px per side; an explicit scale that would is a `limit_exceeded` error.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 255.0,
+          "minimum": 0.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReadInclude": {
+      "description": "A part of the sprite to return.",
+      "oneOf": [
+        {
+          "description": "The sprite summary: size, color mode, frames, layers, tags, selection.",
+          "type": "string",
+          "enum": [
+            "structure"
+          ]
+        },
+        {
+          "description": "The palette as `#rrggbbaa` colors, plus the transparent index in indexed mode.",
+          "type": "string",
+          "enum": [
+            "palette"
+          ]
+        },
+        {
+          "description": "Pixels of one region, as described by `pixels`.",
+          "type": "string",
+          "enum": [
+            "pixels"
+          ]
+        }
+      ]
+    },
+    "ReadRequest": {
+      "description": "What to read.",
+      "type": "object",
+      "properties": {
+        "include": {
+          "description": "Parts to return: `\"structure\"`, `\"palette\"`, `\"pixels\"`. Defaults to `[\"structure\"]`. Pixels are also returned whenever `pixels` is given.",
+          "default": [
+            "structure"
+          ],
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ReadInclude"
+          }
+        },
+        "pixels": {
+          "description": "The pixel region to read. Required when `include` has `\"pixels\"`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PixelsRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "ReadResult": {
+      "description": "The parts of the sprite that were asked for.",
+      "type": "object",
+      "properties": {
+        "palette": {
+          "description": "Palette colors as `#rrggbbaa`, by index, when `\"palette\"` was included.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "pixels": {
+          "description": "The pixel region, when pixels were asked for.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/PixelGrid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "summary": {
+          "description": "Sprite summary, when `\"structure\"` was included.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SpriteSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transparent_index": {
+          "description": "In indexed mode, the palette index that means transparent (with `\"palette\"`). When a sprite was created with an opaque first color, a transparent entry was put at index 0 and the given colors start at index 1.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 255.0,
+          "minimum": 0.0
+        }
+      }
+    },
+    "RectArea": {
+      "description": "An inclusive rectangle between two corners.",
+      "type": "object",
+      "required": [
+        "from",
+        "to"
+      ],
+      "properties": {
+        "from": {
+          "description": "One corner `[x, y]`.",
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        },
+        "to": {
+          "description": "The opposite corner `[x, y]` (inclusive).",
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 2,
+          "minItems": 2
+        }
+      },
+      "additionalProperties": false
+    },
+    "RenderedImage": {
+      "description": "A rendered preview. Only the metadata is serialized; the PNG travels separately.",
+      "type": "object",
+      "required": [
+        "frames",
+        "height",
+        "scale",
+        "width"
+      ],
+      "properties": {
+        "frames": {
+          "description": "The frames shown, in the order they appear.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0.0
+          }
+        },
+        "height": {
+          "description": "Image height in pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "scale": {
+          "description": "Output pixels per sprite pixel.",
+          "type": "integer",
+          "maximum": 255.0,
+          "minimum": 0.0
+        },
+        "width": {
+          "description": "Image width in pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
+    },
+    "RotationSpec": {
+      "description": "How pixels are resampled when rotating by an angle that is not a multiple of 90 degrees.",
+      "oneOf": [
+        {
+          "description": "RotSprite (the default): smooth edges for pixel art, no new colors.",
+          "type": "string",
+          "enum": [
+            "rotsprite"
+          ]
+        },
+        {
+          "description": "Plain nearest neighbor sampling.",
+          "type": "string",
+          "enum": [
+            "nearest"
+          ]
+        }
+      ]
+    },
+    "SelectModeSpec": {
+      "description": "How a new selection combines with the current one.",
+      "oneOf": [
+        {
+          "description": "Replace the current selection (the default).",
+          "type": "string",
+          "enum": [
+            "replace"
+          ]
+        },
+        {
+          "description": "Add to it.",
+          "type": "string",
+          "enum": [
+            "add"
+          ]
+        },
+        {
+          "description": "Remove from it.",
+          "type": "string",
+          "enum": [
+            "subtract"
+          ]
+        },
+        {
+          "description": "Keep only pixels in both.",
+          "type": "string",
+          "enum": [
+            "intersect"
+          ]
+        }
+      ]
+    },
+    "SelectShape": {
+      "description": "The area a `select` operation picks.",
+      "oneOf": [
+        {
+          "description": "A rectangle: `{ \"rect\": { \"x\", \"y\", \"w\", \"h\" } }`.",
+          "type": "object",
+          "required": [
+            "rect"
+          ],
+          "properties": {
+            "rect": {
+              "$ref": "#/definitions/Bounds"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The ellipse inscribed in a rectangle: pixels whose centers are inside it.",
+          "type": "object",
+          "required": [
+            "ellipse"
+          ],
+          "properties": {
+            "ellipse": {
+              "$ref": "#/definitions/Bounds"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "A closed polygon through 3..=1024 points `[x, y]` (on pixel centers, even-odd rule).",
+          "type": "object",
+          "required": [
+            "polygon"
+          ],
+          "properties": {
+            "polygon": {
+              "type": "object",
+              "required": [
+                "points"
+              ],
+              "properties": {
+                "points": {
+                  "description": "Vertices `[x, y]`.",
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "integer"
+                    },
+                    "maxItems": 2,
+                    "minItems": 2
+                  }
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Pixels of one cel that match the color at `at` (magic wand).",
+          "type": "object",
+          "required": [
+            "color"
+          ],
+          "properties": {
+            "color": {
+              "type": "object",
+              "required": [
+                "at",
+                "target"
+              ],
+              "properties": {
+                "at": {
+                  "description": "Pixel whose color is matched `[x, y]`. Must be on the canvas.",
+                  "type": "array",
+                  "items": {
+                    "type": "integer"
+                  },
+                  "maxItems": 2,
+                  "minItems": 2
+                },
+                "contiguous": {
+                  "description": "`true` (default) selects only the connected area (4-way); `false` selects every matching pixel of the cel.",
+                  "default": true,
+                  "type": "boolean"
+                },
+                "target": {
+                  "description": "The image cel to sample.",
+                  "$ref": "#/definitions/Target"
+                },
+                "tolerance": {
+                  "description": "Largest per-channel difference (alpha included) that still matches, 0..=255. Defaults to 0 (exact).",
+                  "default": 0,
+                  "type": "integer",
+                  "maximum": 255.0,
+                  "minimum": 0.0
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "The whole canvas.",
+          "type": "string",
+          "enum": [
+            "all"
+          ]
+        }
+      ]
+    },
+    "SelectionSummary": {
+      "description": "Bounding box and size of the active selection.",
+      "type": "object",
+      "required": [
+        "height",
+        "pixels",
+        "width",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "height": {
+          "description": "Bounding box height.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "pixels": {
+          "description": "Number of selected pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "width": {
+          "description": "Bounding box width.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "x": {
+          "description": "Left edge of the bounding box.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "y": {
+          "description": "Top edge of the bounding box.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
+    },
+    "ShadeDirection": {
+      "description": "Direction a shading ink steps along its ramp.",
+      "oneOf": [
+        {
+          "description": "One step toward the last (lightest) ramp color.",
+          "type": "string",
+          "enum": [
+            "lighten"
+          ]
+        },
+        {
+          "description": "One step toward the first (darkest) ramp color.",
+          "type": "string",
+          "enum": [
+            "darken"
+          ]
+        }
+      ]
+    },
+    "SheetJson": {
+      "description": "Shape of the JSON `frames` value.",
+      "oneOf": [
+        {
+          "description": "An object keyed by frame name (Aseprite `json-hash`). The default.",
+          "type": "string",
+          "enum": [
+            "hash"
+          ]
+        },
+        {
+          "description": "A list of frames with a `filename` field (Aseprite `json-array`).",
+          "type": "string",
+          "enum": [
+            "array"
+          ]
+        }
+      ]
+    },
+    "SheetLayout": {
+      "description": "How a sprite sheet arranges frames.",
+      "oneOf": [
+        {
+          "description": "All frames in one row (Aseprite `--sheet-type horizontal`). The default.",
+          "type": "string",
+          "enum": [
+            "horizontal"
+          ]
+        },
+        {
+          "description": "All frames in one column (`--sheet-type vertical`).",
+          "type": "string",
+          "enum": [
+            "vertical"
+          ]
+        },
+        {
+          "description": "Rows of at most `columns` frames (`--sheet-type rows --sheet-columns N`). Each row is as tall as its tallest frame. With `split_layers` or `split_tags`, each layer or tag starts a new row.",
+          "type": "object",
+          "required": [
+            "rows"
+          ],
+          "properties": {
+            "rows": {
+              "type": "object",
+              "required": [
+                "columns"
+              ],
+              "properties": {
+                "columns": {
+                  "description": "Frames per row, at least 1.",
+                  "type": "integer",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Columns of at most `rows` frames (`--sheet-type columns --sheet-rows N`). With `split_layers` or `split_tags`, each layer or tag starts a new column.",
+          "type": "object",
+          "required": [
+            "columns"
+          ],
+          "properties": {
+            "columns": {
+              "type": "object",
+              "required": [
+                "rows"
+              ],
+              "properties": {
+                "rows": {
+                  "description": "Frames per column, at least 1.",
+                  "type": "integer",
+                  "minimum": 0.0
+                }
+              }
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Frames packed tightly (`--sheet-type packed`). Valid but not placed like Aseprite does.",
+          "type": "string",
+          "enum": [
+            "packed"
+          ]
+        }
+      ]
+    },
+    "SheetOptions": {
+      "description": "Sprite sheet settings, matching the Aseprite CLI flags in each description.",
+      "type": "object",
+      "properties": {
+        "border_padding": {
+          "description": "Transparent pixels around the whole sheet (`--border-padding`). Default 0.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "extrude": {
+          "description": "Repeat each frame's edge pixels one pixel outward, to stop texture bleeding (`--extrude`). Default false.",
+          "default": false,
+          "type": "boolean"
+        },
+        "filename_format": {
+          "description": "Frame names in the JSON (`--filename-format`). Placeholders: `{title}` (sprite name), `{frame}` (counts from 0 in each tag or selection; `{frame1}` counts from 1, `{frame001}` pads to 3 digits), `{tag}`, `{tagframe}`, `{layer}`, `{group}`, `{outertag}`, `{duration}`, `{extension}` (`aseprite`), `{name}` (`{title}.aseprite`). Defaults to Aseprite's format: `\"{title} {frame}.{extension}\"` with ` ({layer})` and ` #{tag}` inserted when splitting by layer or tag, and no frame number when a set has one frame.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "inner_padding": {
+          "description": "Transparent pixels inside each frame, around the image; counted in the JSON frame rectangle (`--inner-padding`). Default 0.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "json": {
+          "description": "`\"hash\"` (default) or `\"array\"`.",
+          "default": "hash",
+          "$ref": "#/definitions/SheetJson"
+        },
+        "layout": {
+          "description": "Frame arrangement: `\"horizontal\"` (default), `\"vertical\"`, `{ \"rows\": { \"columns\": n } }`, `{ \"columns\": { \"rows\": n } }`, or `\"packed\"`.",
+          "default": "horizontal",
+          "$ref": "#/definitions/SheetLayout"
+        },
+        "shape_padding": {
+          "description": "Transparent pixels between frames (`--shape-padding`). Default 0.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "split_layers": {
+          "description": "One set of frames per visible layer, bottom layer first (`--split-layers`). Default false.",
+          "default": false,
+          "type": "boolean"
+        },
+        "split_tags": {
+          "description": "One set of frames per tag, so frames in two tags appear twice and untagged frames are left out (`--split-tags`). Ignored when `frames` selects a tag. Default false.",
+          "default": false,
+          "type": "boolean"
+        },
+        "trim": {
+          "description": "Crop each frame to its visible pixels; the JSON `spriteSourceSize` gives the crop. An empty frame becomes 1x1 (`--trim`). Default false.",
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SpriteSummary": {
+      "description": "Overview of a sprite.",
+      "type": "object",
+      "required": [
+        "cel_bytes",
+        "color_mode",
+        "frames",
+        "height",
+        "layers",
+        "palette_size",
+        "tags",
+        "width"
+      ],
+      "properties": {
+        "cel_bytes": {
+          "description": "Bytes of cel data the sprite holds, out of a 32 MB cap.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "color_mode": {
+          "description": "`\"rgba\"`, `\"indexed\"`, or `\"grayscale\"`.",
+          "$ref": "#/definitions/ColorModeSpec"
+        },
+        "frames": {
+          "description": "Number of frames.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "height": {
+          "description": "Canvas height in pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "layers": {
+          "description": "Layers from bottom to top. Group children follow the order of this list.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/LayerSummary"
+          }
+        },
+        "palette_size": {
+          "description": "Number of palette entries; `{ \"index\": n }` colors take n from 0 to one less than this.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "selection": {
+          "description": "The active selection, or `None` when nothing is selected.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SelectionSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tags": {
+          "description": "Animation tags, in timeline order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TagSummary"
+          }
+        },
+        "transparent_index": {
+          "description": "In indexed mode, the palette index that means transparent. When a sprite is created with an opaque first color, a transparent entry is put at index 0 and the given colors start at index 1.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "maximum": 255.0,
+          "minimum": 0.0
+        },
+        "width": {
+          "description": "Canvas width in pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
+    },
+    "SymmetrySpec": {
+      "description": "Mirror drawing across vertical and/or horizontal axes.",
+      "type": "object",
+      "properties": {
+        "axis_x": {
+          "description": "X of the vertical axis, measured on pixel edges: on a sprite 8 wide the default 4.0 mirrors x 0 to x 7. A multiple of 0.5 from 0 to the width. Defaults to width / 2.",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "axis_y": {
+          "description": "Y of the horizontal axis, measured on pixel edges. A multiple of 0.5 from 0 to the height. Defaults to height / 2.",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "horizontal": {
+          "description": "Mirror left and right across the vertical axis at `axis_x`.",
+          "default": false,
+          "type": "boolean"
+        },
+        "vertical": {
+          "description": "Mirror top and bottom across the horizontal axis at `axis_y`.",
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TagSummary": {
+      "description": "One tag in a sprite summary.",
+      "type": "object",
+      "required": [
+        "direction",
+        "from",
+        "name",
+        "to"
+      ],
+      "properties": {
+        "direction": {
+          "description": "Playback direction.",
+          "$ref": "#/definitions/DirectionSpec"
+        },
+        "from": {
+          "description": "First frame of the tag.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "name": {
+          "description": "Tag name, usable as `{ \"tag\": name }` wherever frames are selected.",
+          "type": "string"
+        },
+        "to": {
+          "description": "Last frame of the tag (inclusive).",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
+    },
+    "Target": {
+      "description": "One cel: a layer and a frame. Drawing, effect, and transform operations need an image layer that is visible and unlocked (its groups too); a hidden or locked layer fails with `invalid_input` until `set_layer` shows or unlocks it.",
+      "type": "object",
+      "required": [
+        "layer"
+      ],
+      "properties": {
+        "frame": {
+          "description": "Frame index, starting at 0. Defaults to 0.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "layer": {
+          "description": "Layer id or exact name.",
+          "$ref": "#/definitions/LayerRef"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TiledSpec": {
+      "description": "Wrap drawing around the canvas edges, for seamless tiles.",
+      "oneOf": [
+        {
+          "description": "No wrapping: pixels off the canvas are skipped.",
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        },
+        {
+          "description": "Wrap left and right edges.",
+          "type": "string",
+          "enum": [
+            "x"
+          ]
+        },
+        {
+          "description": "Wrap top and bottom edges.",
+          "type": "string",
+          "enum": [
+            "y"
+          ]
+        },
+        {
+          "description": "Wrap both.",
+          "type": "string",
+          "enum": [
+            "both"
+          ]
+        }
+      ]
+    }
+  }
+}

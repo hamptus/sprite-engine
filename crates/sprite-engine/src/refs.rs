@@ -25,14 +25,18 @@ pub enum LayerRef {
 pub enum ColorRef {
     /// `"#rgb"`, `"#rrggbb"`, `"#rrggbbaa"`, or `"transparent"`.
     Hex(String),
-    /// A palette entry.
+    /// A palette entry. In indexed mode a palette given with an opaque first color gets a
+    /// transparent entry in front of it, so its colors start at index 1 (see `transparent_index`
+    /// in the sprite summary).
     Index {
         /// Palette index, starting at 0.
         index: u8,
     },
 }
 
-/// One cel: a layer and a frame.
+/// One cel: a layer and a frame. Drawing, effect, and transform operations need an image layer
+/// that is visible and unlocked (its groups too); a hidden or locked layer fails with
+/// `invalid_input` until `set_layer` shows or unlocks it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -64,8 +68,22 @@ pub enum FrameSel {
         /// Tag name.
         tag: String,
     },
-    /// The keyword `"all"`.
-    All(String),
+    /// The keyword `"all"`: every frame.
+    All(
+        #[serde(deserialize_with = "all_keyword")]
+        #[schemars(schema_with = "crate::schema::all_keyword_schema")]
+        String,
+    ),
+}
+
+/// Accepts only the string `"all"`, so any other string fails like any other bad frame selection.
+fn all_keyword<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let word = String::deserialize(deserializer)?;
+    if word == "all" {
+        Ok(word)
+    } else {
+        Err(serde::de::Error::custom(format!("unknown frame keyword '{word}'")))
+    }
 }
 
 /// Longest layer, tag, slice, or sprite name, and longest user data text, in characters.
