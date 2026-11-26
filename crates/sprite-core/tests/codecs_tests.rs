@@ -12,7 +12,7 @@ use sprite_core::{
         svg_codec::export_svg,
     },
     color::Rgba,
-    document::{ColorMode, Document, PlaybackDirection, Slice, SliceKey},
+    document::{CelData, ColorMode, Document, PlaybackDirection, Slice, SliceKey},
     error::SpriteError,
     tilemap::TileRef,
 };
@@ -292,4 +292,20 @@ fn multi_frame_large_gif_quantization_succeeds_beyond_4096_sample_columns() {
     )
     .expect("large multi-frame GIF export must succeed via strided quantization");
     assert!(gif_bytes.starts_with(b"GIF89a"));
+}
+
+#[test]
+fn linked_cels_fixture_decodes_frames_1_to_3_as_linked_cels() {
+    let bytes = include_bytes!("fixtures/aseprite/linked_cels.aseprite");
+    let doc = sprite_core::codecs::aseprite::decode_aseprite("linked", bytes).unwrap();
+    assert_eq!(doc.frame_count(), 4);
+    let base = &doc.layers()[0];
+    assert!(matches!(base.cels[0].data, CelData::Image(_)));
+    for frame in 1..=3 {
+        assert!(
+            matches!(base.cels[frame].data, CelData::Linked { source_frame: 0 }),
+            "frame {frame}: {:?}",
+            base.cels[frame].data
+        );
+    }
 }

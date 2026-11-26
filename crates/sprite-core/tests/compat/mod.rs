@@ -50,7 +50,8 @@ macro_rules! skip_without_aseprite {
     };
 }
 
-fn unique_temp_dir() -> PathBuf {
+/// Creates a fresh, empty temporary directory for one compat test step.
+pub fn unique_temp_dir() -> PathBuf {
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -190,4 +191,24 @@ pub fn corpus() -> Vec<PathBuf> {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(DEFAULT_CORPUS));
     aseprite_files_in(&dir)
+}
+
+/// Opens `src` in Aseprite and saves it as `dst` (`aseprite -b <src> --save-as <dst>`). Returns
+/// stderr when Aseprite exits with an error.
+pub fn aseprite_resave(src: &Path, dst: &Path) -> Result<(), String> {
+    let bin = aseprite_bin().expect("aseprite_resave called without aseprite");
+    let output = Command::new(&bin)
+        .arg("-b")
+        .arg(src)
+        .arg("--save-as")
+        .arg(dst)
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", bin.display()))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+    if !dst.is_file() {
+        return Err(format!("aseprite did not write {}", dst.display()));
+    }
+    Ok(())
 }

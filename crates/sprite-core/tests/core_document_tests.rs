@@ -384,3 +384,115 @@ fn deleting_the_only_frame_of_a_slice_removes_it() {
     assert_eq!(doc.slices().len(), 1);
     assert_eq!(doc.slices()[0].key_frame, 0);
 }
+
+#[test]
+fn normal_blend_truncates_toward_zero_like_aseprite() {
+    // Pixel (1, 0) of the blend_normal fixture, as rendered by Aseprite 1.3.18.
+    let out = blend_pixel(
+        Rgba::new(24, 8, 231, 255),
+        Rgba::new(255, 80, 0, 76),
+        BlendMode::Normal,
+        255,
+    );
+    assert_eq!(out, Rgba::new(92, 29, 163, 255));
+}
+
+#[test]
+fn separable_blend_uses_mul_un8_rounding() {
+    // Pixel (1, 0) of the blend_multiply fixture, as rendered by Aseprite 1.3.18.
+    let out = blend_pixel(
+        Rgba::new(24, 8, 231, 255),
+        Rgba::new(255, 80, 0, 76),
+        BlendMode::Multiply,
+        255,
+    );
+    assert_eq!(out, Rgba::new(24, 7, 163, 255));
+}
+
+#[test]
+fn non_separable_blend_truncates_unit_results() {
+    // Pixel (1, 0) of the blend_luminosity fixture, as rendered by Aseprite 1.3.18.
+    let out = blend_pixel(
+        Rgba::new(24, 8, 231, 255),
+        Rgba::new(255, 80, 0, 76),
+        BlendMode::Luminosity,
+        255,
+    );
+    assert_eq!(out, Rgba::new(50, 36, 238, 255));
+}
+
+#[test]
+fn decoded_group_children_render_although_aseprite_stores_group_opacity_zero() {
+    let bytes = include_bytes!("fixtures/aseprite/groups_nested.aseprite");
+    let doc = sprite_core::codecs::aseprite::decode_aseprite("groups", bytes).unwrap();
+    for group in doc.layers().iter().filter(|l| l.kind == sprite_core::document::LayerKind::Group) {
+        assert_eq!(group.opacity, 255, "group {}", group.name);
+        assert_eq!(group.blend_mode, BlendMode::Normal, "group {}", group.name);
+    }
+    // Aseprite 1.3.18 renders layer "b" (inside group "inner") over "a" and "bg" here.
+    assert_eq!(doc.composite_frame(0, false).get_pixel(0, 6), Rgba::new(59, 185, 9, 255));
+}
+
+#[test]
+fn group_layers_reject_opacity_and_blend_mode() {
+    // Aseprite 1.3.18 neither renders nor saves group opacity or blend mode.
+    let mut doc = Document::new("Groups", 4, 4, ColorMode::Rgba).unwrap();
+    let group = doc.add_group_layer("G", None).unwrap();
+    assert!(matches!(
+        doc.set_layer_opacity(group, 128),
+        Err(SpriteError::IncompatibleLayerKind { layer_id }) if layer_id == group
+    ));
+    assert!(matches!(
+        doc.set_layer_blend_mode(group, BlendMode::Multiply),
+        Err(SpriteError::IncompatibleLayerKind { layer_id }) if layer_id == group
+    ));
+    assert!(doc.set_layer_opacity(group, 255).is_ok());
+    assert!(doc.set_layer_blend_mode(group, BlendMode::Normal).is_ok());
+}
+
+#[test]
+fn blend_modes_over_transparent_backdrop_act_like_normal() {
+    // Aseprite 1.3.18 keeps the source color where the backdrop is fully transparent.
+    for mode in BlendMode::ALL {
+        let out = blend_pixel(Rgba::TRANSPARENT, Rgba::new(255, 0, 0, 30), mode, 136);
+        assert_eq!(out, Rgba::new(255, 0, 0, 16), "{mode:?}");
+    }
+}
+
+#[test]
+fn multiply_over_semi_transparent_backdrop_merges_by_backdrop_alpha() {
+    // Pixel (1, 0) of a probe rendered by Aseprite 1.3.18: layer opacity 201, cel opacity 173.
+    let out = blend_pixel(
+        Rgba::new(19, 0, 193, 17),
+        Rgba::new(255, 16, 0, 30),
+        BlendMode::Multiply,
+        136,
+    );
+    assert_eq!(out, Rgba::new(129, 7, 97, 32));
+}
+
+#[test]
+fn luminosity_uses_fused_multiply_add_rounding() {
+    // Pixel (8, 8) of a probe rendered by Aseprite 1.3.18. The exact luminosity shift lands on an
+    // integer, so only the fused rounding truncates to the value Aseprite shows.
+    let out = blend_pixel(
+        Rgba::new(131, 120, 144, 176),
+        Rgba::new(151, 128, 192, 142),
+        BlendMode::Luminosity,
+        136,
+    );
+    assert_eq!(out, Rgba::new(137, 124, 153, 200));
+}
+
+#[test]
+fn layer_and_cel_opacity_combine_with_mul_un8() {
+    // 200 * 200 / 255 = 156.9: Aseprite rounds the combined opacity to 157.
+    let mut doc = Document::new("Opacity", 1, 1, ColorMode::Rgba).unwrap();
+    let bottom = doc.layers()[0].id;
+    doc.set_cel_pixel(bottom, 0, 0, 0, Rgba::new(0, 0, 0, 255)).unwrap();
+    let top = doc.add_image_layer("top", None).unwrap();
+    doc.set_cel_pixel(top, 0, 0, 0, Rgba::new(255, 255, 255, 255)).unwrap();
+    doc.set_layer_opacity(top, 200).unwrap();
+    doc.set_cel_properties(top, 0, Some(200), None, None).unwrap();
+    assert_eq!(doc.composite_frame(0, false).get_pixel(0, 0), Rgba::new(157, 157, 157, 255));
+}

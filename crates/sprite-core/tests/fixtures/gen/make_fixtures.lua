@@ -1,7 +1,9 @@
 -- Generates the committed .aseprite compatibility fixtures.
 --
 -- Regenerate (from the repo root) with:
---   aseprite -b --script crates/sprite-core/tests/fixtures/gen/make_fixtures.lua --script-param out=crates/sprite-core/tests/fixtures/aseprite
+--   aseprite -b --script-param out=crates/sprite-core/tests/fixtures/aseprite --script crates/sprite-core/tests/fixtures/gen/make_fixtures.lua
+--
+-- The --script-param must come before --script, or the script runs without it.
 --
 -- Aseprite is only a local test reference. These files are generated once and committed so the
 -- Rust tests can read them without Aseprite installed.
@@ -72,6 +74,32 @@ for _, entry in ipairs(blend_modes) do
   top.blendMode = entry[2]
   paint(s, top, 1, overlay_pattern)
   save(s, "blend_" .. entry[1])
+end
+
+-- blend_alpha: every blend mode over a partially transparent backdrop, with layer and cel
+-- opacity, one 8 px wide column per mode. Each mode layer only paints its own column.
+do
+  local w = 8
+  local s = Sprite(w * #blend_modes, 16, ColorMode.RGB)
+  local bottom = s.layers[1]
+  bottom.name = "backdrop"
+  paint(s, bottom, 1, function(x, y)
+    return pc.rgba((x * 16 + 3) % 256, y * 15, (200 + x * 7) % 256, (x * 17 + y * 5) % 256)
+  end)
+  for i, entry in ipairs(blend_modes) do
+    local layer = s:newLayer()
+    layer.name = entry[1]
+    layer.blendMode = entry[2]
+    layer.opacity = 201
+    local x0 = (i - 1) * w
+    local cel = paint(s, layer, 1, function(x, y)
+      if x < x0 or x >= x0 + w then return nil end
+      local lx = x - x0
+      return pc.rgba(255 - y * 13, lx * 32, (lx * y * 11) % 256, 30 + y * 14)
+    end)
+    cel.opacity = 173
+  end
+  save(s, "blend_alpha")
 end
 
 -- groups_nested: group inside group and a hidden child. Group opacity is not authored: in

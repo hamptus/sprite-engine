@@ -1,5 +1,5 @@
 use crate::{
-    blend::{blend_pixel, BlendMode},
+    blend::{blend_pixel, mul_un8, BlendMode},
     canvas::CanvasBuffer,
     color::Rgba,
     error::{validate_dimensions, SpriteError},
@@ -462,8 +462,9 @@ pub struct Document {
     /// Sprite-level user data.
     #[serde(default)]
     pub user_data: UserData,
-    /// Aseprite header flag 2: group layers have a valid blend mode and opacity and are
-    /// composited separately.
+    /// Aseprite header flag 2 ("group layers have a valid blend mode and opacity"), kept for
+    /// round-trips. Aseprite 1.3.18 ignores group opacity and blend mode even when it is set, so
+    /// the compositor does too.
     #[serde(default)]
     pub group_blend_valid: bool,
     #[serde(default)]
@@ -1194,14 +1195,24 @@ impl Document {
         Ok(())
     }
 
+    /// Sets a layer's opacity. Group layers only accept 255: Aseprite does not render or save
+    /// group opacity, so any other value could not round-trip.
     pub fn set_layer_opacity(&mut self, layer_id: LayerId, opacity: u8) -> Result<(), SpriteError> {
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if layer.kind == LayerKind::Group && opacity != 255 {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
         layer.opacity = opacity;
         Ok(())
     }
 
+    /// Sets a layer's blend mode. Group layers only accept `Normal`: Aseprite does not render or
+    /// save group blend modes, so any other mode could not round-trip.
     pub fn set_layer_blend_mode(&mut self, layer_id: LayerId, mode: BlendMode) -> Result<(), SpriteError> {
         let layer = self.layer_mut(layer_id).ok_or(SpriteError::LayerNotFound { layer_id })?;
+        if layer.kind == LayerKind::Group && mode != BlendMode::Normal {
+            return Err(SpriteError::IncompatibleLayerKind { layer_id });
+        }
         layer.blend_mode = mode;
         Ok(())
     }
@@ -1968,7 +1979,7 @@ impl Document {
             CelData::Linked { source_frame } => source_frame.min(layer.cels.len().saturating_sub(1)),
             _ => frame,
         };
-        let combined_opacity = ((layer.opacity as u16 * cel_meta.opacity as u16) / 255) as u8;
+        let combined_opacity = mul_un8(layer.opacity, cel_meta.opacity);
         match &layer.cels[src_frame].data {
             CelData::Empty | CelData::Linked { .. } => {}
             CelData::Image(buf) => {
@@ -2024,7 +2035,11 @@ impl Document {
             .layers
             .iter()
             .enumerate()
-            .filter(|(_, l)| l.parent_id == parent_id && l.visible && l.opacity > 0)
+            .filter(|(_, l)| {
+                l.parent_id == parent_id
+                    && l.visible
+                    && (l.kind == LayerKind::Group || l.opacity > 0)
+            })
             .map(|(order, l)| {
                 let z = l.cels.get(frame).map(|c| c.z_index).unwrap_or(0);
                 (z, order, l)
@@ -2039,32 +2054,15 @@ impl Document {
                     self.composite_single_layer_cel(layer, frame, dst);
                 }
                 LayerKind::Group => {
-                    if layer.opacity == 255 && layer.blend_mode == BlendMode::Normal {
-                        self.composite_group_children(
-                            Some(layer.id),
-                            frame,
-                            include_editor_overlays,
-                            depth + 1,
-                            dst,
-                        );
-                    } else if let Ok(mut group_buf) = CanvasBuffer::new(self.width, self.height) {
-                        self.composite_group_children(
-                            Some(layer.id),
-                            frame,
-                            include_editor_overlays,
-                            depth + 1,
-                            &mut group_buf,
-                        );
-                        for y in 0..self.height as i32 {
-                            for x in 0..self.width as i32 {
-                                let spx = group_buf.get_pixel(x, y);
-                                if spx.a > 0 {
-                                    let cur = dst.get_pixel(x, y);
-                                    dst.set_pixel(x, y, blend_pixel(cur, spx, layer.blend_mode, layer.opacity));
-                                }
-                            }
-                        }
-                    }
+                    // Aseprite 1.3.18 composites group children straight into the parent's
+                    // destination; group opacity and blend mode are neither rendered nor saved.
+                    self.composite_group_children(
+                        Some(layer.id),
+                        frame,
+                        include_editor_overlays,
+                        depth + 1,
+                        dst,
+                    );
                 }
                 LayerKind::Reference => {
                     if include_editor_overlays {

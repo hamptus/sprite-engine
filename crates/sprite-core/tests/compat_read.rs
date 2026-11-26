@@ -7,32 +7,6 @@ use compat::{aseprite_render_frames, canvas_diff, corpus, fixtures};
 use sprite_core::codecs::aseprite::decode_aseprite;
 use std::{panic::AssertUnwindSafe, path::Path};
 
-/// Files (by file name) that currently do not match Aseprite. They are reported but do not fail
-/// the test. This list may only shrink: a listed file that now matches fails the test.
-const KNOWN_FAILURES: &[&str] = &[
-    "blend_addition.aseprite",
-    "blend_color.aseprite",
-    "blend_color_burn.aseprite",
-    "blend_color_dodge.aseprite",
-    "blend_darken.aseprite",
-    "blend_difference.aseprite",
-    "blend_divide.aseprite",
-    "blend_exclusion.aseprite",
-    "blend_hard_light.aseprite",
-    "blend_hue.aseprite",
-    "blend_lighten.aseprite",
-    "blend_luminosity.aseprite",
-    "blend_multiply.aseprite",
-    "blend_normal.aseprite",
-    "blend_overlay.aseprite",
-    "blend_saturation.aseprite",
-    "blend_screen.aseprite",
-    "blend_soft_light.aseprite",
-    "blend_subtract.aseprite",
-    "grayscale.aseprite",
-    "groups_nested.aseprite",
-];
-
 /// Returns `None` when every frame matches Aseprite, otherwise a summary of the mismatch.
 fn compare_file(path: &Path) -> Option<String> {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
@@ -86,36 +60,13 @@ fn decoded_composite_matches_aseprite() {
     let files: Vec<_> = fixtures().into_iter().chain(corpus()).collect();
     assert!(!files.is_empty(), "no compat fixtures found");
 
-    let mut unexpected = Vec::new();
-    let mut known = Vec::new();
-    let mut now_passing = Vec::new();
-    for path in &files {
-        let file_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default();
-        let listed = KNOWN_FAILURES.contains(&file_name);
-        match (compare_file(path), listed) {
-            (None, false) => {}
-            (None, true) => now_passing.push(file_name.to_string()),
-            (Some(diff), true) => known.push(format!("{file_name}:\n    {diff}")),
-            (Some(diff), false) => unexpected.push(format!("{} :\n    {diff}", path.display())),
-        }
-    }
+    let mismatches: Vec<String> = files
+        .iter()
+        .filter_map(|path| {
+            compare_file(path).map(|diff| format!("MISMATCH {}:\n    {diff}", path.display()))
+        })
+        .collect();
 
     println!("compat_read: {} files checked", files.len());
-    for entry in &known {
-        println!("KNOWN FAILURE {entry}");
-    }
-
-    let mut errors = Vec::new();
-    for name in &now_passing {
-        errors.push(format!(
-            "{name} now matches Aseprite: remove {name} from KNOWN_FAILURES"
-        ));
-    }
-    for entry in &unexpected {
-        errors.push(format!("MISMATCH {entry}"));
-    }
-    assert!(errors.is_empty(), "\n{}", errors.join("\n"));
+    assert!(mismatches.is_empty(), "\n{}", mismatches.join("\n"));
 }

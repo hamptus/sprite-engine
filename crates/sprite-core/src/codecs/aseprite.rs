@@ -799,8 +799,14 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                 lw.u16(depth);
                 lw.u16(0);
                 lw.u16(0);
-                lw.u16(layer.blend_mode.to_aseprite_id());
-                lw.u8(layer.opacity);
+                // Aseprite writes groups with blend mode Normal and opacity 0.
+                if layer.kind == LayerKind::Group {
+                    lw.u16(BlendMode::Normal.to_aseprite_id());
+                    lw.u8(0);
+                } else {
+                    lw.u16(layer.blend_mode.to_aseprite_id());
+                    lw.u8(layer.opacity);
+                }
                 lw.zeros(3);
                 lw.string(&layer.name);
                 if let LayerKind::Tilemap { tileset_id } = layer.kind {
@@ -1532,12 +1538,18 @@ fn decode_impl(
                         locked: (flags & 2) == 0,
                         continuous: (flags & 16) != 0,
                         collapsed: (flags & 32) != 0,
-                        opacity: if (header_flags & 1) != 0 {
-                            raw_opacity
-                        } else {
+                        // Aseprite stores 0 and Normal for groups and ignores both when
+                        // rendering, so groups are always fully opaque Normal layers here.
+                        opacity: if kind == LayerKind::Group || (header_flags & 1) == 0 {
                             255
+                        } else {
+                            raw_opacity
                         },
-                        blend_mode: BlendMode::from_aseprite_id(blend_id),
+                        blend_mode: if kind == LayerKind::Group {
+                            BlendMode::Normal
+                        } else {
+                            BlendMode::from_aseprite_id(blend_id)
+                        },
                         cels,
                         reference: None,
                         uuid,
