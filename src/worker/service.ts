@@ -4,6 +4,7 @@
 
 import { EngineError, parseEngineError, type RenderedPreview } from './engine';
 import { base64ToBytes, randomId } from './encoding';
+import { publicError } from './errors';
 import { deleteUpload, putExport, takeUpload, type ExportedFile } from './files';
 import type { SpriteListEntry } from './key-index';
 import {
@@ -19,6 +20,7 @@ import {
 import type {
   ApplyOutcome,
   CreateSpec,
+  EngineErrorJson,
   ExportFile,
   ExportOptions,
   ImportSpec,
@@ -99,7 +101,10 @@ export async function importSprite(env: Services, keyId: string, input: unknown)
 export async function applyOps(env: Services, keyId: string, spriteId: string, input: unknown): Promise<ApplyOutcome> {
   const valid = validate(ApplyOpsInputSchema, input, 'ops request');
   const preview = valid.preview === true ? {} : valid.preview ? (valid.preview as PreviewOptions) : undefined;
-  return (await call(() => sprite(env, keyId, spriteId).apply(valid.ops as Op[], valid.label, preview))) as ApplyOutcome;
+  const outcome = (await call(() => sprite(env, keyId, spriteId).apply(valid.ops as Op[], valid.label, preview))) as ApplyOutcome;
+  // The edit was saved, so a failed preview is reported rather than thrown; an internal one loses its detail like any other internal error.
+  if (outcome.preview_error) outcome.preview_error = publicError(JSON.stringify(outcome.preview_error), 'apply_ops:preview').toJSON() as EngineErrorJson;
+  return outcome;
 }
 
 /** Undoes the newest step. `undone: false` with a reason when there is nothing to undo. */

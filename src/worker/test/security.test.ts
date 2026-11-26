@@ -122,6 +122,33 @@ describe('security', () => {
     }
   });
 
+  it('internal_preview_error_is_generic', async () => {
+    // A Durable Object whose edit succeeds but whose preview failed with an internal error carrying raw detail.
+    const summary = { width: 8, height: 8, color_mode: 'rgba', frames: 1, layers: [], tags: [], palette_size: 32, cel_bytes: 0 };
+    const outcome = { result: { applied: 1, summary, created: [] }, preview_error: { code: 'internal', message: 'png encoder panicked at src/render.rs:42' } };
+    const fakeSessions = { idFromName: (name: string) => name, get: () => ({ apply: async () => outcome }) } as unknown as Env['SPRITE_SESSION'];
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const body = { ops: [{ op: 'add_frame' }], preview: true };
+      const http = await fetchWith({ SPRITE_SESSION: fakeSessions }, '/v1/sprites/spr_AAAAAAAAAAAAAAAAAAAAAA/ops', authed(TOKEN_A, { json: body }));
+      expect(http.status).toBe(200);
+      const json = (await http.json()) as { result: { applied: number }; preview_error: { code: string; message: string; details: { error_id: string } } };
+      expect(json.result.applied).toBe(1);
+      expect(json.preview_error.code).toBe('internal');
+      expect(json.preview_error.message).not.toContain('panicked');
+      expect(json.preview_error.details.error_id).toMatch(/^err_/);
+
+      const rpc = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'apply_ops', arguments: { sprite_id: 'spr_AAAAAAAAAAAAAAAAAAAAAA', ...body } } };
+      const mcp = await fetchWith({ SPRITE_SESSION: fakeSessions }, '/mcp', authed(TOKEN_A, { json: rpc, headers: { accept: 'application/json, text/event-stream' } }));
+      const text = JSON.stringify(await mcp.json());
+      expect(text).toContain('preview failed');
+      expect(text).not.toContain('panicked');
+      expect(log.mock.calls.some(([line]) => String(line).includes('panicked'))).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('file_token_expiry_with_leading_zero_403', async () => {
     const created = await exports.default.fetch(`${BASE}/v1/sprites`, authed(TOKEN_A, { json: { width: 4, height: 4 } }));
     const { sprite_id } = (await created.json()) as { sprite_id: string };

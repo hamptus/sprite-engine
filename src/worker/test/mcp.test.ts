@@ -52,7 +52,8 @@ describe('MCP server', () => {
       expect(tool.inputSchema.type).toBe('object');
       expect(tool.description.length).toBeGreaterThan(80);
       // Descriptions stay short (about 15 lines), carry one JSON example, and follow the writing rules.
-      expect(tool.description.split('\n').length, tool.name).toBeLessThanOrEqual(18);
+      // apply_ops carries a signature list for every op, so it gets its own cap.
+      expect(tool.description.split('\n').length, tool.name).toBeLessThanOrEqual(tool.name === 'apply_ops' ? 70 : 16);
       expect(tool.description, tool.name).toMatch(/Example: \{/);
       expect(tool.description, tool.name).not.toMatch(/[–—]/);
       expect(tool.description, tool.name).not.toMatch(/\p{Extended_Pictographic}/u);
@@ -73,6 +74,20 @@ describe('MCP server', () => {
     expect(apply.description).toMatch(/hidden or locked/i);
     expect(apply.description).toMatch(/preview/);
     expect(apply.inputSchema.required).toEqual(expect.arrayContaining(['sprite_id', 'ops']));
+
+    // Each op has a signature naming its fields: required ones plain, optional ones with "?", derived from the schema.
+    const variants = engineSchema.definitions.Op.oneOf as unknown as { required?: string[]; properties: Record<string, { enum?: string[] }> }[];
+    for (const variant of variants) {
+      const name = variant.properties.op.enum![0];
+      const match = new RegExp(`\\b${name}\\(([^)]*)\\)`).exec(apply.description);
+      expect(match, name).not.toBeNull();
+      const fields = match![1] === '' ? [] : match![1].split(', ');
+      const required = (variant.required ?? []).filter((f) => f !== 'op');
+      const optional = Object.keys(variant.properties).filter((f) => f !== 'op' && !required.includes(f));
+      expect([...fields].sort(), name).toEqual([...required, ...optional.map((f) => `${f}?`)].sort());
+    }
+    expect(apply.description).toContain('add_tag(name, from, to, color?, direction?, repeat?)');
+    expect(apply.description).toContain('pixels_grid(target, x, y, rows, legend, brush?, ink?, symmetry?, tiled?)');
     expect(apply.inputSchema.properties!.ops.items).toEqual({ type: 'object' });
   });
 

@@ -14,7 +14,7 @@ import type { ExportedFile } from './files';
 import { MAX_JSON_BYTES } from './http';
 import { MAX_LABEL_CHARS, MAX_OPS } from './schema';
 import * as service from './service';
-import type { EngineErrorJson, SpriteSummary } from './sprite-session';
+import type { SpriteSummary } from './sprite-session';
 
 export const SERVER_NAME = 'sprite-engine';
 const SERVER_VERSION = '1.0.0';
@@ -25,9 +25,9 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 /** Every operation, grouped for the `apply_ops` description. A test keeps this in step with the `Op` variants in `schema/engine.schema.json`. */
 export const OP_FAMILIES: readonly (readonly [family: string, ops: readonly string[], hint: string])[] = [
   ['layers', ['add_layer', 'rename_layer', 'delete_layer', 'move_layer', 'set_layer', 'duplicate_layer', 'merge_down', 'flatten'], 'kinds image, group, tilemap; set_layer changes visible, locked, opacity, blend_mode'],
-  ['frames and cels', ['add_frame', 'delete_frame', 'set_frame_duration', 'link_cels', 'unlink_cel', 'set_cel', 'clear_cel'], 'add_frame copy: true duplicates the previous frame'],
-  ['tags and metadata', ['add_tag', 'remove_tag', 'set_user_data'], 'tags are inclusive frame ranges with a direction'],
-  ['drawing', ['pixels', 'pixels_grid', 'line', 'rect', 'ellipse', 'polygon', 'curve', 'fill', 'gradient', 'erase'], 'pixels_grid draws text rows through a legend; most accept brush, ink, symmetry'],
+  ['frames and cels', ['add_frame', 'delete_frame', 'set_frame_duration', 'link_cels', 'unlink_cel', 'set_cel', 'clear_cel'], 'frames is an index, a list, {"from", "to"}, {"tag"}, or "all"; add_frame copy: true duplicates the previous frame'],
+  ['tags and metadata', ['add_tag', 'remove_tag', 'set_user_data'], 'from and to are inclusive; direction is forward, reverse, ping_pong, or ping_pong_reverse'],
+  ['drawing', ['pixels', 'pixels_grid', 'line', 'rect', 'ellipse', 'polygon', 'curve', 'fill', 'gradient', 'erase'], 'pixels_grid draws text rows through a legend; filled fills rect, ellipse, and polygon'],
   ['selection', ['select', 'deselect', 'invert_selection', 'grow_selection', 'shrink_selection'], 'shapes rect, ellipse, polygon, color, all; modes replace, add, subtract, intersect'],
   ['transforms', ['move', 'copy_to', 'flip', 'rotate', 'scale', 'clear'], 'act on the selection, or the whole cel when nothing is selected'],
   ['effects', ['outline', 'brightness_contrast', 'hsv', 'invert', 'replace_color', 'convolve', 'despeckle'], 'touch opaque pixels only'],
@@ -43,12 +43,28 @@ export function schemaOpNames(): string[] {
   return ((definitions.Op as { oneOf: { properties: { op: { enum: string[] } } }[] }).oneOf ?? []).map((v) => v.properties.op.enum[0]);
 }
 
-/** The family lines for `apply_ops`. An op the families do not list still appears, under "other", so the list cannot silently drift from the schema. */
+/** Fields listed first in signatures, in this order; the rest follow in schema order. */
+const FIELD_ORDER = ['target', 'layer', 'object', 'name', 'frames', 'x', 'y', 'from', 'to', 'control', 'points', 'at', 'rows', 'legend', 'color', 'colors', 'width', 'height'];
+
+/** A compact call signature for one op from its schema variant, such as `add_tag(name, from, to, color?, direction?, repeat?)`. Required fields are plain, optional ones end in `?`. */
+export function opSignature(name: string): string {
+  const variants = (definitions.Op as { oneOf: { required?: string[]; properties: Record<string, { enum?: string[] }> }[] }).oneOf;
+  const variant = variants.find((v) => v.properties.op?.enum?.[0] === name);
+  if (!variant) return `${name}()`;
+  const rank = (field: string) => (FIELD_ORDER.includes(field) ? FIELD_ORDER.indexOf(field) : FIELD_ORDER.length);
+  const fields = Object.keys(variant.properties).filter((f) => f !== 'op');
+  const required = new Set(variant.required ?? []);
+  const ordered = (list: string[]) => [...list].sort((a, b) => rank(a) - rank(b));
+  const parts = [...ordered(fields.filter((f) => required.has(f))), ...ordered(fields.filter((f) => !required.has(f))).map((f) => `${f}?`)];
+  return `${name}(${parts.join(', ')})`;
+}
+
+/** The family lines for `apply_ops`, with each op's signature. An op the families do not list still appears, under "other", so the list cannot silently drift from the schema. */
 function opFamilyLines(): string[] {
   const listed = new Set(OP_FAMILIES.flatMap(([, ops]) => ops));
-  const lines = OP_FAMILIES.map(([family, ops, hint]) => `- ${family}: ${ops.join(', ')} (${hint})`);
+  const lines = OP_FAMILIES.map(([family, ops, hint]) => `- ${family}: ${ops.map(opSignature).join(', ')}. ${hint[0].toUpperCase()}${hint.slice(1)}.`);
   const other = schemaOpNames().filter((name) => !listed.has(name));
-  if (other.length > 0) lines.push(`- other: ${other.join(', ')}`);
+  if (other.length > 0) lines.push(`- other: ${other.map(opSignature).join(', ')}.`);
   return lines;
 }
 
@@ -116,7 +132,7 @@ const DESCRIPTIONS: Record<ToolName, () => string> = {
     lines(
       'Edits a sprite: applies a batch of operations as one undo step. The batch is atomic (if any operation fails, none apply) and runs in order, so later operations see the frames and layers earlier ones made.',
       'Each item is {"op": "<name>", ...fields}. Most take target {"layer": <id or exact name>, "frame": <index, default 0>}. Points are [x, y] from the top left (0, 0); colors are hex strings, "transparent", or {"index": n}.',
-      'Operations by family:',
+      'Operations by family, as op(fields): required fields are plain, optional ones end in ?:',
       ...opFamilyLines(),
       'Check your work: pass preview (true, or render_preview options such as {"frames": "all", "scale": 4}) to get a PNG of the result from the same call. Request one with every batch.',
       'Gotchas: drawing on a hidden or locked layer (or one inside a hidden or locked group) fails until set_layer makes it visible and unlocked. In pixels_grid, "." and space leave the pixel unchanged (they never erase); map a character to "transparent" to erase. In indexed mode palette indexes may be shifted by one (see transparent_index). While a selection exists, drawing, effects, and transforms only touch selected pixels; deselect when done.',
@@ -318,7 +334,7 @@ const TOOLS: Record<ToolName, Handler> = {
       content.push({ type: 'image', data: bytesToBase64(outcome.preview.png), mimeType: 'image/png' });
       lines.push(previewLine(outcome.preview));
     } else if (outcome.preview_error) {
-      lines.push(`The edit was applied, but the preview failed: ${JSON.stringify(safePreviewError(outcome.preview_error))}`);
+      lines.push(`The edit was applied, but the preview failed: ${JSON.stringify(outcome.preview_error)}`);
     } else {
       lines.push('No preview requested. Pass preview: true (or render_preview options) to see the result.');
     }
@@ -383,11 +399,6 @@ function spriteIdOf(value: unknown): string {
     throw new EngineError('invalid_input', 'sprite_id is required: the id ("spr_...") returned by create_sprite or import_file. list_sprites lists them.');
   }
   return value;
-}
-
-/** A preview error from the Durable Object, with internal detail removed. */
-function safePreviewError(e: EngineErrorJson): object {
-  return publicError(JSON.stringify(e), 'mcp:preview').toJSON();
 }
 
 function previewLine(image: { width: number; height: number; scale: number; frames: number[] }): string {
