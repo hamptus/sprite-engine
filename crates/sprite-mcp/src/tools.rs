@@ -34,14 +34,24 @@ pub const TOOL_NAMES: &[&str] = &[
     "delete_sprite",
 ];
 
+/// The drawing method, shared by the server instructions and the tool descriptions, because some
+/// clients never show a model the instructions.
+macro_rules! drawing_method {
+    () => {
+        concat!(
+            "How to draw a good sprite in two or three calls:\n",
+            "1. create_sprite with a small palette (6 to 12 base colors, one per material).\n",
+            "2. One apply_ops batch for the whole sprite: draw each part on its own layer as filled shapes in ONE flat base color per part, back to front. Silhouette first: before drawing, decide the subject's own proportions, pose and the parts that stick out, and draw those. The subject must be recognizable from its outline alone (a dragon is long and low with a big wing, neck and tail; a tree has a lumpy crown; a ship has swept wings), so use polygons and thick lines for thin or pointed parts, not just ellipses and boxes. Make the subject as large as its proportions allow, leaving a margin of at least 1 px on every side for the outline; a wide subject stays wide, do not stretch it to fill a square. Then one finish op: it shades every flat part into a rounded form (light from the top left) and outlines it, on every frame. Then details on top: eyes, glints, and a few lines of surface texture in a darker or lighter tone of the part's color (roof tiles, planks, bricks, scales, bark, fur, seams), which make it look crafted rather than smooth. Set preview: true.\n",
+            "3. Look at the preview, fix only what looks wrong in one more batch, then export.\n",
+            "Do not shade by hand or outline by hand, and do not type big areas with pixels_grid: finish does the shading and outline better. Run finish only once (running it twice shades the shading).\n",
+            "Animation: draw frame 0 flat, add_frame copy: true for each frame, change the flat shapes per frame (move, scale with frames, or redraw), and run finish once at the end; it covers every frame. Add a tag and set_frame_duration.\n",
+        )
+    };
+}
+
 pub const INSTRUCTIONS: &str = concat!(
     "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk. Sprites survive a server restart; the undo history does not.\n",
-    "How to draw a good sprite in two or three calls:\n",
-    "1. create_sprite with a small palette (6 to 12 base colors, one per material).\n",
-    "2. One apply_ops batch for the whole sprite: draw each part on its own layer as filled shapes in ONE flat base color per part, back to front. Silhouette first: before drawing, decide the subject's own proportions, pose and the parts that stick out, and draw those. The subject must be recognizable from its outline alone (a dragon is long and low with a big wing, neck and tail; a tree has a lumpy crown; a ship has swept wings), so use polygons and thick lines for thin or pointed parts, not just ellipses and boxes. Make the subject as large as its proportions allow, leaving a margin of at least 1 px on every side for the outline; a wide subject stays wide, do not stretch it to fill a square. Then one finish op: it shades every flat part into a rounded form (light from the top left) and outlines it, on every frame. Then details on top: eyes, glints, and a few lines of surface texture in a darker or lighter tone of the part's color (roof tiles, planks, bricks, scales, bark, fur, seams), which make it look crafted rather than smooth. Set preview: true.\n",
-    "3. Look at the preview, fix only what looks wrong in one more batch, then export.\n",
-    "Do not shade by hand or outline by hand, and do not type big areas with pixels_grid: finish does the shading and outline better. Run finish only once (running it twice shades the shading).\n",
-    "Animation: draw frame 0 flat, add_frame copy: true for each frame, change the flat shapes per frame (move, scale with frames, or redraw), and run finish once at the end; it covers every frame. Add a tag and set_frame_duration.\n",
+    drawing_method!(),
     "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry."
 );
 
@@ -251,7 +261,8 @@ fn build_tool_definitions() -> Vec<Value> {
                 "Creates a new sprite, saves it as a real .aseprite file on disk, and returns its sprite_id, which every other tool takes. Start here, or with import_file to open an existing file.",
                 r#"The sprite starts with one frame (frame 0) and one image layer named "Layer 1"."#,
                 r#"Fields: width and height (required, 1 to 1024 px), name, color_mode ("rgba" default, "indexed", "grayscale"), palette (a preset or a list of hex colors), palette_lock (true snaps everything drawn to the nearest palette color, so the sprite cannot drift off its palette), background (fills frame 0 of the bottom layer, which is renamed "Background")."#,
-                "The result lists the palette colors by index. Pick a small palette and draw only with its colors: 16x16 to 64x64 px and 4 to 16 colors suit most game sprites.",
+                "The result lists the palette colors by index. Pick a small palette (6 to 12 base colors, one per material) and draw only with its colors; finish adds the light and dark tones. 16x16 to 64x64 px suits most game sprites.",
+                "Then draw the whole sprite in one apply_ops batch of flat shapes followed by one finish op; the apply_ops description gives the method.",
                 r#"Palette presets: "endesga-32" (default), "pico-8", "sweetie-16", "db16", "db32", "gameboy", "grayscale-16"."#,
                 r##"Colors everywhere are "#rgb", "#rrggbb", "#rrggbbaa", "transparent", or a palette entry {"index": n}."##,
                 r#"Gotcha: in indexed mode a transparent entry is put at index 0 when the first palette color is opaque, so every palette color shifts up by one ({"index": 1} is then the first color). Check transparent_index in the summary before using index colors, or use hex colors. An indexed sprite holds palette entries only: any other color becomes the nearest entry, and a partly transparent pixel becomes opaque or clear."#,
@@ -283,6 +294,7 @@ fn build_tool_definitions() -> Vec<Value> {
             "apply_ops",
             [
                 "Edits a sprite: applies a batch of operations as one undo step and saves the .aseprite file. The batch is atomic (if any operation fails, none apply) and runs in order, so later operations see the frames and layers earlier ones made.".to_owned(),
+                drawing_method!().trim_end().to_owned(),
                 r#"Each item is {"op": "<name>", ...fields}. Points are [x, y] from the top left (0, 0). A color is a hex string, "transparent", or {"index": n}. A layer is its id or exact name. frames is an index, a list, {"from", "to"}, {"tag"}, or "all". A target with "frames" in place of "frame" (default 0) repeats the operation on each of those frames."#.to_owned(),
                 "Operations by family, as op(fields): required fields are plain, optional ones end in ?, and a field that is not a plain number, string, flag, or point shows its JSON form:".to_owned(),
                 op_lines.join("\n"),
@@ -290,7 +302,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 r#"Check your work: pass preview (true, or render_preview options such as {"frames": "all", "scale": 4}) to get a PNG of the result from the same call. Request one with every batch. The text result also says what changed (each cel, how many pixels, and their bounding box as [x, y, w, h]) and notes likely mistakes: colors outside the palette, a cel mostly overwritten, stray single pixels, a selection left active."#.to_owned(),
                 r#"Gotchas: drawing on a hidden or locked layer (or one inside a hidden or locked group) fails until set_layer makes it visible and unlocked. In pixels_grid, "." and space leave the pixel unchanged unless mode is "replace". In indexed mode palette indexes may be shifted by one (see transparent_index). While a selection exists, drawing, effects, and transforms only touch selected pixels; deselect when done."#.to_owned(),
                 format!(r#"Errors are {{"code", "message", "op_index", "details"}}: op_index is the failing operation and the message names the field path and the accepted forms. Nothing was applied, so fix that operation and send the batch again. At most {MAX_OPS} operations per batch."#),
-                r##"Example: {"sprite_id": "spr_...", "ops": [{"op": "add_layer", "name": "sky", "index": 0}, {"op": "gradient", "target": {"layer": "sky"}, "from": [0, 0], "to": [0, 15], "colors": ["#1d2b53", "#7e2553"], "dither": "bayer4"}, {"op": "pixels_grid", "target": {"layer": "Layer 1"}, "x": 4, "y": 4, "rows": [".yyyy.", "yykyky", "yyyyyy", "ykyyky", ".ykky."], "legend": {"y": "#ffec27", "k": "#000000"}}, {"op": "line", "target": {"layer": "Layer 1"}, "from": [2, 12], "to": [11, 12], "color": "#000000", "brush": {"size": 2, "shape": "circle"}}], "label": "sky and face", "preview": {"scale": 8}}"##.to_owned(),
+                r##"Example, a 24x24 mushroom (flat parts, one finish, then details): {"sprite_id": "spr_...", "ops": [{"op": "add_layer", "name": "stem"}, {"op": "rect", "target": {"layer": "stem"}, "from": [9, 12], "to": [14, 21], "color": "#e8c9a0", "filled": true}, {"op": "add_layer", "name": "cap"}, {"op": "ellipse", "target": {"layer": "cap"}, "from": [2, 3], "to": [21, 14], "color": "#b13e53", "filled": true}, {"op": "finish"}, {"op": "ellipse", "target": {"layer": "cap"}, "from": [6, 6], "to": [8, 8], "color": "#f4f4f4", "filled": true}, {"op": "ellipse", "target": {"layer": "cap"}, "from": [14, 5], "to": [16, 7], "color": "#f4f4f4", "filled": true}, {"op": "pixels", "target": {"layer": "stem"}, "points": [[10, 16], [13, 16]], "color": "#1a1c2c"}], "label": "mushroom", "preview": {"scale": 8}}"##.to_owned(),
             ]
             .join("\n"),
             apply_ops_schema,
