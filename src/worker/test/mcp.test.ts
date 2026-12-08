@@ -320,7 +320,7 @@ describe('MCP server', () => {
     expect(preview.content[1].text).not.toMatch(/rulers/);
 
     const lint = JSON.parse(textOf(await c.callTool('read_sprite', { sprite_id: spriteId, include: ['lint'] }))).lint;
-    expect(lint).toMatchObject({ frames_checked: 1, colors: 1, off_palette_count: 1, partial_alpha_pixels: 0 });
+    expect(lint).toMatchObject({ frames_checked: 1, colors: 1, off_palette_count: 0, partial_alpha_pixels: 0 });
   });
 
   it('import_file_adds_a_layer_to_an_existing_sprite', async () => {

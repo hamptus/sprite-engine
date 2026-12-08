@@ -210,17 +210,18 @@ fn move_selection_moves_pixels_and_clears_source() {
 
 #[test]
 fn rotate_90_exact() {
-    // Whole cel, square canvas: (x, y) goes to (h - 1 - y, x) for a clockwise quarter turn.
+    // Nothing selected: the drawn area (3x3 at the origin here) turns about its own center, so
+    // (x, y) goes to (2 - y, x) for a clockwise quarter turn.
     let mut s = session(4, 4);
     paint_pattern(&mut s);
     let before = pixels_of(&s, "Layer 1", 0);
     apply(&mut s, json!([{ "op": "rotate", "target": t(), "degrees": 90 }])).unwrap();
-    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((3 - y, x), c)).collect();
+    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((2 - y, x), c)).collect();
     assert_eq!(pixels_of(&s, "Layer 1", 0), expected);
     apply(&mut s, json!([{ "op": "rotate", "target": t(), "degrees": -90, "algorithm": "nearest" }])).unwrap();
     assert_eq!(pixels_of(&s, "Layer 1", 0), before, "-90 undoes 90 exactly");
     apply(&mut s, json!([{ "op": "rotate", "target": t(), "degrees": 180 }])).unwrap();
-    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((3 - x, 3 - y), c)).collect();
+    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((2 - x, 2 - y), c)).collect();
     assert_eq!(pixels_of(&s, "Layer 1", 0), expected);
 
     // A 3x1 selection turns into 1x3 around the same center.

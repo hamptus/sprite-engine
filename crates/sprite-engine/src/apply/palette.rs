@@ -25,6 +25,19 @@ const MAX_QUANTIZE_SAMPLES: u64 = 65_536;
 const ORDERED_SPREAD: f32 = 64.0;
 
 pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Result<(), EngineError> {
+    apply_op(doc, op, created)?;
+    // A locked sprite stays on its palette, so a new palette recolors the art that is there.
+    let replaces = matches!(op, Op::SetPalette { .. } | Op::SetPaletteColor { .. } | Op::QuantizePalette { .. });
+    if replaces && doc.palette_lock && doc.color_mode == ColorMode::Rgba {
+        if let Ok(palette) = opaque_palette(doc) {
+            let mut snap = snapper(&palette);
+            map_images(doc, |buf| map_pixels(buf, &mut snap));
+        }
+    }
+    Ok(())
+}
+
+fn apply_op(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Result<(), EngineError> {
     match op {
         Op::SetPalette { colors, preset } => {
             let mut palette = match (colors, preset) {
@@ -232,6 +245,57 @@ pub(crate) struct LockOutcome {
     pub pixels: u64,
     /// The first few recolorings, as `(from, to)` hex colors.
     pub examples: Vec<(String, String)>,
+    /// True when indexed mode did the recoloring, not the palette lock.
+    pub indexed: bool,
+}
+
+/// Indexed mode: every pixel is a palette entry. Pixels the batch left partly transparent or in
+/// a color the palette lacks (a color with alpha, a blur, an effect) become fully transparent
+/// (alpha under 128) or the nearest opaque palette color.
+pub(crate) fn enforce_indexed(before: &Document, after: &mut Document) -> LockOutcome {
+    let mut outcome = LockOutcome { indexed: true, ..LockOutcome::default() };
+    if !matches!(after.color_mode, ColorMode::Indexed { .. }) {
+        return outcome;
+    }
+    let Ok(palette) = opaque_palette(after) else {
+        return outcome;
+    };
+    let mut snap = snapper(&palette);
+    let old: std::collections::HashSet<*const CanvasBuffer> = before
+        .layers()
+        .iter()
+        .flat_map(|l| l.cels.iter())
+        .filter_map(|c| match &c.data {
+            CelData::Image(a) => Some(Arc::as_ptr(a)),
+            _ => None,
+        })
+        .collect();
+    let mut examples: std::collections::BTreeMap<[u8; 4], Rgba> = std::collections::BTreeMap::new();
+    let mut pixels = 0u64;
+    map_images(after, |buf| {
+        if old.contains(&(buf as *const CanvasBuffer)) {
+            return None;
+        }
+        map_pixels(buf, |p| {
+            let q = if p.a < 128 {
+                Rgba::TRANSPARENT
+            } else {
+                let c = snap(Rgba::new(p.r, p.g, p.b, 255));
+                Rgba::new(c.r, c.g, c.b, 255)
+            };
+            if q != p {
+                pixels += 1;
+                if examples.len() < 4 {
+                    examples.entry([p.r, p.g, p.b, p.a]).or_insert(q);
+                }
+            }
+            q
+        })
+    });
+    outcome.pixels = pixels;
+    let hex = |c: Rgba| if c.a == 0 { "transparent".to_owned() } else { c.to_hex(c.a != 255).to_lowercase() };
+    outcome.examples = examples.iter().map(|(from, to)| (hex(Rgba::new(from[0], from[1], from[2], from[3])), hex(*to))).collect();
+    outcome
 }
 
 /// The palette lock: in RGBA sprites whose lock is on, recolors to the nearest palette color

@@ -384,7 +384,15 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
             let chosen = (1..=MAX_PREVIEW_SCALE)
                 .rev()
                 .map(|s| (s, lay_at(s)))
-                .find(|(s, l)| *s == 1 || fits(l, default_dim));
+                .find(|(s, l)| {
+                    // A clean preview is for judging the art, so each frame gets the room.
+                    let roomy = if clean {
+                        l.cell_w <= default_dim && l.cell_h <= default_dim && fits(l, 2 * DEFAULT_PREVIEW_DIM)
+                    } else {
+                        fits(l, default_dim)
+                    };
+                    *s == 1 || roomy
+                });
             let (s, lay) = chosen.ok_or_else(|| EngineError::internal("no preview scale considered"))?;
             if !fits(&lay, MAX_PREVIEW_DIM) {
                 return Err(too_large(lay.width, lay.height, "render fewer frames or use the grid layout"));

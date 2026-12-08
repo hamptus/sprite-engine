@@ -31,13 +31,13 @@ pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
     match op {
         Op::Move { target, dx, dy } => {
             let (dx, dy) = (clamp_shift(*dx), clamp_shift(*dy));
-            in_place(doc, target, |b| {
+            in_place(doc, target, false, |b, _| {
                 b.x = b.x.saturating_add(dx);
                 b.y = b.y.saturating_add(dy);
                 Ok(())
             })
         }
-        Op::Flip { target, axis } => in_place(doc, target, |b| {
+        Op::Flip { target, axis } => in_place(doc, target, false, |b, _| {
             match axis {
                 FlipAxis::Horizontal => b.each(CanvasBuffer::flip_horizontal),
                 FlipAxis::Vertical => b.each(CanvasBuffer::flip_vertical),
@@ -58,7 +58,7 @@ pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
                 RotationSpec::Rotsprite => RotationAlgorithm::RotSprite,
                 RotationSpec::Nearest => RotationAlgorithm::NearestNeighbor,
             };
-            in_place(doc, target, |b| {
+            in_place(doc, target, true, |b, _| {
                 if (turn - quarters * 90.0).abs() < 1e-3 {
                     b.quarter_turns(quarters as u32 % 4);
                 } else {
@@ -73,13 +73,13 @@ pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
                     return Err(EngineError::invalid(format!("{name} must be a number more than 0, got {v}")));
                 }
             }
-            in_place(doc, target, |b| b.scale(*sx, *sy))
+            in_place(doc, target, true, |b, selected| b.scale(*sx, *sy, !selected))
         }
         Op::CopyTo { target, to, dx, dy } => {
             let (src_layer, src_frame) = readable(doc, target)?;
             let (dst_layer, dst_frame) = drawable(doc, &to.target())?;
             let selection = doc.selection();
-            let Some(mut block) = lift(doc, src_layer, src_frame, selection.as_deref())? else {
+            let Some(mut block) = lift(doc, src_layer, src_frame, selection.as_deref(), false)? else {
                 return Ok(());
             };
             block.x = block.x.saturating_add(clamp_shift(*dx));
@@ -116,18 +116,20 @@ fn readable(doc: &Document, target: &Target) -> Result<(LayerId, usize), EngineE
 }
 
 /// Lifts the selected pixels (or the whole cel), clears them, transforms the block with `edit`,
-/// draws it back, and moves the selection along with it.
+/// draws it back, and moves the selection along with it. `tight` lifts only the drawn area when
+/// nothing is selected; `edit` is told whether there is a selection.
 fn in_place(
     doc: &mut Document,
     target: &Target,
-    edit: impl FnOnce(&mut Block) -> Result<(), EngineError>,
+    tight: bool,
+    edit: impl FnOnce(&mut Block, bool) -> Result<(), EngineError>,
 ) -> Result<(), EngineError> {
     let (layer, frame) = drawable(doc, target)?;
     let selection = doc.selection();
-    let Some(mut block) = lift(doc, layer, frame, selection.as_deref())? else {
+    let Some(mut block) = lift(doc, layer, frame, selection.as_deref(), tight)? else {
         return Ok(());
     };
-    edit(&mut block)?;
+    edit(&mut block, selection.is_some())?;
     // Make room for the result first, so a re-base (which may split linked cels) happens
     // before the source pixels are cleared.
     if let Some(foot) = footprint(doc, &block) {
@@ -199,8 +201,9 @@ impl Block {
         self.y = self.y.saturating_sub(pad_y);
     }
 
-    /// Nearest neighbor scale, keeping the top-left corner in place.
-    fn scale(&mut self, sx: f32, sy: f32) -> Result<(), EngineError> {
+    /// Nearest neighbor scale. `centered` keeps the block's center in place; otherwise its
+    /// top-left corner stays.
+    fn scale(&mut self, sx: f32, sy: f32, centered: bool) -> Result<(), EngineError> {
         let size = |len: u32, f: f32| ((len as f64 * f as f64).round().max(1.0)).min(u32::MAX as f64) as u32;
         let (w, h) = (size(self.pixels.width(), sx), size(self.pixels.height(), sy));
         if w > MAX_BUFFER_DIM || h > MAX_BUFFER_DIM {
@@ -215,9 +218,14 @@ impl Block {
             )
             .with_details(serde_json::json!({ "what": "scaled size", "limit": MAX_BUFFER_DIM, "requested": requested })));
         }
+        let (old_w, old_h) = (self.pixels.width() as i32, self.pixels.height() as i32);
         self.pixels = self.pixels.scale_nearest(w, h)?;
         if let Some(m) = &self.mask {
             self.mask = Some(m.scale_nearest(w, h)?);
+        }
+        if centered {
+            self.x = self.x.saturating_add((old_w - w as i32) / 2);
+            self.y = self.y.saturating_add((old_h - h as i32) / 2);
         }
         Ok(())
     }
@@ -249,8 +257,15 @@ fn visible_span(start: i32, len: u32, canvas: u32) -> (i32, i32) {
 }
 
 /// Copies the selected pixels of a cel (or the whole cel) into a block. `None` when there is
-/// nothing to lift: no selection and an empty cel.
-fn lift(doc: &Document, layer: LayerId, frame: usize, selection: Option<&SelectionMask>) -> Result<Option<Block>, EngineError> {
+/// nothing to lift: no selection and an empty cel. `tight` takes only the drawn area of an
+/// unselected cel.
+fn lift(
+    doc: &Document,
+    layer: LayerId,
+    frame: usize,
+    selection: Option<&SelectionMask>,
+    tight: bool,
+) -> Result<Option<Block>, EngineError> {
     let buf = doc.cel_image_buffer(layer, frame)?;
     let offset = cel_offset(doc, layer, frame);
     let (x, y, w, h) = match (selection, buf) {
@@ -259,6 +274,14 @@ fn lift(doc: &Document, layer: LayerId, frame: usize, selection: Option<&Selecti
                 return Ok(None);
             };
             (x as i32, y as i32, w, h)
+        }
+        // For a turn or a resize the block is the drawn area, so it happens around the art and
+        // not around the middle of the cel.
+        (None, Some(buf)) if tight => {
+            let Some((bx, by, bw, bh)) = buf.trim_bounds() else {
+                return Ok(None);
+            };
+            (offset.0.saturating_add(bx as i32), offset.1.saturating_add(by as i32), bw, bh)
         }
         (None, Some(buf)) => (offset.0, offset.1, buf.width(), buf.height()),
         (None, None) => return Ok(None),

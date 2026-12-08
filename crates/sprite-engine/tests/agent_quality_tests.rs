@@ -594,3 +594,124 @@ fn lint_finds_edge_bumps_and_banding() {
     let lint = lint_of(&s);
     assert_eq!((lint.edge_bump_count, lint.banding_count), (0, 0), "{:?} {:?}", lint.edge_bumps, lint.banding);
 }
+
+// ---- Regressions found by the second audit ----
+
+fn drawn_bounds(s: &Session, layer: &str, frame: usize) -> Option<[i32; 4]> {
+    let (w, h) = (s.document().width() as i32, s.document().height() as i32);
+    let mut b: Option<[i32; 4]> = None;
+    for y in 0..h {
+        for x in 0..w {
+            if px(s, layer, frame, x, y).a != 0 {
+                b = Some(match b {
+                    None => [x, y, x, y],
+                    Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+                });
+            }
+        }
+    }
+    b
+}
+
+#[test]
+fn indexed_sprites_hold_palette_colors_only() {
+    let mut s = session(json!({ "width": 8, "height": 8, "color_mode": "indexed", "palette": PALETTE }));
+    apply(
+        &mut s,
+        json!([
+            { "op": "rect", "target": target(), "from": [0, 0], "to": [1, 1], "color": "#fe0203", "filled": true },
+            { "op": "rect", "target": target(), "from": [4, 4], "to": [5, 5], "color": "#ff000020", "filled": true }
+        ]),
+    )
+    .unwrap();
+    assert_eq!(px(&s, "Layer 1", 0, 0, 0), Rgba::new(255, 0, 0, 255));
+    assert_eq!(px(&s, "Layer 1", 0, 4, 4).a, 0);
+}
+
+#[test]
+fn aseprite_files_keep_the_color_mode() {
+    use sprite_core::codecs::aseprite::{decode_aseprite_with_warnings, encode_aseprite};
+    for (mode, depth, color) in [("indexed", 8u16, "#ff0000"), ("grayscale", 16, "#808080"), ("rgba", 32, "#ff0000")] {
+        let mut s = session(json!({ "width": 8, "height": 8, "color_mode": mode, "palette": PALETTE }));
+        apply(&mut s, json!([{ "op": "rect", "target": target(), "from": [1, 1], "to": [3, 3], "color": color, "filled": true }])).unwrap();
+        let before = px(&s, "Layer 1", 0, 2, 2);
+        let bytes = encode_aseprite(s.document()).unwrap();
+        assert_eq!(u16::from_le_bytes([bytes[12], bytes[13]]), depth, "{mode}");
+        let (doc, _) = decode_aseprite_with_warnings("t", &bytes).unwrap();
+        assert_eq!(doc.color_mode, s.document().color_mode, "{mode}");
+        let id = doc.layers()[0].id;
+        let cel = doc.cel(id, 0).unwrap();
+        let buf = doc.cel_image_buffer(id, 0).unwrap().unwrap();
+        assert_eq!(buf.get_pixel(2 - cel.x, 2 - cel.y), before, "{mode}");
+    }
+}
+
+#[test]
+fn a_locked_palette_change_recolors_the_art() {
+    let mut s = with_palette(8, 8);
+    apply(
+        &mut s,
+        json!([
+            { "op": "set_palette_lock", "locked": true },
+            { "op": "rect", "target": target(), "from": [0, 0], "to": [3, 3], "color": "#ff0000", "filled": true },
+            { "op": "set_palette_color", "index": 1, "color": "#ee1111" }
+        ]),
+    )
+    .unwrap();
+    assert_eq!(px(&s, "Layer 1", 0, 1, 1), Rgba::new(0xee, 0x11, 0x11, 255));
+    assert_eq!(lint_of(&s).off_palette_count, 0);
+
+    // Without the lock the art keeps its colors, and the result says so.
+    let mut s = with_palette(8, 8);
+    let r = apply(
+        &mut s,
+        json!([
+            { "op": "rect", "target": target(), "from": [0, 0], "to": [3, 3], "color": "#ff0000", "filled": true },
+            { "op": "set_palette_color", "index": 1, "color": "#ee1111" }
+        ]),
+    )
+    .unwrap();
+    assert_eq!(px(&s, "Layer 1", 0, 1, 1), Rgba::new(255, 0, 0, 255));
+    assert!(r.report.notes.iter().any(|n| n.contains("snap_to_palette")), "{:?}", r.report.notes);
+}
+
+#[test]
+fn rotate_and_scale_turn_about_the_drawn_area() {
+    let mut s = with_palette(32, 32);
+    apply(&mut s, json!([{ "op": "rect", "target": target(), "from": [20, 4], "to": [26, 6], "color": "#ff0000", "filled": true }])).unwrap();
+    apply(&mut s, json!([{ "op": "rotate", "target": target(), "degrees": 90 }])).unwrap();
+    assert_eq!(drawn_bounds(&s, "Layer 1", 0), Some([22, 2, 24, 8]));
+
+    let mut s = with_palette(32, 32);
+    apply(&mut s, json!([{ "op": "rect", "target": target(), "from": [20, 4], "to": [23, 7], "color": "#ff0000", "filled": true }])).unwrap();
+    apply(&mut s, json!([{ "op": "scale", "target": target(), "sx": 2.0, "sy": 2.0 }])).unwrap();
+    assert_eq!(drawn_bounds(&s, "Layer 1", 0), Some([18, 2, 25, 9]));
+}
+
+#[test]
+fn lint_sees_the_art_over_a_filled_background() {
+    let mut s = with_palette(16, 16);
+    apply(
+        &mut s,
+        json!([
+            { "op": "rect", "target": target(), "from": [0, 0], "to": [15, 15], "color": "#ffffff", "filled": true },
+            { "op": "add_layer", "name": "hero" },
+            { "op": "rect", "target": { "layer": "hero", "frame": 0 }, "from": [4, 4], "to": [8, 8], "color": "#ff0000", "filled": true },
+            { "op": "pixels", "target": { "layer": "hero", "frame": 0 }, "points": [[13, 13]], "color": "#123456" }
+        ]),
+    )
+    .unwrap();
+    let lint = lint_of(&s);
+    assert_eq!(lint.isolated_pixel_count, 1, "{lint:?}");
+    assert_eq!(lint.off_palette_count, 1, "{lint:?}");
+}
+
+#[test]
+fn a_clean_strip_gives_each_frame_room() {
+    let mut s = with_palette(16, 16);
+    apply(&mut s, json!([{ "op": "add_frame" }, { "op": "add_frame" }, { "op": "add_frame" }])).unwrap();
+    let opts: sprite_engine::render::PreviewOptions = serde_json::from_value(json!({ "frames": "all", "style": "clean" })).unwrap();
+    let img = s.render(&opts).unwrap();
+    // Four 16 px frames in a 2x2 grid at scale 16, with a number band over each.
+    assert_eq!((img.width, img.height), (513, 555));
+}

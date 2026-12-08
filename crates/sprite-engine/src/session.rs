@@ -695,7 +695,13 @@ impl Session {
     ) -> Result<(UndoRecord, crate::lint::EditReport, bool), EngineError> {
         let mut doc = self.doc.clone();
         edit(&mut doc)?;
-        let snapped = crate::apply::palette::enforce_palette_lock(&self.doc, &mut doc);
+        let mut snapped = crate::apply::palette::enforce_palette_lock(&self.doc, &mut doc);
+        if snapped.pixels == 0 {
+            let indexed = crate::apply::palette::enforce_indexed(&self.doc, &mut doc);
+            if indexed.pixels > 0 {
+                snapped = indexed;
+            }
+        }
         doc.validate()
             .map_err(|e| EngineError::internal(format!("edit left the sprite invalid: {e}")))?;
         let report = crate::lint::edit_report(&self.doc, &doc, &snapped, hints);

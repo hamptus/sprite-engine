@@ -482,3 +482,80 @@ fn import_adds_a_file_or_another_sprite_as_a_layer() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn two_servers_on_one_folder_keep_each_others_sprites() {
+    let dir = temp_dir("shared");
+    let mut a = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let mut b = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let one = extract_sprite_id(&call_tool(&mut a, 1, "create_sprite", json!({ "width": 8, "height": 8, "name": "one" })));
+    let two = extract_sprite_id(&call_tool(&mut b, 2, "create_sprite", json!({ "width": 8, "height": 8, "name": "two" })));
+    // A later write by the first server does not drop the second server's sprite.
+    call_tool(&mut a, 3, "apply_ops", json!({ "sprite_id": one, "ops": [{ "op": "add_frame" }] }));
+
+    // Each server sees and can edit the other's sprite.
+    let listed = text_of(&call_tool(&mut a, 4, "list_sprites", json!({})));
+    assert!(listed.contains(&one) && listed.contains(&two), "{listed}");
+    let edited = call_tool(&mut a, 5, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "add_frame" }] }));
+    assert_ne!(edited["isError"], json!(true), "{edited}");
+
+    // A deleted sprite stays deleted, and a fresh server finds the rest.
+    call_tool(&mut b, 6, "delete_sprite", json!({ "sprite_id": one }));
+    call_tool(&mut a, 7, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "add_frame" }] }));
+    let mut c = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let listed = text_of(&call_tool(&mut c, 8, "list_sprites", json!({})));
+    assert!(listed.contains(&two), "{listed}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_deleted_file_is_written_again_and_a_failed_write_changes_nothing() {
+    let dir = temp_dir("recover");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let id = extract_sprite_id(&call_tool(&mut store, 1, "create_sprite", json!({ "width": 8, "height": 8, "name": "hero" })));
+    let draw = json!({ "sprite_id": id, "ops": [{ "op": "rect", "target": { "layer": "Layer 1" }, "from": [0, 0], "to": [3, 3], "color": "#ff0000", "filled": true }] });
+    call_tool(&mut store, 2, "apply_ops", draw.clone());
+    let file = dir.join("hero.aseprite");
+
+    // The file is deleted: the next call puts it back from the saved state.
+    fs::remove_file(&file).unwrap();
+    let read = call_tool(&mut store, 3, "read_sprite", json!({ "sprite_id": id }));
+    assert_ne!(read["isError"], json!(true), "{read}");
+    assert!(file.exists());
+    // The same holds after a restart.
+    fs::remove_file(&file).unwrap();
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let read = call_tool(&mut store, 4, "read_sprite", json!({ "sprite_id": id }));
+    assert_ne!(read["isError"], json!(true), "{read}");
+    let (doc, _) = decode_aseprite_with_warnings("hero", &fs::read(&file).unwrap()).unwrap();
+    let layer = doc.layers()[0].id;
+    assert_eq!(doc.cel_image_buffer(layer, 0).unwrap().unwrap().get_pixel(0, 0), Rgba::new(255, 0, 0, 255));
+
+    // The file cannot be written (a folder stands in its place): the edit is not kept.
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("keep"), b"x").unwrap();
+    let failed = call_tool(&mut store, 5, "apply_ops", json!({ "sprite_id": id, "ops": [{ "op": "add_frame" }] }));
+    assert_eq!(failed["isError"], json!(true), "{failed}");
+    fs::remove_dir_all(&file).unwrap();
+    let summary = text_of(&call_tool(&mut store, 6, "apply_ops", json!({ "sprite_id": id, "ops": [{ "op": "add_frame" }] })));
+    assert!(summary.contains("2 frames") || summary.contains("frames: 2"), "{summary}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opening_the_same_file_twice_gives_the_same_sprite() {
+    let dir = temp_dir("twice");
+    let user = temp_dir("twice-user");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let seed = extract_sprite_id(&call_tool(&mut store, 1, "create_sprite", json!({ "width": 8, "height": 8, "name": "seed" })));
+    let file = user.join("art.aseprite");
+    fs::copy(dir.join("seed.aseprite"), &file).unwrap();
+    call_tool(&mut store, 2, "delete_sprite", json!({ "sprite_id": seed }));
+    let first = call_tool(&mut store, 3, "import_file", json!({ "path": file.to_str().unwrap() }));
+    let second = call_tool(&mut store, 4, "import_file", json!({ "path": file.to_str().unwrap() }));
+    assert_eq!(extract_sprite_id(&first), extract_sprite_id(&second));
+    assert!(text_of(&second).contains("already open"), "{second}");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&user);
+}

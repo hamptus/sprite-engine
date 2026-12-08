@@ -253,6 +253,17 @@ pub(crate) fn op_notes(doc: &Document, ops: &[crate::ops::Op]) -> Vec<String> {
     let mut notes = Vec::new();
     let (w, h) = (i64::from(doc.width()), i64::from(doc.height()));
     let mut offset_noted = false;
+    let repalettes = ops.iter().any(|op| matches!(op, Op::SetPalette { .. } | Op::SetPaletteColor { .. } | Op::QuantizePalette { .. }));
+    if repalettes && doc.color_mode == ColorMode::Rgba && !doc.palette_lock {
+        let off = lint(doc).off_palette_count;
+        if off > 0 {
+            notes.push(format!(
+                "The palette changed, but pixels keep their colors in an rgba sprite: {off} color{} in the sprite {} not in the palette now. Run snap_to_palette to move the art onto it.",
+                if off == 1 { "" } else { "s" },
+                if off == 1 { "is" } else { "are" }
+            ));
+        }
+    }
     for op in ops {
         if let Op::Text { x, y, text, font, spacing, .. } = op {
             let (cell_w, cell_h) = crate::font::cell(*font);
@@ -465,7 +476,8 @@ pub(crate) fn edit_report(before: &Document, after: &Document, lock: &crate::app
     if lock.pixels > 0 {
         let list: Vec<String> = lock.examples.iter().map(|(from, to)| format!("{from} became {to}")).collect();
         report.notes.push(format!(
-            "The palette lock recolored {} pixel{} to the nearest palette color ({}).",
+            "{} recolored {} pixel{} to the nearest palette color ({}).",
+            if lock.indexed { "Indexed mode keeps every pixel a palette entry, so it" } else { "The palette lock" },
             lock.pixels,
             if lock.pixels == 1 { "" } else { "s" },
             list.join(", ")
@@ -542,6 +554,34 @@ pub(crate) fn lint(doc: &Document) -> LintReport {
                 report.edge_bumps.push(FramePixel { frame, x, y });
             }
         });
+        // A frame with no transparency (a filled background) has no silhouette, so each layer
+        // that is not itself filled is checked on its own.
+        if canvas.raw_rgba().chunks_exact(4).all(|px| px[3] != 0) {
+            for layer in doc.layers() {
+                if layer.kind != LayerKind::Image || !doc.is_layer_effectively_visible(layer.id) {
+                    continue;
+                }
+                let (Ok(Some(buf)), Some(cel)) = (doc.cel_image_buffer(layer.id, frame), doc.cel(layer.id, frame)) else {
+                    continue;
+                };
+                if buf.raw_rgba().chunks_exact(4).all(|px| px[3] != 0) {
+                    continue;
+                }
+                let (dx, dy) = (cel.x, cel.y);
+                isolated(buf, |x, y| {
+                    report.isolated_pixel_count += 1;
+                    if report.isolated_pixels.len() < 16 {
+                        report.isolated_pixels.push(FramePixel { frame, x: x + dx, y: y + dy });
+                    }
+                });
+                edge_bumps(buf, |x, y| {
+                    report.edge_bump_count += 1;
+                    if report.edge_bumps.len() < 16 {
+                        report.edge_bumps.push(FramePixel { frame, x: x + dx, y: y + dy });
+                    }
+                });
+            }
+        }
         banding(&canvas, |x, y| {
             report.banding_count += 1;
             if report.banding.len() < 16 {

@@ -35,7 +35,7 @@ pub const TOOL_NAMES: &[&str] = &[
 ];
 
 pub const INSTRUCTIONS: &str = concat!(
-    "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk.\n",
+    "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk. Sprites survive a server restart; the undo history does not.\n",
     "Typical session: create_sprite (or import_file with a local path), then apply_ops in small batches with preview set so you see each result, read_sprite when you need layer ids or exact pixels, undo when a batch looks wrong, and export to write aseprite, png, gif, sheet, or svg files.\n",
     "Making good pixel art: choose a small palette first and draw only with its colors (palette_lock enforces this). Block in the silhouette as flat shapes with pixels_grid, check that it reads at 1x, then add shading. Use one light direction and two or three shades per material from a ramp (add_ramp), not gradients or blur. Put parts on separate layers (body, face, weapon, shadow) so they can be fixed and animated apart. Keep outlines one pixel wide and one consistent color choice. For animation, finish frame 0, copy it with add_frame copy: true, and change only what moves; compare frames in a strip or with onion.\n",
     "Before you finish: render_preview with style \"clean\", read_sprite with include [\"lint\"], and fix what they show.\n",
@@ -69,7 +69,7 @@ pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     (
         "transforms",
         &["move", "copy_to", "flip", "rotate", "scale", "clear"],
-        "act on the selection, or the whole cel when nothing is selected",
+        "act on the selection, or the whole cel when nothing is selected; with nothing selected, rotate and scale work on the drawn area and keep its center in place, so a part turns or resizes where it stands (scale with a selection keeps its top-left corner)",
     ),
     (
         "effects",
@@ -79,7 +79,7 @@ pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     (
         "palette",
         &["set_palette", "set_palette_color", "sort_palette", "add_ramp", "quantize_palette", "snap_to_palette", "set_palette_lock"],
-        "presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; add_ramp appends a blend between two colors and skips colors the palette already has; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on",
+        "presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; add_ramp appends a blend between two colors and skips colors the palette already has; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on; with the lock on, set_palette, set_palette_color, and quantize_palette also recolor the existing art",
     ),
     (
         "whole sprite",
@@ -251,7 +251,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "The result lists the palette colors by index. Pick a small palette and draw only with its colors: 16x16 to 64x64 px and 4 to 16 colors suit most game sprites.",
                 r#"Palette presets: "endesga-32" (default), "pico-8", "sweetie-16", "db16", "db32", "gameboy", "grayscale-16"."#,
                 r##"Colors everywhere are "#rgb", "#rrggbb", "#rrggbbaa", "transparent", or a palette entry {"index": n}."##,
-                r#"Gotcha: in indexed mode a transparent entry is put at index 0 when the first palette color is opaque, so every palette color shifts up by one ({"index": 1} is then the first color). Check transparent_index in the summary before using index colors, or use hex colors."#,
+                r#"Gotcha: in indexed mode a transparent entry is put at index 0 when the first palette color is opaque, so every palette color shifts up by one ({"index": 1} is then the first color). Check transparent_index in the summary before using index colors, or use hex colors. An indexed sprite holds palette entries only: any other color becomes the nearest entry, and a partly transparent pixel becomes opaque or clear."#,
                 r##"Example: {"width": 32, "height": 32, "color_mode": "rgba", "palette": "pico-8", "palette_lock": true, "background": "#1d2b53", "name": "hero"}"##,
             ]
             .join("\n"),
@@ -298,7 +298,7 @@ fn build_tool_definitions() -> Vec<Value> {
             "render_preview",
             [
                 "Renders the sprite to a PNG you can look at: one frame, a strip, or a grid of frames, scaled up with nearest neighbor. Previews are how you check your work: after edits, to compare animation frames side by side, or to look at one layer. They are not stored on disk.",
-                r#"Two styles. "inspect" (default) is for editing: a pixel grid, a checkerboard behind transparency, and rulers along the top and left whose ticks give the sprite x and y of the pixel under them, so you can read coordinates off the image. "clean" is for judging the art as a viewer sees it: no grid or rulers, a flat background, sized to about 256 px. Look at a clean preview before calling a sprite finished."#,
+                r#"Two styles. "inspect" (default) is for editing: a pixel grid, a checkerboard behind transparency, and rulers along the top and left whose ticks give the sprite x and y of the pixel under them, so you can read coordinates off the image. "clean" is for judging the art as a viewer sees it: no grid or rulers, a flat background, each frame sized to about 256 px. Look at a clean preview before calling a sprite finished."#,
                 r#"Fields: frames (an index, a list, {"from", "to"}, {"tag": "walk"}, or "all"; default frame 0), layout ("single", "strip", "grid"; default single for one frame, grid for several), scale (1 to 16; default fits the image within 512 px), style, background (a hex color behind transparent pixels in place of the checkerboard), rulers (default on in "inspect"), grid (default on at scale 4 and up in "inspect"), checkerboard, frame_labels, layers (render only these), include_hidden, onion ({"prev": n, "next": n} faint neighboring frames)."#,
                 "Returns the image, then a line with the frames shown, the image size, and a one-line sprite summary.",
                 "Gotcha: rulers add a dark margin, and frame_labels (default true in strip and grid) add a band with each frame index above every frame and 1 px separators, so the image is larger than frames x width x scale. Set both to false for exact sizes.",
@@ -332,7 +332,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "Undoes the newest step on a sprite and updates its .aseprite file: one apply_ops batch (or one import into the sprite) per call, so a batch comes back as a whole.",
                 "Use it to back out a batch that looked wrong in its preview instead of drawing over it, then send a corrected batch.",
                 "Returns the label of the step undone, the sprite summary, and the palette as it is now. With nothing left to undo it says so; that is not an error.",
-                "Redo with redo. Applying a new batch after undoing discards the steps that could have been redone.",
+                "Redo with redo. Applying a new batch after undoing discards the steps that could have been redone. The undo history lives in the running server: it holds the last 100 steps and starts empty when the server restarts (the sprites themselves are kept).",
                 r#"Example: {"sprite_id": "spr_..."}"#,
             ]
             .join("\n"),
@@ -715,10 +715,15 @@ fn handle_read_sprite(
     let mut req_obj = obj.clone();
     req_obj.remove("sprite_id");
     let req: ReadRequest = parse_input(&Value::Object(req_obj).to_string())?;
-    let (result, _reloaded) = store.read_sprite(&id, &req)?;
+    let (result, reloaded) = store.read_sprite(&id, &req)?;
     let text = serde_json::to_string_pretty(&result)
         .map_err(|e| StoreError::internal(format!("Could not serialize ReadResult: {e}")))?;
-    Ok(text_result(&[text]))
+    // The data stays one JSON text; a reload is said in a second one.
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if reloaded {
+        content.push(json!({ "type": "text", "text": RELOAD_NOTE }));
+    }
+    Ok(json!({ "content": content }))
 }
 
 fn handle_export(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {

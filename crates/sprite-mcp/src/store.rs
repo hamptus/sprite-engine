@@ -19,12 +19,12 @@ use sprite_engine::session::{
     ApplyResult, CreateSpec, ImportFormat, ImportSpec, PaletteFileFormat, PasteSpec, Session, SpriteSummary,
 };
 use sprite_engine::UndoRecord;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum undo steps kept per sprite.
 pub const HISTORY_LIMIT: usize = 100;
@@ -265,6 +265,8 @@ impl From<EngineError> for StoreError {
 pub struct LocalStore {
     config: StoreConfig,
     sprites: HashMap<String, LiveSprite>,
+    /// Sprites this process deleted, so a merge with the index on disk does not bring them back.
+    deleted: HashSet<String>,
 }
 
 impl LocalStore {
@@ -279,6 +281,7 @@ impl LocalStore {
         let mut store = Self {
             config,
             sprites: HashMap::new(),
+            deleted: HashSet::new(),
         };
         store.load_index()?;
         Ok(store)
@@ -308,16 +311,26 @@ impl LocalStore {
         self.snapshots_dir().join(format!("{sprite_id}.spst"))
     }
 
-    fn load_index(&mut self) -> Result<(), StoreError> {
+    /// The entries of the index file on disk; none when there is no file yet.
+    fn read_index_file(&self) -> Result<Vec<PersistedEntry>, StoreError> {
         let path = self.index_path();
         if !path.exists() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let text = fs::read_to_string(&path)
             .map_err(|e| StoreError::internal(format!("Could not read {}: {e}", path.display())))?;
         let index: PersistedIndex = serde_json::from_str(&text)
             .map_err(|e| StoreError::internal(format!("Could not parse {}: {e}", path.display())))?;
-        for entry in index.sprites {
+        Ok(index.sprites)
+    }
+
+    /// Learns of sprites in the index on disk that this process does not hold yet: the ones
+    /// from earlier runs, and the ones another server on the same folder created since.
+    fn load_index(&mut self) -> Result<(), StoreError> {
+        for entry in self.read_index_file()? {
+            if self.sprites.contains_key(&entry.sprite_id) || self.deleted.contains(&entry.sprite_id) {
+                continue;
+            }
             self.sprites.insert(
                 entry.sprite_id.clone(),
                 LiveSprite {
@@ -331,16 +344,54 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Writes the index. Several servers may share one folder (two agent sessions in one
+    /// project), so the file on disk is merged in under a lock: entries this process does not
+    /// know are kept, not overwritten.
     fn save_index(&self) -> Result<(), StoreError> {
         fs::create_dir_all(self.state_dir())
             .map_err(|e| StoreError::internal(format!("Could not create state dir: {e}")))?;
-        let mut entries: Vec<PersistedEntry> =
-            self.sprites.values().map(|s| s.meta.clone()).collect();
-        entries.sort_by(|a, b| a.sprite_id.cmp(&b.sprite_id));
-        let index = PersistedIndex { sprites: entries };
-        let bytes = serde_json::to_vec_pretty(&index)
-            .map_err(|e| StoreError::internal(format!("Could not serialize index: {e}")))?;
-        write_atomic(&self.index_path(), &bytes)
+        let lock = self.state_dir().join("index.lock");
+        let mut held = false;
+        for _ in 0..200 {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => {
+                    held = true;
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A lock left by a server that died is taken over after a few seconds.
+                    let age = fs::metadata(&lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| SystemTime::now().duration_since(t).ok())
+                        .unwrap_or_default();
+                    if age > Duration::from_secs(5) {
+                        let _ = fs::remove_file(&lock);
+                    } else {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                // The lock cannot be made (a read-only folder): the write below reports that.
+                Err(_) => break,
+            }
+        }
+        let result = (|| {
+            let mut entries: Vec<PersistedEntry> = self.sprites.values().map(|s| s.meta.clone()).collect();
+            for other in self.read_index_file().unwrap_or_default() {
+                if !self.sprites.contains_key(&other.sprite_id) && !self.deleted.contains(&other.sprite_id) {
+                    entries.push(other);
+                }
+            }
+            entries.sort_by(|a, b| a.sprite_id.cmp(&b.sprite_id));
+            let index = PersistedIndex { sprites: entries };
+            let bytes = serde_json::to_vec_pretty(&index)
+                .map_err(|e| StoreError::internal(format!("Could not serialize index: {e}")))?;
+            write_atomic(&self.index_path(), &bytes)
+        })();
+        if held {
+            let _ = fs::remove_file(&lock);
+        }
+        result
     }
 
     /// Creates a new sprite and writes its `.aseprite` file to `--dir`.
@@ -488,8 +539,8 @@ impl LocalStore {
                 let (entry, reloaded) = self.load_and_sync_entry(sprite_id)?;
                 let session = entry.session.as_mut().expect("loaded");
                 let (result, record) = session.apply_palette_file(&bytes, pfmt)?;
+                let fp = write_or_revert(&entry.meta.aseprite_path, session, &record)?;
                 push_history(&mut entry.history, &mut entry.cursor, "import palette".into(), record);
-                let fp = write_aseprite_file(&entry.meta.aseprite_path, session)?;
                 let snap_bytes = session.save()?;
                 update_meta_after_edit(&mut entry.meta, &result.summary, fp);
                 let ase_path = entry.meta.aseprite_path.clone();
@@ -524,6 +575,28 @@ impl LocalStore {
                     .is_some_and(|e| e.eq_ignore_ascii_case("aseprite") || e.eq_ignore_ascii_case("ase"))
         });
 
+        if is_in_place_aseprite && target_sprite_id.is_none() {
+            let _ = self.load_index();
+            let open = self.sprites.iter().find(|(_, s)| Some(&s.meta.aseprite_path) == source_path.as_ref()).map(|(id, _)| id.clone());
+            if let Some(sprite_id) = open {
+                let (summary, path, reloaded) = {
+                    let (entry, reloaded) = self.load_and_sync_entry(&sprite_id)?;
+                    (entry.session.as_ref().expect("loaded").summary(), entry.meta.aseprite_path.clone(), reloaded)
+                };
+                if reloaded {
+                    self.persist_after_reload(&sprite_id)?;
+                }
+                return Ok(ImportedSprite {
+                    sprite_id,
+                    path,
+                    summary,
+                    warnings: vec!["This file is already open as this sprite, so no second sprite was created.".into()],
+                    palette_replaced: false,
+                    reloaded_from_disk: reloaded,
+                    pasted: None,
+                });
+            }
+        }
         let (session, warnings) = Session::import(&bytes, &spec)?;
         if let Some(target) = target_sprite_id {
             return self.paste_into(target, session.document(), &as_layer.unwrap_or_default(), warnings);
@@ -592,8 +665,8 @@ impl LocalStore {
             let session = entry.session.as_mut().expect("loaded");
             let (result, record) = session.paste(source, place)?;
             let label = record.label.clone();
+            let fp = write_or_revert(&entry.meta.aseprite_path, session, &record)?;
             push_history(&mut entry.history, &mut entry.cursor, label, record);
-            let fp = write_aseprite_file(&entry.meta.aseprite_path, session)?;
             let snap_bytes = session.save()?;
             update_meta_after_edit(&mut entry.meta, &result.summary, fp);
             (result, entry.meta.aseprite_path.clone(), snap_bytes, reloaded)
@@ -643,9 +716,9 @@ impl LocalStore {
             let session = entry.session.as_mut().expect("loaded");
             let (result, record) = session.apply(ops, label)?;
             let step_label = record.label.clone();
+            let fp = write_or_revert(&entry.meta.aseprite_path, session, &record)?;
             push_history(&mut entry.history, &mut entry.cursor, step_label, record);
 
-            let fp = write_aseprite_file(&entry.meta.aseprite_path, session)?;
             let snap_bytes = session.save()?;
             update_meta_after_edit(&mut entry.meta, &result.summary, fp);
 
@@ -741,13 +814,13 @@ impl LocalStore {
                 .ok_or_else(|| StoreError::internal("Stored undo record is missing"))?;
             let session = entry.session.as_mut().expect("loaded");
             let inverse = session.revert(record)?;
+            let fp = write_or_revert(&entry.meta.aseprite_path, session, &inverse)?;
             let label = entry.history[idx].label.clone();
             entry.history[idx].undo = None;
             entry.history[idx].redo = Some(inverse);
             entry.cursor = idx;
 
             let summary = session.summary();
-            let fp = write_aseprite_file(&entry.meta.aseprite_path, session)?;
             let snap_bytes = session.save()?;
             update_meta_after_edit(&mut entry.meta, &summary, fp);
 
@@ -791,13 +864,13 @@ impl LocalStore {
                 .ok_or_else(|| StoreError::internal("Stored redo record is missing"))?;
             let session = entry.session.as_mut().expect("loaded");
             let inverse = session.revert(record)?;
+            let fp = write_or_revert(&entry.meta.aseprite_path, session, &inverse)?;
             let label = entry.history[idx].label.clone();
             entry.history[idx].redo = None;
             entry.history[idx].undo = Some(inverse);
             entry.cursor = idx + 1;
 
             let summary = session.summary();
-            let fp = write_aseprite_file(&entry.meta.aseprite_path, session)?;
             let snap_bytes = session.save()?;
             update_meta_after_edit(&mut entry.meta, &summary, fp);
 
@@ -860,7 +933,9 @@ impl LocalStore {
     }
 
     /// Lists all tracked sprites, most recently used first.
-    pub fn list_sprites(&self) -> Vec<SpriteListEntry> {
+    pub fn list_sprites(&mut self) -> Vec<SpriteListEntry> {
+        // Another server on the same folder may have created sprites since this one started.
+        let _ = self.load_index();
         let mut entries: Vec<&PersistedEntry> = self.sprites.values().map(|s| &s.meta).collect();
         entries.sort_by(|a, b| {
             b.last_used_at_ms
@@ -890,6 +965,7 @@ impl LocalStore {
                 "No sprite \"{sprite_id}\". Use list_sprites to see existing sprites."
             ))
         })?;
+        self.deleted.insert(sprite_id.to_owned());
         let snap = self.snapshot_path(sprite_id);
         let _ = fs::remove_file(snap);
         let removed_file = if entry.meta.owned_file {
@@ -946,20 +1022,37 @@ impl LocalStore {
         sprite_id: &str,
     ) -> Result<(&mut LiveSprite, bool), StoreError> {
         let snap_path = self.snapshot_path(sprite_id);
+        if !self.sprites.contains_key(sprite_id) {
+            // It may be a sprite another server on the same folder created.
+            let _ = self.load_index();
+        }
         let entry = self.sprites.get_mut(sprite_id).ok_or_else(|| {
             StoreError::sprite_not_found(format!(
                 "No sprite \"{sprite_id}\". Use list_sprites to see existing sprites."
             ))
         })?;
 
-        // Check that the `.aseprite` file still exists on disk.
+        // The `.aseprite` file may have been deleted. A file this server made is written again
+        // from the last saved state; a file the user opened in place is theirs to put back.
         let disk_fp = match file_fingerprint(&entry.meta.aseprite_path) {
             Ok(fp) => fp,
             Err(_) => {
-                return Err(StoreError::sprite_not_found(format!(
-                    "The .aseprite file for sprite \"{sprite_id}\" is missing at \"{}\".",
-                    entry.meta.aseprite_path.display()
-                )));
+                let recoverable = entry.meta.owned_file && (entry.session.is_some() || snap_path.exists());
+                if !recoverable {
+                    return Err(StoreError::sprite_not_found(format!(
+                        "The .aseprite file for sprite \"{sprite_id}\" is missing at \"{}\". Put the file back, or call delete_sprite and import or create it again.",
+                        entry.meta.aseprite_path.display()
+                    )));
+                }
+                if entry.session.is_none() {
+                    let bytes = fs::read(&snap_path).map_err(|e| {
+                        StoreError::internal(format!("Could not read sprite snapshot: {e}"))
+                    })?;
+                    entry.session = Some(Session::load(&bytes)?);
+                }
+                let fp = write_aseprite_file(&entry.meta.aseprite_path, entry.session.as_ref().expect("loaded"))?;
+                entry.meta.last_fingerprint = Some(fp);
+                fp
             }
         };
 
@@ -993,11 +1086,26 @@ impl LocalStore {
                     entry.meta.aseprite_path.display()
                 ))
             })?;
-            let (doc, _) = decode_aseprite_with_warnings(&entry.meta.name, &bytes)
-                .map_err(EngineError::from)?;
+            let (doc, _) = decode_aseprite_with_warnings(&entry.meta.name, &bytes).map_err(|e| {
+                let mut err = StoreError::from(EngineError::from(e));
+                err.message = format!(
+                    "The file {} changed on disk and can no longer be read ({}). Nothing was changed. Restore or fix the file{}.",
+                    entry.meta.aseprite_path.display(),
+                    err.message.trim_end_matches('.'),
+                    if entry.meta.owned_file {
+                        ", or delete it and the next call writes it again from the last saved state"
+                    } else {
+                        ", or call delete_sprite and import it again"
+                    }
+                );
+                err
+            })?;
             let session = entry.session.as_mut().expect("loaded");
             let record = session.apply_with("external edit", |cur| {
+                // The palette lock is not part of an Aseprite file, so it carries over.
+                let lock = cur.palette_lock;
                 *cur = doc;
+                cur.palette_lock = lock;
                 Ok(())
             })?;
             push_history(&mut entry.history, &mut entry.cursor, "external edit".into(), record);
@@ -1046,6 +1154,14 @@ fn update_meta_after_edit(
     meta.last_fingerprint = Some(fp);
 }
 
+/// Writes the sprite's file after an edit. When the file cannot be written the edit is taken
+/// back, so a failed call leaves the sprite as it was and can be sent again.
+fn write_or_revert(path: &Path, session: &mut Session, record: &UndoRecord) -> Result<FileFingerprint, StoreError> {
+    write_aseprite_file(path, session).inspect_err(|_| {
+        let _ = session.revert(record);
+    })
+}
+
 fn write_aseprite_file(path: &Path, session: &Session) -> Result<FileFingerprint, StoreError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| {
@@ -1072,7 +1188,13 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         .and_then(|s| s.to_str())
         .unwrap_or("sprite");
     let tmp = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
-    if let Err(e) = fs::write(&tmp, bytes) {
+    // Flushed to disk before the rename, so a crash cannot leave an empty file under the name.
+    let written = File::create(&tmp).and_then(|mut f| {
+        use std::io::Write;
+        f.write_all(bytes)?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
         let _ = fs::remove_file(&tmp);
         return Err(StoreError::internal(format!(
             "Could not write temporary file {}: {e}",
