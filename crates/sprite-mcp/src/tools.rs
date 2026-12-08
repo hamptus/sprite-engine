@@ -36,9 +36,12 @@ pub const TOOL_NAMES: &[&str] = &[
 
 pub const INSTRUCTIONS: &str = concat!(
     "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk. Sprites survive a server restart; the undo history does not.\n",
-    "Typical session: create_sprite (or import_file with a local path), then apply_ops in small batches with preview set so you see each result, read_sprite when you need layer ids or exact pixels, undo when a batch looks wrong, and export to write aseprite, png, gif, sheet, or svg files.\n",
-    "Making good pixel art: choose a small palette first and draw only with its colors (palette_lock enforces this). Block in the silhouette as flat shapes with pixels_grid, check that it reads at 1x, then add shading. Use one light direction and two or three shades per material from a ramp (add_ramp), not gradients or blur. Put parts on separate layers (body, face, weapon, shadow) so they can be fixed and animated apart. Keep outlines one pixel wide and one consistent color choice. For animation, finish frame 0, copy it with add_frame copy: true, and change only what moves; compare frames in a strip or with onion.\n",
-    "Before you finish: render_preview with style \"clean\", read_sprite with include [\"lint\"], and fix what they show.\n",
+    "How to draw a good sprite in two or three calls:\n",
+    "1. create_sprite with a small palette (6 to 12 base colors, one per material).\n",
+    "2. One apply_ops batch for the whole sprite: draw each part on its own layer as filled shapes in ONE flat base color per part, back to front. Silhouette first: before drawing, decide the subject's own proportions, pose and the parts that stick out, and draw those. The subject must be recognizable from its outline alone (a dragon is long and low with a big wing, neck and tail; a tree has a lumpy crown; a ship has swept wings), so use polygons and thick lines for thin or pointed parts, not just ellipses and boxes. Make the subject as large as its proportions allow, leaving a margin of at least 1 px on every side for the outline; a wide subject stays wide, do not stretch it to fill a square. Then one finish op: it shades every flat part into a rounded form (light from the top left) and outlines it, on every frame. Then details on top: eyes, glints, and a few lines of surface texture in a darker or lighter tone of the part's color (roof tiles, planks, bricks, scales, bark, fur, seams), which make it look crafted rather than smooth. Set preview: true.\n",
+    "3. Look at the preview, fix only what looks wrong in one more batch, then export.\n",
+    "Do not shade by hand or outline by hand, and do not type big areas with pixels_grid: finish does the shading and outline better. Run finish only once (running it twice shades the shading).\n",
+    "Animation: draw frame 0 flat, add_frame copy: true for each frame, change the flat shapes per frame (move, scale with frames, or redraw), and run finish once at the end; it covers every frame. Add a tag and set_frame_duration.\n",
     "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry."
 );
 
@@ -73,7 +76,7 @@ pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     ),
     (
         "effects",
-        &["outline", "brightness_contrast", "hsv", "invert", "replace_color", "convolve", "despeckle"],
+        &["outline", "brightness_contrast", "hsv", "invert", "replace_color", "convolve", "despeckle", "shade", "finish"],
         "touch opaque pixels only",
     ),
     (
@@ -403,7 +406,7 @@ fn build_tool_definitions() -> Vec<Value> {
 
 /// Calls one MCP tool and returns an MCP `CallToolResult` JSON object (`{ content, isError? }`).
 pub fn call_tool(store: &mut LocalStore, name: &str, args: Value) -> Value {
-    let result = dispatch_tool(store, name, args);
+    let result = dispatch_tool(store, name, loosen(args, ""));
     match result {
         Ok(value) => value,
         Err(err) => json!({
@@ -427,7 +430,7 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
                 format!("File: {}", created.path.display()),
                 format!("Sprite: {}", summary_line(&created.summary)),
                 palette_line(&created.summary),
-                "Next: draw with apply_ops, with preview set to see the result.".into(),
+                "Next: one apply_ops batch: filled shapes in flat base colors on layers, then finish, then small details, with preview: true.".into(),
             ]))
         }
         "import_file" => handle_import(store, obj),
@@ -1276,4 +1279,26 @@ fn op_family_lines(defs: &Map<String, Value>) -> Vec<String> {
 fn shared_forms_line(defs: &Map<String, Value>) -> String {
     let forms: Vec<String> = shared_field_forms(defs).into_iter().map(|(field, form)| format!("{field}: {form}")).collect();
     format!("Shared fields: {}.", forms.join("; "))
+}
+
+/// Arguments with common slips taken as meant: a value quoted twice (`"\"all\""`), `"true"` and
+/// `"false"` as strings, and `"row"` for the strip layout. Text the model wrote on purpose
+/// (text, names, labels, file names, grid rows) is left alone.
+fn loosen(v: Value, key: &str) -> Value {
+    const VERBATIM: &[&str] = &["text", "name", "label", "filename", "rows", "legend", "path", "data_base64", "filename_format"];
+    match v {
+        Value::String(s) if !VERBATIM.contains(&key) => {
+            let t = s.trim();
+            let t = if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') { &t[1..t.len() - 1] } else { t };
+            match t {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                "row" if key == "layout" => Value::String("strip".into()),
+                _ => Value::String(t.to_owned()),
+            }
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(|x| loosen(x, key)).collect()),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| { let y = loosen(x, &k); (k, y) }).collect()),
+        other => other,
+    }
 }

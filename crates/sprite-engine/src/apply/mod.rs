@@ -92,7 +92,20 @@ fn apply_one(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Resu
         | Op::Invert { .. }
         | Op::ReplaceColor { .. }
         | Op::Convolve { .. }
-        | Op::Despeckle { .. } => effects::apply(doc, op),
+        | Op::Despeckle { .. }
+        | Op::Shade { .. } => effects::apply(doc, op),
+        Op::Finish { layer, light, outline } => {
+            let layers: Vec<_> = match layer {
+                Some(r) => vec![crate::refs::resolve_layer(doc, r)?],
+                None => doc
+                    .layers()
+                    .iter()
+                    .filter(|l| l.kind == sprite_core::document::LayerKind::Image && l.visible && !l.locked)
+                    .map(|l| l.id)
+                    .collect(),
+            };
+            effects::finish(doc, &layers, *light, *outline)
+        }
         Op::SetPalette { .. }
         | Op::SetPaletteColor { .. }
         | Op::SortPalette { .. }

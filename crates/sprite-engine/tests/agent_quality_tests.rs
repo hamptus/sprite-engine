@@ -715,3 +715,57 @@ fn a_clean_strip_gives_each_frame_room() {
     // Four 16 px frames in a 2x2 grid at scale 16, with a number band over each.
     assert_eq!((img.width, img.height), (513, 555));
 }
+
+// ---- Shading and finishing ----
+
+#[test]
+fn shade_lights_the_top_left_and_darkens_the_far_side() {
+    let mut s = with_palette(16, 16);
+    apply(&mut s, json!([{ "op": "ellipse", "target": target(), "from": [2, 2], "to": [13, 13], "color": "#ff0000", "filled": true }, { "op": "shade", "target": target() }])).unwrap();
+    let lum = |c: Rgba| c.to_oklab()[0];
+    let base = lum(Rgba::new(255, 0, 0, 255));
+    assert!(lum(px(&s, "Layer 1", 0, 5, 5)) > base, "lit side");
+    assert!(lum(px(&s, "Layer 1", 0, 12, 10)) < base, "far side");
+    assert_eq!(lint_of(&s).off_palette_count, 0, "new tones join the palette");
+}
+
+#[test]
+fn finish_shades_and_outlines_every_frame() {
+    let mut s = with_palette(16, 16);
+    apply(
+        &mut s,
+        json!([
+            { "op": "rect", "target": target(), "from": [4, 4], "to": [11, 11], "color": "#00ff00", "filled": true },
+            { "op": "add_frame", "copy": true },
+            { "op": "finish" }
+        ]),
+    )
+    .unwrap();
+    for frame in 0..2 {
+        let outline = px(&s, "Layer 1", frame, 3, 8);
+        assert_eq!(outline.a, 255, "frame {frame} outlined");
+        assert!(outline.to_oklab()[0] < 0.35, "frame {frame} outline is dark");
+        assert_ne!(px(&s, "Layer 1", frame, 4, 4), px(&s, "Layer 1", frame, 11, 11), "frame {frame} shaded");
+    }
+}
+
+#[test]
+fn finish_says_when_art_touches_the_canvas_edge() {
+    let mut s = with_palette(16, 16);
+    let r = apply(&mut s, json!([{ "op": "rect", "target": target(), "from": [0, 4], "to": [8, 15], "color": "#00ff00", "filled": true }, { "op": "finish" }])).unwrap();
+    let note = r.report.notes.iter().find(|n| n.contains("touches the")).expect("edge note");
+    assert!(note.contains("bottom, left"), "{note}");
+    let mut s = with_palette(16, 16);
+    let r = apply(&mut s, json!([{ "op": "rect", "target": target(), "from": [4, 4], "to": [11, 11], "color": "#00ff00", "filled": true }, { "op": "finish" }])).unwrap();
+    assert!(!r.report.notes.iter().any(|n| n.contains("touches the")), "{:?}", r.report.notes);
+}
+
+#[test]
+fn common_slips_in_ops_are_taken_as_meant() {
+    let ops = sprite_engine::schema::parse_ops(
+        r#"[{"op": "add_frame"}, {"op": "set_frame_duration", "frame": "\"all\"", "duration_ms": 120}, {"op": "rect", "target": {"layer": "Layer 1"}, "from": "[0, 0]", "to": [1, 1], "color": "\"transparent\""}]"#,
+    )
+    .unwrap();
+    assert_eq!(ops.len(), 3);
+    assert!(sprite_engine::schema::parse_ops(r#"[{"op": "set_frame_duration", "frames": "most", "duration_ms": 1}]"#).is_err());
+}

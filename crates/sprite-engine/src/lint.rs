@@ -319,6 +319,8 @@ pub(crate) struct ReportHints {
     pub strays: bool,
     /// The batch held a drawing operation, so changing nothing is worth mentioning.
     pub drew: bool,
+    /// The batch ran `finish`, so art touching the canvas edge has its outline cut off there.
+    pub finished: bool,
 }
 
 /// Most frames composited to confirm stray pixels.
@@ -510,6 +512,25 @@ pub(crate) fn edit_report(before: &Document, after: &Document, lock: &crate::app
             list.join(", "),
             if strays.len() > MAX_EXAMPLES { ", ..." } else { "" },
         ));
+    }
+    if hints.finished {
+        let mut sides: BTreeSet<&str> = BTreeSet::new();
+        for frame in 0..after.frame_count().min(MAX_STRAY_FRAMES) {
+            let canvas = after.composite_frame(frame, false);
+            let (w, h) = (canvas.width() as i32, canvas.height() as i32);
+            let opaque = |x: i32, y: i32| canvas.get_pixel(x, y).a != 0;
+            if (0..h).any(|y| opaque(0, y)) { sides.insert("left"); }
+            if (0..h).any(|y| opaque(w - 1, y)) { sides.insert("right"); }
+            if (0..w).any(|x| opaque(x, 0)) { sides.insert("top"); }
+            if (0..w).any(|x| opaque(x, h - 1)) { sides.insert("bottom"); }
+        }
+        if !sides.is_empty() {
+            let list: Vec<&str> = sides.into_iter().collect();
+            report.notes.push(format!(
+                "The art touches the {} edge of the canvas, so its outline is cut off there. Unless the sprite is meant to run off the edge, undo and redraw it 1 px further in (or smaller) before finish.",
+                list.join(", ")
+            ));
+        }
     }
     if let Some((x, y, w, h)) = after.selection().and_then(|m| m.bounds()) {
         report.notes.push(format!(

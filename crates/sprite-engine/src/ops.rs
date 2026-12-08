@@ -518,6 +518,49 @@ pub enum OutlinePlace {
     Inside,
 }
 
+/// Where the light comes from, for `shade`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LightSpec {
+    /// From the upper left (the default).
+    #[default]
+    TopLeft,
+    /// From straight above.
+    Top,
+    /// From the upper right.
+    TopRight,
+    /// From the left.
+    Left,
+    /// From the right.
+    Right,
+}
+
+/// The outline `finish` draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishOutline {
+    /// Each outline pixel is a deep shade of the color it borders (the default), as in
+    /// hand-made "selective" outlines.
+    #[default]
+    Color,
+    /// The darkest palette color all around.
+    Dark,
+    /// No outline.
+    None,
+}
+
+/// What `shade` treats as one form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadeBy {
+    /// Each area of one flat color is its own form (the default): draw each part in its own
+    /// base color and every part gets its own light and shadow.
+    #[default]
+    Parts,
+    /// The layer's whole silhouette is one form.
+    Whole,
+}
+
 /// A 3x3 convolution filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1251,6 +1294,39 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<FrameSel>,
     },
+    /// Shades flat colors into rounded forms: across each form the side facing the light gets
+    /// lighter, warmer tones and the far side darker, cooler ones (two steps each way on forms 6
+    /// px or wider). Tones come from the palette when it has a close match and are added to it
+    /// otherwise. Draw each part as one flat base color, shade, then outline. Near-black pixels
+    /// (outlines) are left alone.
+    Shade {
+        /// The image cel to edit.
+        target: Target,
+        /// `"top_left"` (default), `"top"`, `"top_right"`, `"left"`, or `"right"`.
+        #[serde(default)]
+        light: LightSpec,
+        /// `"parts"` (default, each flat color area) or `"whole"` (the layer's silhouette).
+        #[serde(default)]
+        by: ShadeBy,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Finishes flat-colored art in one step, on every frame: shades each flat color area into
+    /// a rounded form (as `shade`), then outlines each layer with deep shades of the colors it
+    /// borders. Run it once, after the shapes are drawn and before small details like eyes.
+    Finish {
+        /// Layer id or name. Defaults to every visible image layer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<LayerRef>,
+        /// `"top_left"` (default), `"top"`, `"top_right"`, `"left"`, or `"right"`.
+        #[serde(default)]
+        light: LightSpec,
+        /// `"color"` (default), `"dark"`, or `"none"`.
+        #[serde(default)]
+        outline: FinishOutline,
+    },
     /// Removes stray pixels with a 3x3 median filter over opaque pixels.
     Despeckle {
         /// The image cel to edit.
@@ -1436,6 +1512,8 @@ impl Op {
             Op::ReplaceColor { .. } => "replace_color",
             Op::Convolve { .. } => "convolve",
             Op::Despeckle { .. } => "despeckle",
+            Op::Shade { .. } => "shade",
+            Op::Finish { .. } => "finish",
             Op::SetPalette { .. } => "set_palette",
             Op::SetPaletteColor { .. } => "set_palette_color",
             Op::SortPalette { .. } => "sort_palette",
@@ -1480,7 +1558,8 @@ impl Op {
             | Op::Invert { target, .. }
             | Op::ReplaceColor { target, .. }
             | Op::Convolve { target, .. }
-            | Op::Despeckle { target, .. } => Some(target),
+            | Op::Despeckle { target, .. }
+            | Op::Shade { target, .. } => Some(target),
             Op::SnapToPalette { target } => target.as_ref(),
             _ => None,
         }
@@ -1520,7 +1599,8 @@ impl Op {
             | Op::Invert { target, .. }
             | Op::ReplaceColor { target, .. }
             | Op::Convolve { target, .. }
-            | Op::Despeckle { target, .. } => aim(target),
+            | Op::Despeckle { target, .. }
+            | Op::Shade { target, .. } => aim(target),
             Op::CopyTo { target, to, .. } => {
                 aim(target);
                 to.frame = frame;
@@ -1546,7 +1626,8 @@ impl Op {
             | Op::Invert { frames, .. }
             | Op::ReplaceColor { frames, .. }
             | Op::Convolve { frames, .. }
-            | Op::Despeckle { frames, .. } => frames.as_ref(),
+            | Op::Despeckle { frames, .. }
+            | Op::Shade { frames, .. } => frames.as_ref(),
             _ => None,
         }
     }

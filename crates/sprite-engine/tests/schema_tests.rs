@@ -75,7 +75,7 @@ fn schema_has_the_documented_definitions() {
 fn every_op_variant_has_description() {
     let schema = schema_value();
     let variants = schema["definitions"]["Op"]["oneOf"].as_array().unwrap();
-    assert_eq!(variants.len(), 59);
+    assert_eq!(variants.len(), 61);
     for v in variants {
         let name = &v["properties"]["op"]["enum"][0];
         let desc = v["description"].as_str().unwrap_or_default();
@@ -362,16 +362,16 @@ fn parse_ops_explains_untagged_values_with_their_path() {
 
 #[test]
 fn parse_ops_names_the_field_of_plain_type_errors() {
-    let grid = r##"[{ "op": "pixels_grid", "target": { "layer": 1 }, "x": "5", "y": 0, "rows": ["#"], "legend": { "#": "#000000" } }]"##;
+    let grid = r##"[{ "op": "pixels_grid", "target": { "layer": 1 }, "x": "five", "y": 0, "rows": ["#"], "legend": { "#": "#000000" } }]"##;
     let err = invalid(parse_ops(grid));
     assert_eq!(err.op_index, Some(0));
     // The message says what JSON the field takes and what it got, with no Rust type names.
-    assert!(err.message.contains("x must be integer, got \"5\""), "{}", err.message);
+    assert!(err.message.contains("x must be integer, got \"five\""), "{}", err.message);
     assert!(!err.message.contains("i32"), "{}", err.message);
 
-    let err = invalid(parse_ops(r##"[{ "op": "add_frame" }, { "op": "line", "target": { "layer": 1, "frame": "0" }, "from": [0, 0], "to": [1, 1], "color": "#000000" }]"##));
+    let err = invalid(parse_ops(r##"[{ "op": "add_frame" }, { "op": "line", "target": { "layer": 1, "frame": "first" }, "from": [0, 0], "to": [1, 1], "color": "#000000" }]"##));
     assert_eq!(err.op_index, Some(1));
-    assert!(err.message.contains("target.frame must be integer, got \"0\""), "{}", err.message);
+    assert!(err.message.contains("target.frame must be integer, got \"first\""), "{}", err.message);
 
     let err = invalid(parse_ops(r#"[{ "op": "set_layer", "layer": 1, "opacity": 300 }]"#));
     assert!(err.message.contains("opacity must be integer 0..=255, got 300"), "{}", err.message);
@@ -379,7 +379,7 @@ fn parse_ops_names_the_field_of_plain_type_errors() {
     let err = invalid(parse_ops(r##"[{ "op": "polygon", "target": { "layer": 1 }, "points": [[0, 0], [1, true]], "color": "#000000" }]"##));
     assert!(err.message.contains("points[1][1] must be integer, got true"), "{}", err.message);
 
-    let err = invalid(parse_ops(r#"[{ "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": "4", "h": 4 } } }]"#));
+    let err = invalid(parse_ops(r#"[{ "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": "four", "h": 4 } } }]"#));
     assert!(err.message.contains("shape.rect.w must be integer"), "{}", err.message);
 }
 

@@ -181,7 +181,8 @@ pub fn parse_hex_color(text: &str) -> Result<Rgba, EngineError> {
             "Invalid color '{text}': use \"#rgb\", \"#rrggbb\", \"#rrggbbaa\", \"transparent\", or {{ \"index\": n }}"
         ))
     };
-    let trimmed = text.trim();
+    // A color quoted twice ("\"#ff0000\"") is taken as meant.
+    let trimmed = text.trim().trim_matches('"').trim();
     if trimmed.eq_ignore_ascii_case("transparent") {
         return Ok(Rgba::TRANSPARENT);
     }

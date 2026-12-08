@@ -1069,6 +1069,32 @@
         }
       ]
     },
+    "FinishOutline": {
+      "description": "The outline `finish` draws.",
+      "oneOf": [
+        {
+          "description": "Each outline pixel is a deep shade of the color it borders (the default), as in hand-made \"selective\" outlines.",
+          "type": "string",
+          "enum": [
+            "color"
+          ]
+        },
+        {
+          "description": "The darkest palette color all around.",
+          "type": "string",
+          "enum": [
+            "dark"
+          ]
+        },
+        {
+          "description": "No outline.",
+          "type": "string",
+          "enum": [
+            "none"
+          ]
+        }
+      ]
+    },
     "FlipAxis": {
       "description": "Mirror direction.",
       "oneOf": [
@@ -1575,6 +1601,46 @@
           "type": "boolean"
         }
       }
+    },
+    "LightSpec": {
+      "description": "Where the light comes from, for `shade`.",
+      "oneOf": [
+        {
+          "description": "From the upper left (the default).",
+          "type": "string",
+          "enum": [
+            "top_left"
+          ]
+        },
+        {
+          "description": "From straight above.",
+          "type": "string",
+          "enum": [
+            "top"
+          ]
+        },
+        {
+          "description": "From the upper right.",
+          "type": "string",
+          "enum": [
+            "top_right"
+          ]
+        },
+        {
+          "description": "From the left.",
+          "type": "string",
+          "enum": [
+            "left"
+          ]
+        },
+        {
+          "description": "From the right.",
+          "type": "string",
+          "enum": [
+            "right"
+          ]
+        }
+      ]
     },
     "LintReport": {
       "description": "Checks of the whole sprite as it renders (visible layers merged, up to 64 frames).",
@@ -3868,6 +3934,85 @@
           "additionalProperties": false
         },
         {
+          "description": "Shades flat colors into rounded forms: across each form the side facing the light gets lighter, warmer tones and the far side darker, cooler ones (two steps each way on forms 6 px or wider). Tones come from the palette when it has a close match and are added to it otherwise. Draw each part as one flat base color, shade, then outline. Near-black pixels (outlines) are left alone.",
+          "type": "object",
+          "required": [
+            "op",
+            "target"
+          ],
+          "properties": {
+            "by": {
+              "description": "`\"parts\"` (default, each flat color area) or `\"whole\"` (the layer's silhouette).",
+              "default": "parts",
+              "$ref": "#/definitions/ShadeBy"
+            },
+            "frames": {
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/FrameSel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "light": {
+              "description": "`\"top_left\"` (default), `\"top\"`, `\"top_right\"`, `\"left\"`, or `\"right\"`.",
+              "default": "top_left",
+              "$ref": "#/definitions/LightSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "shade"
+              ]
+            },
+            "target": {
+              "description": "The image cel to edit.",
+              "$ref": "#/definitions/Target"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Finishes flat-colored art in one step, on every frame: shades each flat color area into a rounded form (as `shade`), then outlines each layer with deep shades of the colors it borders. Run it once, after the shapes are drawn and before small details like eyes.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "layer": {
+              "description": "Layer id or name. Defaults to every visible image layer.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/LayerRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "light": {
+              "description": "`\"top_left\"` (default), `\"top\"`, `\"top_right\"`, `\"left\"`, or `\"right\"`.",
+              "default": "top_left",
+              "$ref": "#/definitions/LightSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "finish"
+              ]
+            },
+            "outline": {
+              "description": "`\"color\"` (default), `\"dark\"`, or `\"none\"`.",
+              "default": "color",
+              "$ref": "#/definitions/FinishOutline"
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Removes stray pixels with a 3x3 median filter over opaque pixels.",
           "type": "object",
           "required": [
@@ -5051,6 +5196,25 @@
           "minimum": 0.0
         }
       }
+    },
+    "ShadeBy": {
+      "description": "What `shade` treats as one form.",
+      "oneOf": [
+        {
+          "description": "Each area of one flat color is its own form (the default): draw each part in its own base color and every part gets its own light and shadow.",
+          "type": "string",
+          "enum": [
+            "parts"
+          ]
+        },
+        {
+          "description": "The layer's whole silhouette is one form.",
+          "type": "string",
+          "enum": [
+            "whole"
+          ]
+        }
+      ]
     },
     "ShadeDirection": {
       "description": "Direction a shading ink steps along its ramp.",

@@ -433,8 +433,51 @@ pub fn parse_ops(json: &str) -> Result<Vec<Op>, EngineError> {
     };
     list.iter()
         .enumerate()
-        .map(|(i, item)| Op::deserialize(item).map_err(|e| op_error(i, item, &e.to_string())))
+        .map(|(i, item)| {
+            Op::deserialize(item).or_else(|e| {
+                // Common slips a model makes are taken as meant; the error names the original.
+                repaired(item).and_then(|fixed| Op::deserialize(&fixed).ok()).ok_or_else(|| op_error(i, item, &e.to_string()))
+            })
+        })
         .collect()
+}
+
+/// `item` with common slips fixed, when any were found: a value quoted twice (`"\"all\""`),
+/// a list or number sent as a string (`"[0, 2]"`), and `frame` where only `frames` is taken.
+fn repaired(item: &Value) -> Option<Value> {
+    fn fix(v: &Value) -> Value {
+        match v {
+            Value::String(s) => {
+                let t = s.trim();
+                if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+                    return Value::String(t[1..t.len() - 1].to_owned());
+                }
+                if (t.starts_with('[') && t.ends_with(']')) || (!t.is_empty() && t.chars().all(|c| c.is_ascii_digit())) {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(t) {
+                        return parsed;
+                    }
+                }
+                v.clone()
+            }
+            Value::Array(a) => Value::Array(a.iter().map(fix).collect()),
+            Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), fix(v))).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut fixed = fix(item);
+    if let Some(obj) = fixed.as_object_mut() {
+        let takes_frames = obj
+            .get("op")
+            .and_then(Value::as_str)
+            .and_then(op_variant_schema)
+            .is_some_and(|s| s["properties"].get("frames").is_some() && s["properties"].get("frame").is_none());
+        if takes_frames && !obj.contains_key("frames") {
+            if let Some(f) = obj.remove("frame") {
+                obj.insert("frames".into(), f);
+            }
+        }
+    }
+    (fixed != *item).then_some(fixed)
 }
 
 fn op_error(index: usize, item: &Value, raw: &str) -> EngineError {

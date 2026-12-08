@@ -348,7 +348,7 @@ fn apply_ops_description_lists_every_op_with_its_form() {
     assert!(description("render_preview").contains("\"clean\""));
     assert!(description("read_sprite").contains("\"lint\""));
     let init = call(&mut store, 2, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }));
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("Making good pixel art"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("How to draw a good sprite"));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -597,5 +597,18 @@ fn an_unreadable_index_is_set_aside() {
     assert_ne!(created["isError"], json!(true), "{created}");
     let kept = fs::read_dir(dir.join(".sprite-engine")).unwrap().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().contains("unreadable"));
     assert!(kept);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn common_slips_in_arguments_are_taken_as_meant() {
+    let dir = temp_dir("slips");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let id = extract_sprite_id(&call_tool(&mut store, 1, "create_sprite", json!({ "width": 8, "height": 8, "name": "slip" })));
+    let drawn = call_tool(&mut store, 2, "apply_ops", json!({ "sprite_id": id, "preview": "true", "ops": [{ "op": "add_frame" }, { "op": "text", "target": { "layer": "Layer 1" }, "x": 0, "y": 0, "text": "true", "color": "#ffffff" }] }));
+    assert_ne!(drawn["isError"], json!(true), "{drawn}");
+    assert!(png_size(&drawn).0 > 0);
+    let exported = call_tool(&mut store, 3, "export", json!({ "sprite_id": id, "format": "png", "frames": "\"all\"" }));
+    assert_ne!(exported["isError"], json!(true), "{exported}");
     let _ = fs::remove_dir_all(&dir);
 }

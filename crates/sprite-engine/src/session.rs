@@ -612,6 +612,7 @@ impl Session {
             overwrites: !ops.iter().any(replaces),
             strays: !ops.iter().any(|op| matches!(op, Op::Text { .. })),
             drew: ops.iter().any(drawing),
+            finished: ops.iter().any(|op| matches!(op, Op::Finish { .. })),
         };
         let (record, mut report, palette_changed) = self.edit(&label, hints, |doc| {
             for (i, op) in ops.iter().enumerate() {
