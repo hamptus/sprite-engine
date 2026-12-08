@@ -289,6 +289,59 @@ impl CanvasBuffer {
         Ok(out)
     }
 
+    /// Scales like `scale_nearest`, but each output pixel takes the most common color of the
+    /// block of source pixels it covers, so shrinking keeps flat areas and outlines instead of
+    /// whichever pixel sampling happens to hit. A block that is more than half transparent becomes
+    /// transparent; ties go to the darkest color, which keeps outlines. Axes that grow (or blocks
+    /// of one pixel) behave like nearest neighbor.
+    pub fn scale_dominant(&self, new_width: u32, new_height: u32) -> Result<Self, SpriteError> {
+        let mut out = Self::new(new_width, new_height)?;
+        let span = |n: u32, new: u32, old: u32| -> (u32, u32) {
+            let a = ((n as u64 * old as u64) / new as u64) as u32;
+            let b = ((((n as u64 + 1) * old as u64) / new as u64) as u32).max(a + 1).min(old.max(1));
+            (a.min(old.saturating_sub(1)), b)
+        };
+        let mut counts: Vec<(Rgba, u32)> = Vec::new();
+        for ny in 0..new_height {
+            let (y0, y1) = span(ny, new_height, self.height);
+            for nx in 0..new_width {
+                let (x0, x1) = span(nx, new_width, self.width);
+                counts.clear();
+                let mut clear = 0u32;
+                let mut opaque = 0u64;
+                for sy in y0..y1 {
+                    for sx in x0..x1 {
+                        let px = self.get_pixel(sx as i32, sy as i32);
+                        if px.a < 128 {
+                            clear += 1;
+                            continue;
+                        }
+                        opaque += 1;
+                        match counts.iter_mut().find(|(c, _)| *c == px) {
+                            Some((_, n)) => *n += 1,
+                            None => counts.push((px, 1)),
+                        }
+                    }
+                }
+                // A block stays when at least half of it is drawn, so thin shapes survive.
+                if opaque == 0 || clear as u64 > opaque {
+                    continue;
+                }
+                // The most common color wins; on a tie the darkest does, which keeps outlines.
+                let best = counts.iter().map(|(_, n)| *n).max().unwrap_or(0);
+                let pick = counts
+                    .iter()
+                    .filter(|(_, n)| *n == best)
+                    .min_by_key(|(c, _)| 299 * c.r as u32 + 587 * c.g as u32 + 114 * c.b as u32)
+                    .map(|(c, _)| *c);
+                if let Some(c) = pick {
+                    out.set_pixel(nx as i32, ny as i32, c);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn scale_integer(&self, factor: u32) -> Result<Self, SpriteError> {
         let factor = factor.max(1);
         self.scale_nearest(self.width * factor, self.height * factor)

@@ -6,8 +6,8 @@
 import walkCycle from '../crates/sprite-engine/tests/examples/walk_cycle_ops.json' with { type: 'json' };
 
 export const PROTOCOL_VERSION = '2025-06-18';
-/** The strip preview requested from `render_preview`. Without frame labels the strip is exactly `frames * 32 * scale` wide. */
-export const STRIP_PREVIEW = { frames: { tag: 'walk' }, layout: 'strip', scale: 4, frame_labels: false } as const;
+/** The strip preview requested from `render_preview`. Without frame labels and rulers the strip is exactly `frames * 32 * scale` wide. */
+export const STRIP_PREVIEW = { frames: { tag: 'walk' }, layout: 'strip', scale: 4, frame_labels: false, rulers: false } as const;
 
 type FetchFn = (input: string, init?: RequestInit) => Promise<Response>;
 

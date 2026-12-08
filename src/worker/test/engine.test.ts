@@ -165,7 +165,7 @@ describe('engine', () => {
     expect(preview.width).toBeGreaterThanOrEqual(3 * 16 * 4);
     expect(preview.height).toBeGreaterThanOrEqual(16 * 4);
 
-    const single = renderPreview(session, { frames: 2, scale: 2, frame_labels: false });
+    const single = renderPreview(session, { frames: 2, scale: 2, frame_labels: false, rulers: false });
     expect(single).toMatchObject({ frames: [2], scale: 2, width: 32, height: 32 });
 
     const err = engineErrorFrom(() => renderPreview(session, { frames: { tag: 'run' } }));

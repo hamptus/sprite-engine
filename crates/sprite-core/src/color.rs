@@ -134,6 +134,39 @@ impl Rgba {
         (dr * dr + dg * dg + db * db + da * da) as u32
     }
 
+    /// This color in OKLab (`[L, a, b]`, L from 0 to 1), ignoring alpha. Distances in OKLab
+    /// match how different two colors look far better than distances in RGB.
+    pub fn to_oklab(self) -> [f32; 3] {
+        fn linear(v: u8) -> f32 {
+            static TABLE: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+            TABLE.get_or_init(|| {
+                std::array::from_fn(|i| {
+                    let c = i as f32 / 255.0;
+                    if c <= 0.04045 {
+                        c / 12.92
+                    } else {
+                        ((c + 0.055) / 1.055).powf(2.4)
+                    }
+                })
+            })[v as usize]
+        }
+        let (r, g, b) = (linear(self.r), linear(self.g), linear(self.b));
+        let l = (0.412_221_46 * r + 0.536_332_55 * g + 0.051_445_995 * b).cbrt();
+        let m = (0.211_903_5 * r + 0.680_699_5 * g + 0.107_396_96 * b).cbrt();
+        let s = (0.088_302_46 * r + 0.281_718_85 * g + 0.629_978_7 * b).cbrt();
+        [
+            0.210_454_26 * l + 0.793_617_8 * m - 0.004_072_047 * s,
+            1.977_998_5 * l - 2.428_592_2 * m + 0.450_593_7 * s,
+            0.025_904_037 * l + 0.782_771_77 * m - 0.808_675_77 * s,
+        ]
+    }
+
+    /// Squared OKLab distance to `other`, ignoring alpha. About 0.0004 is a just-visible step.
+    pub fn perceptual_distance_sq(self, other: Self) -> f32 {
+        let (a, b) = (self.to_oklab(), other.to_oklab());
+        (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)
+    }
+
     #[inline]
     pub fn max_channel_diff(self, other: Self) -> u8 {
         let dr = self.r.abs_diff(other.r);

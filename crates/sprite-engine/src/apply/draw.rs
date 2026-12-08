@@ -8,8 +8,8 @@
 use crate::{
     error::{EngineError, ErrorCode},
     ops::{
-        BrushShapeSpec, BrushSpec, DitherSpec, FillSample, GradientKindSpec, InkSpec, Op, Point, ShadeDirection,
-        SymmetrySpec, TiledSpec,
+        BrushShapeSpec, BrushSpec, DitherSpec, FillSample, FontSpec, GradientKindSpec, GridMode, InkSpec, Op, Point,
+        ShadeDirection, SymmetrySpec, TiledSpec,
     },
     refs::{resolve_color, resolve_frame, resolve_layer, ColorRef, Target},
 };
@@ -72,15 +72,23 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             y,
             rows,
             legend,
+            mode,
             brush,
             ink,
             symmetry,
             tiled,
         } => {
-            let groups = grid_points(rows, legend, *x, *y)?;
+            let (groups, blanks) = grid_points(rows, legend, *x, *y, *mode == GridMode::Replace)?;
             let base = Stroke::new(doc, target, None, *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
             // The budget covers the whole grid, not each color separately.
-            base.check_work(groups.values().map(Vec::len).sum())?;
+            base.check_work(groups.values().map(Vec::len).sum::<usize>() + blanks.len())?;
+            if !blanks.is_empty() {
+                // Replace mode: the empty cells erase, with a plain 1 px eraser.
+                let mut eraser = Stroke::new(doc, target, None, None, None, symmetry.as_ref(), *tiled)?;
+                eraser.params.ink = InkMode::Eraser;
+                let pts: Vec<(i32, i32)> = blanks.into_iter().filter(|&p| in_clip(eraser.clip, p)).collect();
+                eraser.draw(doc, &pts, selection)?;
+            }
             for (ch, pts) in groups {
                 let color = resolve_color(doc, &legend[&ch])?;
                 let mut stroke = base.clone();
@@ -215,6 +223,7 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             kind,
             dither,
             selection_only,
+            overwrite,
         } => {
             let (layer, frame) = drawable(doc, target)?;
             if *selection_only && selection.is_none() {
@@ -222,6 +231,18 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
                     ErrorCode::NoSelection,
                     "gradient has selection_only: true but nothing is selected; select an area first or set selection_only to false",
                 ));
+            }
+            if selection.is_none() && !*overwrite {
+                let existing = doc
+                    .cel_image_buffer(layer, frame)?
+                    .map_or(0, |b| b.raw_rgba().chunks_exact(4).filter(|p| p[3] != 0).count());
+                if existing > 0 {
+                    let name = doc.layer(layer).map(|l| l.name.clone()).unwrap_or_default();
+                    return Err(EngineError::invalid(format!(
+                        "gradient would replace the {existing} pixels already on layer '{name}' frame {frame}, because nothing is selected and a gradient fills the whole cel. Draw it on its own layer (add_layer with index 0 puts one at the bottom), select the area to fill first, or pass overwrite: true"
+                    ))
+                    .with_details(serde_json::json!({ "existing_pixels": existing })));
+                }
             }
             let mask = selection;
             let opts = GradientOptions {
@@ -266,8 +287,57 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             };
             stroke.draw(doc, &pts, selection)
         }
+        Op::Text {
+            target,
+            x,
+            y,
+            text,
+            color,
+            font,
+            spacing,
+        } => {
+            let stroke = Stroke::new(doc, target, Some(color), None, None, None, Some(TiledSpec::None))?;
+            let pts = text_points(text, *font, clamp([*x, *y]), spacing.unwrap_or(1))?;
+            stroke.draw(doc, &stroke.clipped(pts), selection)
+        }
         other => Err(EngineError::internal(format!("'{}' is not a drawing operation", other.name()))),
     }
+}
+
+/// Most characters in one `text` operation.
+const MAX_TEXT_CHARS: usize = 512;
+
+/// The pixels of `text` in `font`, with its top-left corner at `origin`.
+fn text_points(text: &str, font: FontSpec, origin: (i32, i32), spacing: u8) -> Result<Vec<(i32, i32)>, EngineError> {
+    check_count("text characters", text.chars().count(), MAX_TEXT_CHARS)?;
+    if spacing > 16 {
+        return Err(EngineError::invalid(format!("text spacing must be 0..=16, got {spacing}")));
+    }
+    let (cell_w, cell_h) = crate::font::cell(font);
+    let (mut col, mut row) = (0i32, 0i32);
+    let mut out = Vec::new();
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            col = 0;
+            row += 1;
+            continue;
+        }
+        let Some(glyph) = crate::font::glyph(font, ch) else {
+            let hint = match font {
+                FontSpec::Standard => "the \"5x7\" font has printable ASCII only",
+                FontSpec::Tiny => "the \"3x5\" font has letters (drawn as capitals), digits, and . , ! ? : - + ' \" / ( ) = % # * _ < >; use font \"5x7\" for the rest of ASCII",
+            };
+            return Err(EngineError::invalid(format!("text cannot draw the character '{}': {hint}", ch.escape_default())));
+        };
+        let x0 = origin.0 + col * (cell_w + i32::from(spacing));
+        let y0 = origin.1 + row * (cell_h + 1);
+        out.extend(glyph.into_iter().map(|(dx, dy)| (x0 + dx, y0 + dy)));
+        col += 1;
+    }
+    Ok(out)
 }
 
 /// Clamps a point so later arithmetic cannot overflow.
@@ -321,21 +391,35 @@ fn line_points(a: (i32, i32), b: (i32, i32)) -> Result<Vec<(i32, i32)>, EngineEr
     Ok(bresenham_line(a.0, a.1, b.0, b.1))
 }
 
+/// The points of a pixel grid: those to draw, by legend character, and the blank cells.
+type GridPoints = (BTreeMap<char, Vec<(i32, i32)>>, Vec<(i32, i32)>);
+
 /// Checks a text grid against its legend and groups the drawn pixels by character.
 fn grid_points(
     rows: &[String],
     legend: &BTreeMap<char, ColorRef>,
     x: i32,
     y: i32,
-) -> Result<BTreeMap<char, Vec<(i32, i32)>>, EngineError> {
+    keep_blanks: bool,
+) -> Result<GridPoints, EngineError> {
     check_count("grid rows", rows.len(), MAX_GRID_SIDE)?;
     let (x, y) = clamp([x, y]);
     let mut groups: BTreeMap<char, Vec<(i32, i32)>> = BTreeMap::new();
+    let mut blanks = Vec::new();
     let mut cells = 0usize;
+    // In replace mode the grid is a rectangle as wide as its longest row: short rows end in blanks.
+    let width = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
     for (row, text) in rows.iter().enumerate() {
-        check_count("grid row characters", text.chars().count(), MAX_GRID_SIDE)?;
-        for (col, ch) in text.chars().enumerate() {
+        let len = text.chars().count();
+        check_count("grid row characters", len, MAX_GRID_SIDE)?;
+        let padding = if keep_blanks { width.saturating_sub(len) } else { 0 };
+        for (col, ch) in text.chars().chain(std::iter::repeat_n('.', padding)).enumerate() {
             if ch == '.' || ch == ' ' {
+                if keep_blanks {
+                    cells += 1;
+                    check_count("grid cells in replace mode", cells, MAX_POINTS)?;
+                    blanks.push(((x + col as i32).clamp(-COORD_LIMIT, COORD_LIMIT), (y + row as i32).clamp(-COORD_LIMIT, COORD_LIMIT)));
+                }
                 continue;
             }
             if !legend.contains_key(&ch) {
@@ -353,11 +437,12 @@ fn grid_points(
             groups.entry(ch).or_default().push((px, py));
         }
     }
-    Ok(groups)
+    Ok((groups, blanks))
 }
 
 /// Checks that a target is an editable image cel and returns its layer and frame.
 pub(super) fn drawable(doc: &Document, target: &Target) -> Result<(LayerId, usize), EngineError> {
+    target.single("This target")?;
     let id = resolve_layer(doc, &target.layer)?;
     let frame = resolve_frame(doc, target.frame)?;
     let layer = doc.layer(id).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;

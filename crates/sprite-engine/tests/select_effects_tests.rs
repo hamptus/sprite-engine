@@ -610,8 +610,15 @@ fn gradient_respects_selection_without_selection_only() {
     assert_eq!(err.op_index, Some(1));
     assert!(s.document().selection().is_some(), "the failed batch kept the selection");
     apply(&mut s, json!([{ "op": "deselect" }])).unwrap();
-    apply(&mut s, json!([{ "op": "gradient", "target": t(), "from": [0, 0], "to": [5, 0], "colors": ["#000000", "#ffffff"] }]))
-        .unwrap();
+    // With no selection a gradient fills the cel, so it refuses to cover existing pixels unasked.
+    let err = apply(&mut s, json!([{ "op": "gradient", "target": t(), "from": [0, 0], "to": [5, 0], "colors": ["#000000", "#ffffff"] }]))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    apply(
+        &mut s,
+        json!([{ "op": "gradient", "target": t(), "from": [0, 0], "to": [5, 0], "colors": ["#000000", "#ffffff"], "overwrite": true }]),
+    )
+    .unwrap();
     assert_eq!(painted(&s).len(), 36, "with no selection a gradient fills the cel");
 }
 

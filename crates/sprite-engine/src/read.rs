@@ -4,7 +4,7 @@
 use crate::{
     error::{EngineError, ErrorCode},
     ops::Bounds,
-    refs::{resolve_frame, resolve_layer, Target},
+    refs::{resolve_frame, resolve_layer, CelRef},
     session::{Session, SpriteSummary},
 };
 use schemars::JsonSchema;
@@ -31,6 +31,9 @@ pub enum ReadInclude {
     Palette,
     /// Pixels of one region, as described by `pixels`.
     Pixels,
+    /// Checks of the sprite as it renders: colors outside the palette, colors that look the
+    /// same, isolated pixels, partly transparent pixels, with advice for each.
+    Lint,
     /// The undo history: step labels, the cursor, and whether undo and redo are possible. The
     /// service fills this in from the history it stores; the engine keeps no history and returns
     /// none.
@@ -42,7 +45,7 @@ pub enum ReadInclude {
 #[serde(deny_unknown_fields)]
 pub struct PixelsRequest {
     /// The layer and frame to read. With `composite: true` only the frame is used.
-    pub target: Target,
+    pub target: CelRef,
     /// Region in canvas pixels, at most 64x64 and inside the canvas. Defaults to the whole sprite
     /// when it is at most 64x64; larger sprites need a region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +60,7 @@ pub struct PixelsRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRequest {
-    /// Parts to return: `"structure"`, `"palette"`, `"pixels"`, `"history"`. Defaults to
+    /// Parts to return: `"structure"`, `"palette"`, `"pixels"`, `"lint"`, `"history"`. Defaults to
     /// `["structure"]`.
     /// Pixels are also returned whenever `pixels` is given.
     #[serde(default = "default_include")]
@@ -116,6 +119,9 @@ pub struct ReadResult {
     /// The pixel region, when pixels were asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<PixelGrid>,
+    /// Checks of the sprite, when `"lint"` was included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint: Option<crate::lint::LintReport>,
     /// The undo history, when `"history"` was included (added by the service).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<HistoryListing>,
@@ -167,6 +173,7 @@ pub(crate) fn read(session: &Session, req: &ReadRequest) -> Result<ReadResult, E
         palette: with_palette.then(|| doc.palette.colors().iter().map(|&c| hex_rgba(c)).collect()),
         transparent_index: if with_palette { transparent_index(doc) } else { None },
         pixels,
+        lint: wants(ReadInclude::Lint).then(|| crate::lint::lint(doc)),
         history: None,
     })
 }

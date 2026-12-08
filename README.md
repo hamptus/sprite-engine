@@ -66,6 +66,16 @@ claude mcp add --transport http sprite-engine https://<worker-host>/mcp --header
 
 Tools: `create_sprite`, `import_file`, `apply_ops`, `render_preview`, `read_sprite`, `undo`, `redo`, `export`, `list_sprites`, `delete_sprite`. `apply_ops` runs a batch of operations as one undo step and can return a preview in the same call. Previews come back as `image/png` content. Exports come back as download links (`resource_link` items), not inline bytes. Engine errors are tool results with `isError: true` whose text is the error JSON, so the model can read and fix them.
 
+What the tools do to help a model draw well:
+
+- `apply_ops` lists every operation with its fields, enum values, and object shapes, generated from the schema, and a wrong field is answered with the JSON it accepts.
+- Every edit reports what it changed (each cel, the pixel count, and the bounding box) and notes likely mistakes: colors outside the palette, a cel mostly overwritten, stray single pixels, a selection left active.
+- `create_sprite` returns the palette by index. `palette_lock` (or the `set_palette_lock` operation) snaps everything drawn to the nearest palette color, measured in OKLab; `snap_to_palette` recolors existing pixels.
+- Previews have two styles: `"inspect"` (pixel grid, checkerboard, and rulers labeled with sprite coordinates) and `"clean"` (flat background, no overlays, at most 4x) for judging the art.
+- `read_sprite` with `include: ["lint"]` checks the rendered sprite for off-palette colors, near-duplicate colors, isolated pixels, and partly transparent pixels.
+- `import_file` with a `sprite_id` adds a file, or another sprite (`from_sprite_id`), to an existing sprite as a new layer.
+- Drawing operations take `target.frames` to repeat on several frames, `text` draws a built-in pixel font, `pixels_grid` has a `"replace"` mode that also erases, `gradient` refuses to cover existing pixels without `overwrite: true`, and `scale_sprite` has a `"dominant"` method that shrinks without inventing colors.
+
 ## HTTP API
 
 Every route under `/v1` and `/mcp` needs the bearer token (default deny), except `GET /v1/files/:token`. `GET /api/health` is public too.
@@ -84,7 +94,7 @@ Every route under `/v1` and `/mcp` needs the bearer token (default deny), except
 | `POST /v1/sprites/import` | `{ upload_id \| data_base64, spec?: ImportSpec, sprite_id? }` | 201 `{ sprite_id, summary, warnings }` |
 | `GET /v1/files/:token` | | the file, as an attachment |
 
-Request and result types are defined in `schema/engine.schema.json`, generated from the Rust types. Inline `data_base64` imports may be at most 256 KB decoded; larger files go through `POST /v1/uploads`. To replace an existing sprite's palette from a `.gpl`, `.pal`, or `.hex` file, import with `spec.format` set to `palette_gpl`, `palette_pal`, or `palette_hex` and give its `sprite_id`. Download links are signed with HMAC-SHA256 and expire 7 days after the export.
+Request and result types are defined in `schema/engine.schema.json`, generated from the Rust types. Inline `data_base64` imports may be at most 256 KB decoded; larger files go through `POST /v1/uploads`. To replace an existing sprite's palette from a `.gpl`, `.pal`, or `.hex` file, import with `spec.format` set to `palette_gpl`, `palette_pal`, or `palette_hex` and give its `sprite_id`. Any other import with a `sprite_id` adds the file to that sprite as a new top layer placed by `as_layer` (`name`, `frame`, `x`, `y`), and `from_sprite_id` in place of a file copies another sprite in the same way. Download links are signed with HMAC-SHA256 and expire 7 days after the export.
 
 Errors are JSON `{ code, message, op_index?, details? }`. Status codes: 422 `invalid_input`, and `limit_exceeded` for a sprite or export limit (size, frames, layers, pixel data, export budget, read region); 413 `limit_exceeded` for a request too large to accept (a JSON body over 8 MB, an upload over 25 MB, or inline import data over 256 KB), with `details.what` set to `"request size"`; 411 `length_required` (an upload without `Content-Length`); 404 `sprite_not_found`, `upload_not_found`, or `not_found`; 401 `unauthorized`; 403 `forbidden` (bad or expired download link); 500 `internal` (a generic message with an `error_id`; the detail is only logged); 400 for other engine errors.
 

@@ -16,7 +16,7 @@ use crate::{
     read::{ReadRequest, ReadResult},
     refs::{ColorRef, FrameSel, LayerRef},
     render::{PreviewOptions, RenderedImage},
-    session::{ApplyResult, CreateSpec, ImportSpec, PaletteFileFormat, PaletteSpec, SpriteSummary},
+    session::{ApplyResult, CreateSpec, ImportSpec, PaletteFileFormat, PasteSpec, PaletteSpec, SpriteSummary},
 };
 use schemars::{
     gen::{SchemaGenerator, SchemaSettings},
@@ -32,6 +32,7 @@ pub const DEFINITIONS: &[&str] = &[
     "Op",
     "CreateSpec",
     "ImportSpec",
+    "PasteSpec",
     "PreviewOptions",
     "ReadRequest",
     "ExportOptions",
@@ -92,6 +93,7 @@ pub fn engine_schema() -> RootSchema {
     gen.subschema_for::<Op>();
     gen.subschema_for::<CreateSpec>();
     gen.subschema_for::<ImportSpec>();
+    gen.subschema_for::<PasteSpec>();
     gen.subschema_for::<PreviewOptions>();
     gen.subschema_for::<ReadRequest>();
     gen.subschema_for::<ExportOptions>();
@@ -283,13 +285,19 @@ fn shape_ok(schema: &Value, value: &Value, depth: usize) -> bool {
 /// Walks `value` alongside `schema`, collecting the paths of values whose JSON type or range the
 /// schema does not allow (such as a string where a number belongs). Used to name the field in
 /// plain serde errors inside operations.
-fn find_mismatches(schema: &Value, value: &Value, path: &str, depth: usize, out: &mut Vec<String>) {
+fn find_mismatches(schema: &Value, value: &Value, path: &str, depth: usize, out: &mut Vec<(String, String)>) {
     if depth > 32 || out.len() >= 8 {
         return;
     }
     if !shape_ok(schema, value, 0) {
-        if !path.is_empty() && !out.iter().any(|p| p == path) {
-            out.push(path.to_owned());
+        if !path.is_empty() && !out.iter().any(|(p, _)| p == path) {
+            let mut got = value.to_string();
+            if got.len() > 40 {
+                let cut = (0..=40).rev().find(|&i| got.is_char_boundary(i)).unwrap_or(0);
+                got.truncate(cut);
+                got.push_str("...");
+            }
+            out.push((path.to_owned(), format!("{path} must be {}, got {got}", expected_form(schema, 0))));
         }
         return;
     }
@@ -325,6 +333,74 @@ fn find_mismatches(schema: &Value, value: &Value, path: &str, depth: usize, out:
             };
             find_mismatches(sub, item, &format!("{path}[{i}]"), depth + 1, out);
         }
+    }
+}
+
+/// The JSON a schema accepts, in a few words: `"square" | "round"`, `integer 1..=64`,
+/// `{ "size": integer 1..=64, "shape"?: ... }`. Nested objects past the first level are `{...}`.
+fn expected_form(schema: &Value, depth: usize) -> String {
+    let schema = resolve_ref(schema);
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        return values.iter().map(Value::to_string).collect::<Vec<_>>().join(" | ");
+    }
+    for list in ["oneOf", "anyOf"] {
+        if let Some(alts) = schema.get(list).and_then(Value::as_array) {
+            let mut forms: Vec<String> = Vec::new();
+            for alt in alts.iter().filter(|a| a["type"] != "null") {
+                let form = expected_form(alt, depth);
+                if !forms.contains(&form) {
+                    forms.push(form);
+                }
+            }
+            let all_enums = alts.iter().all(|a| resolve_ref(a).get("enum").is_some() || a["type"] == "null");
+            return forms.join(if all_enums { " | " } else { " or " });
+        }
+    }
+    if let Some([one]) = schema.get("allOf").and_then(Value::as_array).map(Vec::as_slice) {
+        return expected_form(one, depth);
+    }
+    let kind = match schema.get("type") {
+        Some(Value::String(t)) => t.as_str(),
+        Some(Value::Array(ts)) => ts.iter().filter_map(Value::as_str).find(|t| *t != "null").unwrap_or("value"),
+        _ => "value",
+    };
+    match kind {
+        "integer" | "number" => {
+            let bound = |key: &str| schema.get(key).and_then(Value::as_f64).map(|n| format!("{n}"));
+            match (bound("minimum"), bound("maximum")) {
+                (Some(lo), Some(hi)) => format!("{kind} {lo}..={hi}"),
+                (Some(lo), None) if lo != "0" => format!("{kind} >= {lo}"),
+                _ => kind.to_owned(),
+            }
+        }
+        "string" => "a string".to_owned(),
+        "boolean" => "true or false".to_owned(),
+        "array" => match schema.get("items") {
+            Some(Value::Array(tuple)) if depth < 2 => {
+                format!("[{}]", tuple.iter().map(|t| expected_form(t, depth + 1)).collect::<Vec<_>>().join(", "))
+            }
+            Some(item) if item.is_object() && depth < 2 => {
+                let form = expected_form(item, depth + 1);
+                // A fixed-length list, such as a point.
+                match (schema.get("minItems").and_then(Value::as_u64), schema.get("maxItems").and_then(Value::as_u64)) {
+                    (Some(min), Some(max)) if min == max && (1..=4).contains(&min) => format!("[{}]", vec![form; min as usize].join(", ")),
+                    _ => format!("[{form}, ...]"),
+                }
+            }
+            _ => "[...]".to_owned(),
+        },
+        "object" => {
+            let Some(props) = schema.get("properties").and_then(Value::as_object).filter(|_| depth < 1) else {
+                return "{...}".to_owned();
+            };
+            let required: Vec<&str> = schema.get("required").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+            let fields: Vec<String> = props
+                .iter()
+                .map(|(k, v)| format!("\"{k}\"{}: {}", if required.contains(&k.as_str()) { "" } else { "?" }, expected_form(v, depth + 1)))
+                .collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        _ => "a value".to_owned(),
     }
 }
 
@@ -370,6 +446,16 @@ fn op_error(index: usize, item: &Value, raw: &str) -> EngineError {
     };
     let message = if !item.is_object() {
         format!("{label} must be an object with an \"op\" field, such as {{\"op\": \"add_frame\"}}")
+    } else if let Some(unknown) = name.filter(|n| op_variant_schema(n).is_none()) {
+        let names: Vec<&str> = cached_schema()["definitions"]["Op"]["oneOf"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["properties"]["op"]["enum"][0].as_str())
+            .collect();
+        let nearest = names.iter().map(|n| (edit_distance(unknown, n), *n)).min().filter(|(d, _)| *d <= 3 || *d * 2 <= unknown.len());
+        let hint = nearest.map(|(_, n)| format!(" Did you mean \"{n}\"?")).unwrap_or_default();
+        format!("Operation {index}: there is no operation \"{unknown}\".{hint} The operations are: {}", names.join(", "))
     } else if let Some(type_name) = untagged_type(raw) {
         let forms = accepted_forms(type_name).unwrap_or_default();
         let mut paths = Vec::new();
@@ -386,13 +472,49 @@ fn op_error(index: usize, item: &Value, raw: &str) -> EngineError {
         if let Some(schema) = name.and_then(op_variant_schema) {
             find_mismatches(schema, item, "", 0, &mut paths);
         }
-        match paths.as_slice() {
-            [] => format!("{label}: {raw}"),
-            [one] => format!("{label}: invalid value at {one}: {raw}"),
-            many => format!("{label}: invalid values at {}: {raw}", many.join(", ")),
+        if paths.is_empty() {
+            format!("{label}: {}", plain_serde(raw))
+        } else {
+            let list: Vec<&str> = paths.iter().map(|(_, m)| m.as_str()).collect();
+            format!("{label}: {}", list.join("; "))
         }
     };
     EngineError::invalid(message).at_op(index)
+}
+
+/// Edits (insert, delete, replace) that turn `a` into `b`.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let next = (prev + usize::from(ca != cb)).min(row[j] + 1).min(row[j + 1] + 1);
+            prev = row[j + 1];
+            row[j + 1] = next;
+        }
+    }
+    row[b.len()]
+}
+
+/// A serde message without Rust type names: "expected struct BrushSpec" becomes "expected an
+/// object".
+fn plain_serde(raw: &str) -> String {
+    let mut out = raw.to_owned();
+    for (kind, plain) in [("struct ", "an object"), ("enum ", "one of its allowed values"), ("variant identifier", "an operation name")] {
+        if let Some(i) = out.find(&format!("expected {kind}")) {
+            let start = i + "expected ".len();
+            let end = if kind.ends_with(' ') {
+                let name_start = start + kind.len();
+                out[name_start..].find(|c: char| !c.is_ascii_alphanumeric() && c != '_').map_or(out.len(), |n| name_start + n)
+            } else {
+                start + kind.len()
+            };
+            out.replace_range(start..end, plain);
+        }
+    }
+    out
 }
 
 /// Parses one JSON input, such as a `CreateSpec`, `ImportSpec`, `PreviewOptions`,
@@ -409,10 +531,11 @@ pub fn parse_input<T: DeserializeOwned>(json: &str) -> Result<T, EngineError> {
         let at = if path.is_empty() || path == "." { String::new() } else { format!(" at {path}") };
         match untagged_type(raw).and_then(accepted_forms) {
             Some(forms) => EngineError::invalid(format!("Invalid value{at}: {forms}")),
-            None if e.inner().is_syntax() || e.inner().is_eof() => {
+            // Untagged values report shape errors as syntax errors; text that parses is valid JSON.
+            None if (e.inner().is_syntax() || e.inner().is_eof()) && serde_json::from_str::<Value>(json).is_err() => {
                 EngineError::invalid(format!("Input is not valid JSON: {}", e.inner()))
             }
-            None => EngineError::invalid(format!("Invalid input{at}: {raw}")),
+            None => EngineError::invalid(format!("Invalid input{at}: {}", plain_serde(raw))),
         }
     })?;
     de.end().map_err(|e| EngineError::invalid(format!("Input is not valid JSON: {e}")))?;

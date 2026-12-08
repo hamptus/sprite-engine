@@ -17,7 +17,12 @@ fn session(width: u32, height: u32) -> Session {
     Session::create(&spec).unwrap()
 }
 
-fn preview(s: &Session, opts: serde_json::Value) -> Result<(RenderedImage, CanvasBuffer), sprite_engine::EngineError> {
+/// Renders a preview without rulers unless `opts` asks for them, so these tests can check exact
+/// image geometry; the rulers have their own tests.
+fn preview(s: &Session, mut opts: serde_json::Value) -> Result<(RenderedImage, CanvasBuffer), sprite_engine::EngineError> {
+    if let Some(map) = opts.as_object_mut() {
+        map.entry("rulers").or_insert(json!(false));
+    }
     let opts: PreviewOptions = serde_json::from_value(opts).expect("preview options parse");
     let img = s.render(&opts)?;
     let decoded = decode_png_canvas(&img.png).expect("png decodes");
@@ -473,7 +478,9 @@ fn render_metadata_serializes_without_png() {
     let img = s.render(&serde_json::from_value(json!({})).unwrap()).unwrap();
     let v = serde_json::to_value(&img).unwrap();
     assert!(v.get("png").is_none());
-    assert_eq!(v["width"], 64);
+    // 4 px at scale 16, plus the default 7 px left ruler.
+    assert_eq!(v["width"], 71);
+    assert_eq!(v["rulers"], true);
     assert_eq!(v["frames"], json!([0]));
 }
 
