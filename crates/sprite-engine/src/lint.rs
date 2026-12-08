@@ -105,8 +105,105 @@ pub struct LintReport {
     /// Pixels that are partly transparent. Pixel art usually has none; they come from blurs,
     /// smooth rotation, or imported images.
     pub partial_alpha_pixels: u64,
+    /// Single pixels that stick out of, or are missing from, an otherwise straight edge of the
+    /// silhouette (at most 16 listed): the usual cause of a jagged outline.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub edge_bumps: Vec<FramePixel>,
+    /// How many such bumps and notches there are.
+    #[serde(default)]
+    pub edge_bump_count: usize,
+    /// Top-left pixels of places where three or more bands of different colors line up exactly,
+    /// one under or beside the other (at most 16 listed): shading that follows an edge in
+    /// parallel stripes looks flat ("banding").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub banding: Vec<FramePixel>,
+    /// How many such stacks of bands there are.
+    #[serde(default)]
+    pub banding_count: usize,
     /// The findings in plain words, with what to do about each. Empty when nothing was found.
     pub notes: Vec<String>,
+}
+
+/// Single-pixel bumps on, and notches in, straight edges of the silhouette of `buf`. A bump is an
+/// opaque pixel alone on its row (or column) sitting on an edge at least five pixels long; a
+/// notch is the same shape cut out of the edge.
+fn edge_bumps(buf: &CanvasBuffer, mut each: impl FnMut(i32, i32)) {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let raw = buf.raw_rgba();
+    let solid = |x: i32, y: i32| x >= 0 && y >= 0 && x < w && y < h && raw[(y as usize * w as usize + x as usize) * 4 + 3] != 0;
+    for y in 0..h {
+        for x in 0..w {
+            let here = solid(x, y);
+            // (nx, ny) points out of the shape; (tx, ty) runs along the edge.
+            let found = [(0, -1), (0, 1), (-1, 0), (1, 0)].into_iter().any(|(nx, ny)| {
+                let (tx, ty) = (ny, nx);
+                let at = |along: i32, out: i32| solid(x + tx * along + nx * out, y + ty * along + ny * out);
+                if here {
+                    // A bump: clear beside and beyond it, a straight edge under it.
+                    !at(-1, 0) && !at(1, 0) && !at(0, 1) && (-2..=2).all(|a| at(a, -1))
+                } else {
+                    // A notch: the edge continues on both sides and below, clear above.
+                    (-2..=2).all(|a| a == 0 || at(a, 0)) && at(0, -1) && (-1..=1).all(|a| !at(a, 1))
+                }
+            });
+            if found {
+                each(x, y);
+            }
+        }
+    }
+}
+
+/// Places in `buf` where at least three runs of different colors, each 3 to 24 pixels long, sit
+/// exactly one under the other with the same start and end (and the same for columns).
+fn banding(buf: &CanvasBuffer, mut each: impl FnMut(i32, i32)) {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    for vertical in [false, true] {
+        let (lines, len) = if vertical { (w, h) } else { (h, w) };
+        let px = |line: i32, at: i32| if vertical { buf.get_pixel(line, at) } else { buf.get_pixel(at, line) };
+        // The run of one color on `line` that starts at `start`, as its last position and color.
+        let run = |line: i32, start: i32| -> Option<(i32, Rgba)> {
+            let color = px(line, start);
+            if color.a == 0 || (start > 0 && px(line, start - 1) == color) {
+                return None;
+            }
+            let mut end = start;
+            while end + 1 < len && px(line, end + 1) == color {
+                end += 1;
+            }
+            Some((end, color))
+        };
+        for line in 0..lines - 2 {
+            for start in 0..len {
+                let Some((end, first)) = run(line, start) else {
+                    continue;
+                };
+                if !(3..=24).contains(&(end - start + 1)) {
+                    continue;
+                }
+                // Only the top of a stack counts, so a tall stack is reported once.
+                if line > 0 && run(line - 1, start).is_some_and(|(e, c)| e == end && c != first) {
+                    continue;
+                }
+                let (mut depth, mut last) = (1, first);
+                while line + depth < lines {
+                    match run(line + depth, start) {
+                        Some((e, c)) if e == end && c != last => {
+                            depth += 1;
+                            last = c;
+                        }
+                        _ => break,
+                    }
+                }
+                if depth >= 3 {
+                    if vertical {
+                        each(line, start);
+                    } else {
+                        each(start, line);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn hex(c: [u8; 3]) -> String {
@@ -147,6 +244,59 @@ fn image_at(doc: &Document, layer: LayerId, frame: usize) -> Option<(&Arc<Canvas
         CelData::Image(a) => Some((a, (cel.x, cel.y))),
         _ => None,
     }
+}
+
+/// Notes about single operations of a batch, read off the sprite after it: text that ran past
+/// the canvas, and drawing on a cel whose offset leaves part of the canvas out of reach.
+pub(crate) fn op_notes(doc: &Document, ops: &[crate::ops::Op]) -> Vec<String> {
+    use crate::ops::{FontSpec, Op};
+    let mut notes = Vec::new();
+    let (w, h) = (i64::from(doc.width()), i64::from(doc.height()));
+    let mut offset_noted = false;
+    for op in ops {
+        if let Op::Text { x, y, text, font, spacing, .. } = op {
+            let (cell_w, cell_h) = crate::font::cell(*font);
+            let glyph_h = match font {
+                FontSpec::Standard => 7,
+                FontSpec::Tiny => 5,
+            };
+            let gap = i64::from(spacing.unwrap_or(1));
+            let lines: Vec<&str> = text.split('\n').collect();
+            let longest = lines.iter().map(|l| l.chars().filter(|c| *c != '\r').count() as i64).max().unwrap_or(0);
+            if longest == 0 {
+                continue;
+            }
+            let tw = longest * (i64::from(cell_w) + gap) - gap;
+            let th = (lines.len() as i64 - 1) * (i64::from(cell_h) + 1) + glyph_h;
+            let (x, y) = (i64::from(*x), i64::from(*y));
+            if x < 0 || y < 0 || x + tw > w || y + th > h {
+                notes.push(format!(
+                    "The text at ({x}, {y}) is {tw}x{th} px and runs past the {w}x{h} canvas, so part of it was cut off. Move it, shorten it, break the line with \\n, or use font \"3x5\"."
+                ));
+            }
+        }
+        let draws = matches!(op.name(), "pixels" | "pixels_grid" | "line" | "rect" | "ellipse" | "polygon" | "curve" | "fill" | "gradient" | "text" | "erase");
+        let (true, false, Some(target)) = (draws, offset_noted, op.target()) else {
+            continue;
+        };
+        let (Ok(layer), Ok(frame)) = (crate::refs::resolve_layer(doc, &target.layer), crate::refs::resolve_frame(doc, target.frame)) else {
+            continue;
+        };
+        let Some(l) = doc.layer(layer) else {
+            continue;
+        };
+        let Some(cel) = l.cels.get(frame) else {
+            continue;
+        };
+        if (cel.x, cel.y) != (0, 0) {
+            offset_noted = true;
+            notes.push(format!(
+                "Layer '{}' frame {frame} is offset by ({}, {}), and its image has pixels off the canvas or is shared with linked frames, so the part of the canvas it moved away from cannot be drawn on: anything drawn there was dropped. Draw that part on a new layer, or move the cel back with set_cel x: 0, y: 0.",
+                l.name, cel.x, cel.y
+            ));
+        }
+    }
+    notes
 }
 
 /// What kind of batch a report is for, which decides the notes worth making.
@@ -208,11 +358,21 @@ pub(crate) fn edit_report(before: &Document, after: &Document, lock: &crate::app
                 }
                 CelData::Image(buf) => {
                     let fresh = seen.insert(Arc::as_ptr(buf));
-                    let aligned = prior.filter(|(b, off)| b.width() == buf.width() && b.height() == buf.height() && *off == (cel.x, cel.y));
                     let (w, raw) = (buf.width() as usize, buf.raw_rgba());
-                    let was = |i: usize| aligned.map(|(b, _)| &b.raw_rgba()[i * 4..i * 4 + 4]);
+                    // The pixel the frame showed at the same canvas position before, wherever
+                    // the earlier image sat.
+                    let was = |i: usize| -> Option<[u8; 4]> {
+                        let (b, off) = prior?;
+                        let x = (i % w) as i64 + i64::from(cel.x) - i64::from(off.0);
+                        let y = (i / w) as i64 + i64::from(cel.y) - i64::from(off.1);
+                        if x < 0 || y < 0 || x >= i64::from(b.width()) || y >= i64::from(b.height()) {
+                            return Some([0; 4]);
+                        }
+                        let at = (y as usize * b.width() as usize + x as usize) * 4;
+                        b.raw_rgba()[at..at + 4].try_into().ok()
+                    };
                     let differs = |i: usize| match was(i) {
-                        Some(p) => p != &raw[i * 4..i * 4 + 4],
+                        Some(p) => (p[3] != 0 || raw[i * 4 + 3] != 0) && p[..] != raw[i * 4..i * 4 + 4],
                         None => raw[i * 4 + 3] != 0,
                     };
                     let mut n = 0u64;
@@ -376,6 +536,18 @@ pub(crate) fn lint(doc: &Document) -> LintReport {
                 report.isolated_pixels.push(FramePixel { frame, x, y });
             }
         });
+        edge_bumps(&canvas, |x, y| {
+            report.edge_bump_count += 1;
+            if report.edge_bumps.len() < 16 {
+                report.edge_bumps.push(FramePixel { frame, x, y });
+            }
+        });
+        banding(&canvas, |x, y| {
+            report.banding_count += 1;
+            if report.banding.len() < 16 {
+                report.banding.push(FramePixel { frame, x, y });
+            }
+        });
     }
     report.colors = colors.len();
     // Only RGBA sprites can leave their palette: indexed pixels are palette entries and
@@ -416,6 +588,21 @@ pub(crate) fn lint(doc: &Document) -> LintReport {
             "{} isolated pixel{} with no opaque neighbors. Erase strays, or connect them to a shape.",
             report.isolated_pixel_count,
             if report.isolated_pixel_count == 1 { "" } else { "s" }
+        ));
+    }
+    if report.edge_bump_count > 0 {
+        report.notes.push(format!(
+            "{} single-pixel bump{} or notch{} on straight edges of the silhouette (edge_bumps lists them). Unless they are details you meant, remove them so outlines read as clean lines and even steps.",
+            report.edge_bump_count,
+            if report.edge_bump_count == 1 { "" } else { "s" },
+            if report.edge_bump_count == 1 { "" } else { "es" }
+        ));
+    }
+    if report.banding_count > 0 {
+        report.notes.push(format!(
+            "{} place{} where three or more bands of color line up exactly (banding lists their top-left pixels). Shading that repeats an edge in parallel stripes looks flat; stagger where each shade starts and ends. Ignore this for stripes you meant, such as planks or flags.",
+            report.banding_count,
+            if report.banding_count == 1 { "" } else { "s" }
         ));
     }
     if report.partial_alpha_pixels > 0 {

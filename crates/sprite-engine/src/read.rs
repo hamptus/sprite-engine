@@ -27,7 +27,7 @@ pub const LEGEND_CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV
 pub enum ReadInclude {
     /// The sprite summary: size, color mode, frames, layers, tags, selection.
     Structure,
-    /// The palette as `#rrggbbaa` colors, plus the transparent index in indexed mode.
+    /// The palette as `#rrggbb` colors (`#rrggbbaa` when not opaque), plus the transparent index in indexed mode.
     Palette,
     /// Pixels of one region, as described by `pixels`.
     Pixels,
@@ -93,10 +93,10 @@ pub struct PixelGrid {
     /// Rows of legend characters, top to bottom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<String>>,
-    /// Rows of `#rrggbbaa` colors, used instead of `rows` when the region has over 62 colors.
+    /// Rows of `#rrggbb` colors (`#rrggbbaa` when not opaque), used instead of `rows` when the region has over 62 colors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hex_rows: Option<Vec<Vec<String>>>,
-    /// Character to `#rrggbbaa` color, assigned from `a-z`, `A-Z`, `0-9` in first-seen order
+    /// Character to `#rrggbb` color (`#rrggbbaa` when not opaque), assigned from `a-z`, `A-Z`, `0-9` in first-seen order
     /// (row by row, left to right).
     #[serde(default)]
     pub legend: BTreeMap<char, String>,
@@ -108,7 +108,7 @@ pub struct ReadResult {
     /// Sprite summary, when `"structure"` was included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SpriteSummary>,
-    /// Palette colors as `#rrggbbaa`, by index, when `"palette"` was included.
+    /// Palette colors as `#rrggbb` (`#rrggbbaa` when not opaque), by index, when `"palette"` was included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette: Option<Vec<String>>,
     /// In indexed mode, the palette index that means transparent (with `"palette"`). When a
@@ -142,9 +142,10 @@ pub struct HistoryListing {
     pub can_redo: bool,
 }
 
-/// `#rrggbbaa` in lower case.
+/// `#rrggbb` in lower case, or `#rrggbbaa` when the color is not opaque: the form the sprite
+/// summary, edit reports, and lint use, so colors compare as text.
 pub fn hex_rgba(c: Rgba) -> String {
-    format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)
+    c.to_hex(c.a != 255).to_lowercase()
 }
 
 /// The transparent palette index in indexed mode.

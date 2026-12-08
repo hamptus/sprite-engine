@@ -87,20 +87,32 @@ pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) 
                 return Err(EngineError::invalid(format!("steps must be 2..={MAX_PALETTE}, got {steps}")));
             }
             let first = doc.palette.len();
-            if first + steps > MAX_PALETTE {
+            let (a, b) = (resolve_color(doc, from)?, resolve_color(doc, to)?);
+            // A ramp between colors the palette already has would add them a second time.
+            let mut fresh: Vec<Rgba> = Vec::new();
+            for i in 0..steps {
+                let color = a.lerp(b, i as f32 / (steps - 1) as f32);
+                if !doc.palette.colors().contains(&color) && !fresh.contains(&color) {
+                    fresh.push(color);
+                }
+            }
+            if first + fresh.len() > MAX_PALETTE {
                 return Err(EngineError::new(
                     ErrorCode::LimitExceeded,
                     format!(
-                        "The palette has {first} colors; adding {steps} would pass the limit of {MAX_PALETTE}"
+                        "The palette has {first} colors; adding {} would pass the limit of {MAX_PALETTE}",
+                        fresh.len()
                     ),
                 )
-                .with_details(serde_json::json!({ "what": "palette colors", "limit": MAX_PALETTE, "requested": first + steps })));
+                .with_details(serde_json::json!({ "what": "palette colors", "limit": MAX_PALETTE, "requested": first + fresh.len() })));
             }
-            let (a, b) = (resolve_color(doc, from)?, resolve_color(doc, to)?);
-            for i in 0..steps {
-                doc.palette.push(a.lerp(b, i as f32 / (steps - 1) as f32));
+            let count = fresh.len();
+            for color in fresh {
+                doc.palette.push(color);
             }
-            created.push(CreatedRef::PaletteEntries { first, count: steps });
+            if count > 0 {
+                created.push(CreatedRef::PaletteEntries { first, count });
+            }
             Ok(())
         }
         Op::QuantizePalette { max_colors } => {

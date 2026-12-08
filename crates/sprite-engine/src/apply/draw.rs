@@ -14,8 +14,9 @@ use crate::{
     refs::{resolve_color, resolve_frame, resolve_layer, ColorRef, Target},
 };
 use sprite_core::{
+    canvas::CanvasBuffer,
     color::Rgba,
-    document::{Document, LayerId, LayerKind, SymmetryConfig, TiledMode},
+    document::{CelData, Document, LayerId, LayerKind, SymmetryConfig, TiledMode},
     selection::SelectionMask,
     tools::{
         apply_dabs, apply_flood_fill, apply_gradient, bresenham_line, cubic_bezier_points, ellipse_points_in,
@@ -51,6 +52,9 @@ const MAX_OUTLINE_BITMAP: u64 = 8 * 1024 * 1024;
 /// operation (the gradient included, whatever `selection_only` says).
 pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMask>) -> Result<(), EngineError> {
     let selection = selection.filter(|m| !m.is_empty());
+    if let Some(target) = op.target() {
+        settle_cel_offset(doc, target);
+    }
     match op {
         Op::Pixels {
             target,
@@ -301,6 +305,53 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             stroke.draw(doc, &stroke.clipped(pts), selection)
         }
         other => Err(EngineError::internal(format!("'{}' is not a drawing operation", other.name()))),
+    }
+}
+
+/// Folds a cel's offset into its pixels so the whole canvas can be drawn on.
+///
+/// A cel moved by `set_cel` keeps a canvas-sized image at an offset, which leaves the strip of
+/// canvas it moved away from outside the image: anything drawn there would be dropped. The
+/// offset is folded in only when that loses nothing, which is when no pixel sits off the canvas
+/// and no linked cel shares the image. Otherwise the cel is left alone and the edit report says so.
+fn settle_cel_offset(doc: &mut Document, target: &Target) {
+    let (Ok(layer), Ok(frame)) = (resolve_layer(doc, &target.layer), resolve_frame(doc, target.frame)) else {
+        return;
+    };
+    let (w, h) = (doc.width() as i32, doc.height() as i32);
+    let Some(cels) = doc.layer(layer).map(|l| &l.cels) else {
+        return;
+    };
+    let Some(cel) = cels.get(frame) else {
+        return;
+    };
+    let (dx, dy) = (cel.x, cel.y);
+    let CelData::Image(image) = &cel.data else {
+        return;
+    };
+    let shared = cels.iter().any(|c| matches!(c.data, CelData::Linked { source_frame } if source_frame == frame));
+    if (dx, dy) == (0, 0) || shared || image.width() as i32 != w || image.height() as i32 != h {
+        return;
+    }
+    let Ok(mut moved) = CanvasBuffer::new(w as u32, h as u32) else {
+        return;
+    };
+    for y in 0..h {
+        for x in 0..w {
+            let px = image.get_pixel(x, y);
+            if px.a == 0 {
+                continue;
+            }
+            let (nx, ny) = (x.saturating_add(dx), y.saturating_add(dy));
+            if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                return;
+            }
+            moved.set_pixel(nx, ny, px);
+        }
+    }
+    if let Some(cel) = doc.layer_mut(layer).and_then(|l| l.cels.get_mut(frame)) {
+        cel.data = CelData::Image(std::sync::Arc::new(moved));
+        (cel.x, cel.y) = (0, 0);
     }
 }
 

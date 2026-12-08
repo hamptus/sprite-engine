@@ -613,12 +613,13 @@ impl Session {
             strays: !ops.iter().any(|op| matches!(op, Op::Text { .. })),
             drew: ops.iter().any(drawing),
         };
-        let (record, report, palette_changed) = self.edit(&label, hints, |doc| {
+        let (record, mut report, palette_changed) = self.edit(&label, hints, |doc| {
             for (i, op) in ops.iter().enumerate() {
                 apply_op(doc, op, &mut created).map_err(|e| e.at_op(i))?;
             }
             Ok(())
         })?;
+        report.notes.extend(crate::lint::op_notes(&self.doc, ops));
         let result = ApplyResult {
             applied: ops.len(),
             summary: self.summary(),

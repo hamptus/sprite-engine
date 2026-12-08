@@ -1287,14 +1287,15 @@ pub enum Op {
         /// `"hue"`, `"luminance"`, or `"saturation"`.
         by: PaletteSortSpec,
     },
-    /// Appends `steps` colors blending from `from` to `to`, both included. The palette may hold
-    /// at most 256 colors.
+    /// Appends `steps` colors blending from `from` to `to`, both included. Colors the palette
+    /// already has are not added again, so the result's `created` says how many entries were
+    /// added and where. The palette may hold at most 256 colors.
     AddRamp {
         /// First color of the ramp.
         from: ColorRef,
         /// Last color of the ramp.
         to: ColorRef,
-        /// Number of colors to add, 2..=256.
+        /// Number of colors in the ramp, 2..=256.
         steps: u16,
     },
     /// Replaces the palette with at most `max_colors` colors picked from the sprite's pixels

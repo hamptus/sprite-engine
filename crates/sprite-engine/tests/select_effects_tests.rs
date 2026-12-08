@@ -694,8 +694,9 @@ fn copy_to_scale_and_clear() {
 fn palette_operations() {
     let mut s = session_with(json!({ "width": 4, "height": 1, "palette": ["#000000", "#ff0000", "#00ff00"] }));
     let created = apply(&mut s, json!([{ "op": "add_ramp", "from": "#000000", "to": "#ffffff", "steps": 3 }])).unwrap();
-    assert_eq!(created, vec![CreatedRef::PaletteEntries { first: 3, count: 3 }]);
-    assert_eq!(s.document().palette.get(4).unwrap(), Rgba::new(128, 128, 128, 255));
+    // Black is already in the palette, so the ramp adds only its other two colors.
+    assert_eq!(created, vec![CreatedRef::PaletteEntries { first: 3, count: 2 }]);
+    assert_eq!(s.document().palette.get(3).unwrap(), Rgba::new(128, 128, 128, 255));
     apply(&mut s, json!([{ "op": "set_palette_color", "index": 1, "color": "#0000ff" }])).unwrap();
     assert_eq!(s.document().palette.get(1).unwrap(), BLUE);
     apply(&mut s, json!([{ "op": "sort_palette", "by": "luminance" }])).unwrap();

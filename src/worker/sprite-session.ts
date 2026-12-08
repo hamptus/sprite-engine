@@ -137,6 +137,10 @@ export interface LintReport {
   isolated_pixels: { frame: number; x: number; y: number }[];
   isolated_pixel_count: number;
   partial_alpha_pixels: number;
+  edge_bumps?: { frame: number; x: number; y: number }[];
+  edge_bump_count?: number;
+  banding?: { frame: number; x: number; y: number }[];
+  banding_count?: number;
   notes: string[];
 }
 

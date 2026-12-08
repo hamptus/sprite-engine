@@ -79,7 +79,7 @@ pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     (
         "palette",
         &["set_palette", "set_palette_color", "sort_palette", "add_ramp", "quantize_palette", "snap_to_palette", "set_palette_lock"],
-        "presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on",
+        "presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; add_ramp appends a blend between two colors and skips colors the palette already has; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on",
     ),
     (
         "whole sprite",
@@ -198,7 +198,14 @@ fn build_tool_definitions() -> Vec<Value> {
                 "type": "string",
                 "description": "An existing sprite to add to: the source becomes a new top layer (or, with a palette format, replaces its palette). Omit to create a new sprite."
             },
-            "as_layer": paste_schema
+            "as_layer": paste_schema,
+            "preview": {
+                "description": "true for a default preview of the sprite after the import, or an object of render_preview options.",
+                "anyOf": [
+                    { "type": "boolean" },
+                    { "type": "object", "properties": Value::Object(preview_keys.clone()), "additionalProperties": false }
+                ]
+            }
         },
         "additionalProperties": false
     });
@@ -255,7 +262,7 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "import_file",
             [
-                r#"Brings in a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Without sprite_id it creates a new sprite; opening an existing .aseprite file by local path edits that file in place. With sprite_id it adds the file to that sprite as a new top layer (one undo step), flattened, placed by as_layer {"name", "frame", "x", "y"}. Returns the sprite_id, the file path, a summary, and warnings for data that could not be kept."#.to_owned(),
+                r#"Brings in a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Without sprite_id it creates a new sprite; opening an existing .aseprite file by local path edits that file in place. With sprite_id it adds the file to that sprite as a new top layer (one undo step), flattened, placed by as_layer {"name", "frame", "x", "y"}. Returns the sprite_id, the file path, a summary, and warnings for data that could not be kept. Pass preview (true, or render_preview options) to also get a PNG of the result."#.to_owned(),
                 format!("Give exactly one source: path (a local file path, up to 25 MB), data_base64 (the file in base64, at most {} KB decoded), or from_sprite_id to copy another sprite into sprite_id as a layer (for reusing a character, prop, or tile across sprites).", MAX_INLINE_BYTES / 1024),
                 r#"spec.filename names the sprite (folders and extension are dropped). spec.format: "auto" (default, detected from the bytes), "aseprite", "png", "gif", or {"sheet": {"frame_width", "frame_height", "padding", "spacing", "columns", "rows", "max_frames"}}."#.to_owned(),
                 "A sheet is read left to right, then top to bottom. padding is the border around the whole sheet and spacing the gap between frames, both in pixels.".to_owned(),
@@ -309,7 +316,7 @@ fn build_tool_definitions() -> Vec<Value> {
                 "Use it to find layer ids and names before editing, to check the palette and transparent_index, or to get exact pixels. To judge how the sprite looks, render_preview is better.",
                 r#"Fields: include (any of "structure", "palette", "pixels", "lint", "history"; default ["structure"]); pixels: {"target": {"layer", "frame"}, "region": {"x", "y", "w", "h"}, "composite"} where composite true reads the flattened frame instead of one layer."#,
                 r#""history" returns the undo steps: {"labels" (oldest first, at most 100), "cursor" (how many are applied; labels[cursor - 1] is what undo would undo), "can_undo", "can_redo"}."#,
-                r#""lint" checks the sprite as it renders and returns counts, examples, and advice: colors outside the palette, pairs of colors too close to tell apart, isolated single pixels, and partly transparent pixels. Run it before exporting."#,
+                r#""lint" checks the sprite as it renders and returns counts, examples, and advice: colors outside the palette, pairs of colors too close to tell apart, isolated single pixels, single-pixel bumps and notches on straight edges (jaggies), bands of color that line up exactly (banding), and partly transparent pixels. Run it before exporting."#,
                 "Regions are at most 64x64 px and default to the whole sprite when it is at most 64x64.",
                 r#"Pixels come back as text rows plus a legend mapping each character to a color, with "." for transparent: the form pixels_grid accepts, so you can edit rows and draw them back with mode "replace" (in the default mode "." does not erase)."#,
                 r#"Example: {"sprite_id": "spr_...", "include": ["structure", "palette", "pixels"], "pixels": {"target": {"layer": "Layer 1", "frame": 0}, "region": {"x": 4, "y": 4, "w": 6, "h": 5}, "composite": false}}"#,
@@ -324,7 +331,7 @@ fn build_tool_definitions() -> Vec<Value> {
             [
                 "Undoes the newest step on a sprite and updates its .aseprite file: one apply_ops batch (or one import into the sprite) per call, so a batch comes back as a whole.",
                 "Use it to back out a batch that looked wrong in its preview instead of drawing over it, then send a corrected batch.",
-                "Returns the label of the step undone and the sprite summary. With nothing left to undo it says so; that is not an error.",
+                "Returns the label of the step undone, the sprite summary, and the palette as it is now. With nothing left to undo it says so; that is not an error.",
                 "Redo with redo. Applying a new batch after undoing discards the steps that could have been redone.",
                 r#"Example: {"sprite_id": "spr_..."}"#,
             ]
@@ -337,7 +344,7 @@ fn build_tool_definitions() -> Vec<Value> {
             "redo",
             [
                 "Redoes the step most recently undone with undo, restoring that whole batch, and updates the .aseprite file.",
-                "Returns the label of the step redone and the sprite summary. With nothing to redo it says so; that is not an error.",
+                "Returns the label of the step redone, the sprite summary, and the palette as it is now. With nothing to redo it says so; that is not an error.",
                 "Redo only works until the next apply_ops: a new batch discards the undone steps.",
                 r#"Example: {"sprite_id": "spr_..."}"#,
             ]
@@ -442,6 +449,9 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
             }
             lines.push(head);
             lines.push(format!("Sprite: {}", summary_line(&out.summary)));
+            if out.changed {
+                lines.push(palette_line(&out.summary));
+            }
             Ok(text_result(&lines))
         }
         "redo" => {
@@ -459,6 +469,9 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
             }
             lines.push(head);
             lines.push(format!("Sprite: {}", summary_line(&out.summary)));
+            if out.changed {
+                lines.push(palette_line(&out.summary));
+            }
             Ok(text_result(&lines))
         }
         "export" => handle_export(store, obj),
@@ -500,12 +513,13 @@ fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>
 
 fn handle_import(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     for k in obj.keys() {
-        if !matches!(k.as_str(), "path" | "data_base64" | "from_sprite_id" | "spec" | "sprite_id" | "as_layer") {
+        if !matches!(k.as_str(), "path" | "data_base64" | "from_sprite_id" | "spec" | "sprite_id" | "as_layer" | "preview") {
             return Err(StoreError::invalid_input(format!(
-                "Unknown field \"{k}\" in import_file. The fields are path, data_base64, from_sprite_id, spec, sprite_id, as_layer."
+                "Unknown field \"{k}\" in import_file. The fields are path, data_base64, from_sprite_id, spec, sprite_id, as_layer, preview."
             )));
         }
     }
+    let preview_opts = preview_options_of(obj)?;
     let as_layer: Option<PasteSpec> = match obj.get("as_layer") {
         None | Some(Value::Null) => None,
         Some(val @ Value::Object(_)) => Some(parse_input(&val.to_string())?),
@@ -571,7 +585,32 @@ fn handle_import(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Val
     if !imported.warnings.is_empty() {
         lines.push(format!("Warnings: {}", imported.warnings.join(" ")));
     }
-    Ok(text_result(&lines))
+    let mut content = Vec::new();
+    if let Some(opts) = preview_opts {
+        // The import is done and saved, so a preview that fails is reported, not raised.
+        match store.render_preview(&imported.sprite_id, &opts) {
+            Ok((img, _, _)) => {
+                content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                lines.push(preview_line(&img));
+            }
+            Err(err) => lines.push(format!("The import was applied, but the preview failed: {}", err.to_json())),
+        }
+    }
+    content.push(json!({ "type": "text", "text": lines.join("\n") }));
+    Ok(json!({ "content": content }))
+}
+
+/// The `preview` argument of a tool: absent or false for none, true for the defaults, or an
+/// object of render_preview options.
+fn preview_options_of(obj: &Map<String, Value>) -> Result<Option<PreviewOptions>, StoreError> {
+    match obj.get("preview") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(PreviewOptions::default())),
+        Some(val @ Value::Object(_)) => Ok(Some(parse_input(&val.to_string())?)),
+        Some(_) => Err(StoreError::invalid_input(
+            "\"preview\" must be true or an object of render_preview options such as {\"scale\": 8}.",
+        )),
+    }
 }
 
 const RELOAD_NOTE: &str = "Note: reloaded external edits from the .aseprite file on disk as a new undo step.";
@@ -590,16 +629,7 @@ fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<
         .ok_or_else(|| StoreError::invalid_input("\"ops\" is required and must be an array."))?;
     let ops = parse_ops(&ops_val.to_string())?;
     let label = opt_str(obj, "label")?;
-    let preview_opts: Option<PreviewOptions> = match obj.get("preview") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
-        Some(Value::Bool(true)) => Some(PreviewOptions::default()),
-        Some(val @ Value::Object(_)) => Some(parse_input(&val.to_string())?),
-        Some(_) => {
-            return Err(StoreError::invalid_input(
-                "\"preview\" must be true or an object of render_preview options such as {\"scale\": 8}.",
-            ))
-        }
-    };
+    let preview_opts = preview_options_of(obj)?;
 
     let outcome = store.apply_ops(&id, &ops, label, preview_opts.as_ref())?;
     let mut lines = Vec::new();

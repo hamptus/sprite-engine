@@ -77,7 +77,7 @@ fn read_grid_roundtrips_through_pixels_grid() {
     assert_eq!(rows[1], ".a..b..");
     assert_eq!(rows[2], "..cc...");
     assert_eq!(rows[3], ".bacad.");
-    assert_eq!(grid.legend[&'a'], "#102030ff");
+    assert_eq!(grid.legend[&'a'], "#102030");
     assert_eq!(grid.legend[&'c'], "#ffffff80");
     assert_eq!(grid.legend.len(), 4);
 
@@ -134,8 +134,8 @@ fn read_respects_cel_offset_and_composite() {
     .pixels
     .unwrap();
     assert_eq!(comp.rows.unwrap(), vec!["a...", "..b.", "....", "...."]);
-    assert_eq!(comp.legend[&'a'], "#0000ffff");
-    assert_eq!(comp.legend[&'b'], "#ff0000ff");
+    assert_eq!(comp.legend[&'a'], "#0000ff");
+    assert_eq!(comp.legend[&'b'], "#ff0000");
 }
 
 #[test]
@@ -157,8 +157,8 @@ fn read_over_62_colors_uses_hex_rows() {
     let hex = grid.hex_rows.expect("hex rows");
     assert_eq!(hex.len(), 8);
     assert!(hex.iter().all(|r| r.len() == 8));
-    assert_eq!(hex[0][1], "#04fb40ff");
-    assert_eq!(hex[7][7], format!("#{:02x}{:02x}40ff", 63 * 4, 255 - 63 * 4));
+    assert_eq!(hex[0][1], "#04fb40");
+    assert_eq!(hex[7][7], format!("#{:02x}{:02x}40", 63 * 4, 255 - 63 * 4));
 
     // 62 colors still fit in a legend.
     let mut s = session(8, 8);
@@ -222,7 +222,7 @@ fn read_structure_and_palette_with_transparent_index() {
     let summary = out.summary.unwrap();
     assert_eq!(summary.transparent_index, Some(0));
     assert_eq!(out.transparent_index, Some(0));
-    assert_eq!(out.palette.unwrap(), vec!["#00000000", "#000000ff", "#ffffffff"]);
+    assert_eq!(out.palette.unwrap(), vec!["#00000000", "#000000", "#ffffff"]);
     assert!(out.pixels.is_none());
 
     // RGBA sprites have no transparent index; the default include is the structure.
@@ -231,7 +231,7 @@ fn read_structure_and_palette_with_transparent_index() {
     assert!(out.summary.unwrap().transparent_index.is_none());
     assert!(out.palette.is_none() && out.transparent_index.is_none());
     let as_json = serde_json::to_value(read(&s, json!({ "include": ["palette"] })).unwrap()).unwrap();
-    assert_eq!(as_json["palette"][0], "#be4a2fff");
+    assert_eq!(as_json["palette"][0], "#be4a2f");
     assert!(as_json.get("transparent_index").is_none());
 }
 
@@ -499,8 +499,8 @@ fn examples_produce_expected_output() {
     assert!(out.summary.is_some() && out.palette.is_some());
     let grid = out.pixels.unwrap();
     assert_eq!(grid.rows.unwrap(), vec![".aaaa.", "aababa", "aaaaaa", "abaaba", ".abba."]);
-    assert_eq!(grid.legend[&'a'], "#ffec27ff");
-    assert_eq!(grid.legend[&'b'], "#000000ff");
+    assert_eq!(grid.legend[&'a'], "#ffec27");
+    assert_eq!(grid.legend[&'b'], "#000000");
 
     let (s, value) = run_example("preview_tag_strip.json");
     let (img, _) = preview(&s, value["preview"].clone()).unwrap();

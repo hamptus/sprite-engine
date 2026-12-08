@@ -138,7 +138,7 @@ describe('MCP server', () => {
     expect(props('render_preview')).toEqual(['sprite_id', ...Object.keys(defs.PreviewOptions.properties)].sort());
     expect(props('read_sprite')).toEqual(['sprite_id', ...Object.keys(defs.ReadRequest.properties)].sort());
     expect(props('export')).toEqual(['sprite_id', ...Object.keys(defs.ExportOptions.properties)].sort());
-    expect(props('import_file')).toEqual(['as_layer', 'data_base64', 'from_sprite_id', 'spec', 'sprite_id', 'upload_id']);
+    expect(props('import_file')).toEqual(['as_layer', 'data_base64', 'from_sprite_id', 'preview', 'spec', 'sprite_id', 'upload_id']);
     expect(tools.export.inputSchema.required).toEqual(expect.arrayContaining(['sprite_id', 'format']));
     // Dereferenced: no `$ref` is left for clients to resolve.
     for (const tool of Object.values(tools)) expect(JSON.stringify(tool.inputSchema), tool.name).not.toContain('$ref');

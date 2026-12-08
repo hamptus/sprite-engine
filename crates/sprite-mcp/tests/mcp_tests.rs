@@ -248,7 +248,7 @@ fn import_existing_aseprite_in_place_and_detect_external_edit() {
     );
     let read_json: Value = serde_json::from_str(read["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(read_json["history"]["labels"], json!(["external edit"]));
-    assert_eq!(read_json["pixels"]["legend"]["a"], "#ff0000ff");
+    assert_eq!(read_json["pixels"]["legend"]["a"], "#ff0000");
 
     // Delete sprite must NOT delete the user's external .aseprite file
     let del = call_tool(&mut store, 5, "delete_sprite", json!({ "sprite_id": id }));
@@ -449,9 +449,21 @@ fn import_adds_a_file_or_another_sprite_as_a_layer() {
     assert!(from_file.contains("Added layer \"coin 2\""), "{from_file}");
     assert!(from_file.contains("layers: Layer 1 (id 1), coin (id 2), coin 2 (id 3)"), "{from_file}");
 
-    // Each paste is one undo step, and the file on disk follows.
+    // Each paste is one undo step, and the file on disk follows. Undo shows the palette again.
     let undone = text_of(&call_tool(&mut store, 6, "undo", json!({ "sprite_id": scene })));
     assert!(!undone.contains("coin 2"), "{undone}");
+    assert!(undone.lines().any(|l| l.starts_with("Palette: 0 #")), "{undone}");
+
+    // An import can return a preview of the result.
+    let previewed = call_tool(
+        &mut store,
+        7,
+        "import_file",
+        json!({ "from_sprite_id": prop, "sprite_id": scene, "as_layer": { "name": "coin 3", "x": 10, "y": 10 }, "preview": { "style": "clean" } }),
+    );
+    assert_eq!(png_size(&previewed), (256, 256));
+    assert!(text_of(&previewed).contains("Preview: frame 0 as a 256x256 PNG"));
+    call_tool(&mut store, 8, "undo", json!({ "sprite_id": scene }));
     let bytes = fs::read(dir.join("scene.aseprite")).unwrap();
     let (doc, _) = decode_aseprite_with_warnings("scene", &bytes).unwrap();
     assert_eq!(doc.layers().len(), 2);

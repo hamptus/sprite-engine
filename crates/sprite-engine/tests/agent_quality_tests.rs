@@ -506,3 +506,91 @@ fn dominant_downscale_keeps_a_one_pixel_outline() {
     assert_eq!(px(&s, "Layer 1", 0, 0, 2), Rgba::new(0, 0, 0, 255));
     assert_eq!(px(&s, "Layer 1", 0, 2, 2), Rgba::WHITE);
 }
+
+fn lint_of(s: &Session) -> sprite_engine::lint::LintReport {
+    s.read(&serde_json::from_value::<ReadRequest>(json!({ "include": ["lint"] })).unwrap()).unwrap().lint.unwrap()
+}
+
+#[test]
+fn add_ramp_skips_colors_the_palette_has() {
+    let mut s = with_palette(8, 8);
+    // Black and white are palette entries 0 and 3; only the middle of the ramp is new.
+    let r = apply(&mut s, json!([{ "op": "add_ramp", "from": "#000000", "to": "#ffffff", "steps": 3 }])).unwrap();
+    assert_eq!(s.summary().palette, ["#000000", "#ff0000", "#00ff00", "#ffffff", "#808080"]);
+    assert_eq!(serde_json::to_value(&r.created).unwrap(), json!([{ "kind": "palette_entries", "first": 4, "count": 1 }]));
+    // A ramp that adds nothing creates nothing.
+    let r = apply(&mut s, json!([{ "op": "add_ramp", "from": "#000000", "to": "#ffffff", "steps": 3 }])).unwrap();
+    assert!(r.created.is_empty());
+    assert_eq!(s.summary().palette_size, 5);
+}
+
+#[test]
+fn read_colors_use_the_same_text_as_the_summary() {
+    let mut s = with_palette(4, 4);
+    apply(&mut s, json!([{ "op": "pixels", "target": target(), "points": [[0, 0]], "color": "#ff0000" }, { "op": "pixels", "target": target(), "points": [[1, 0]], "color": "#00ff0080" }])).unwrap();
+    let req: ReadRequest = serde_json::from_value(json!({ "include": ["palette", "pixels"], "pixels": { "target": target() } })).unwrap();
+    let read = s.read(&req).unwrap();
+    assert_eq!(read.palette.unwrap(), PALETTE);
+    let legend: Vec<String> = read.pixels.unwrap().legend.into_values().collect();
+    assert_eq!(legend, ["#ff0000", "#00ff0080"]);
+}
+
+#[test]
+fn drawing_reaches_the_whole_canvas_of_a_moved_cel() {
+    let mut s = with_palette(8, 8);
+    apply(&mut s, json!([{ "op": "pixels", "target": target(), "points": [[1, 1]], "color": "#ff0000" }])).unwrap();
+    apply(&mut s, json!([{ "op": "set_cel", "target": target(), "x": 3, "y": 2 }])).unwrap();
+    // The cel now starts at (3, 2); (0, 0) used to be out of its reach.
+    let r = apply(&mut s, json!([{ "op": "pixels", "target": target(), "points": [[0, 0]], "color": "#00ff00" }])).unwrap();
+    assert_eq!(px(&s, "Layer 1", 0, 0, 0), Rgba::new(0, 255, 0, 255));
+    assert_eq!(px(&s, "Layer 1", 0, 4, 3), Rgba::new(255, 0, 0, 255), "the moved pixel stays where it was shown");
+    assert_eq!(r.report.changes.len(), 1);
+    assert_eq!(r.report.changes[0].pixels_changed, 1, "{:?}", r.report);
+    assert!(r.report.notes.iter().all(|n| !n.contains("offset")), "{:?}", r.report.notes);
+
+    // A cel with pixels pushed off the canvas keeps its offset, and the report says what was lost.
+    apply(&mut s, json!([{ "op": "set_cel", "target": target(), "x": 6, "y": 0 }])).unwrap();
+    let r = apply(&mut s, json!([{ "op": "pixels", "target": target(), "points": [[0, 7]], "color": "#00ff00" }])).unwrap();
+    assert!(r.report.notes.iter().any(|n| n.contains("is offset by (6, 0)")), "{:?}", r.report.notes);
+    let cel = s.document().cel(layer_id(&s, "Layer 1"), 0).unwrap();
+    assert_eq!((cel.x, cel.y), (6, 0));
+}
+
+#[test]
+fn text_past_the_canvas_is_noted() {
+    let mut s = with_palette(16, 16);
+    let r = apply(&mut s, json!([{ "op": "text", "target": target(), "x": 2, "y": 2, "text": "HELLO", "color": "#ffffff" }])).unwrap();
+    assert!(r.report.notes.iter().any(|n| n.contains("The text at (2, 2) is 29x7 px and runs past the 16x16 canvas")), "{:?}", r.report.notes);
+    let r = apply(&mut s, json!([{ "op": "text", "target": target(), "x": 0, "y": 9, "text": "HI", "color": "#ffffff" }])).unwrap();
+    assert!(r.report.notes.iter().all(|n| !n.contains("runs past")), "{:?}", r.report.notes);
+}
+
+#[test]
+fn lint_finds_edge_bumps_and_banding() {
+    let mut s = with_palette(16, 16);
+    // A block with one pixel sticking out of its top edge and one missing from its bottom edge.
+    apply(&mut s, json!([
+        { "op": "rect", "target": target(), "from": [2, 4], "to": [12, 9], "color": "#ffffff", "filled": true },
+        { "op": "pixels", "target": target(), "points": [[6, 3]], "color": "#ffffff" },
+        { "op": "erase", "target": target(), "points": [[8, 9]] }
+    ])).unwrap();
+    let lint = lint_of(&s);
+    assert_eq!(lint.edge_bump_count, 2, "{:?}", lint.edge_bumps);
+    let at: Vec<(i32, i32)> = lint.edge_bumps.iter().map(|p| (p.x, p.y)).collect();
+    assert_eq!(at, [(6, 3), (8, 9)]);
+    assert_eq!(lint.banding_count, 0);
+    assert!(lint.notes.iter().any(|n| n.contains("bumps or notches")), "{:?}", lint.notes);
+
+    // Three stripes of different colors with the same start and end.
+    let mut s = with_palette(16, 16);
+    apply(&mut s, json!([{ "op": "pixels_grid", "target": target(), "x": 2, "y": 2, "rows": ["wwwwww", "rrrrrr", "gggggg", "kkkkkkkk"], "legend": { "w": "#ffffff", "r": "#ff0000", "g": "#00ff00", "k": "#000000" } }])).unwrap();
+    let lint = lint_of(&s);
+    assert_eq!(lint.banding_count, 1, "{:?}", lint.banding);
+    assert_eq!((lint.banding[0].x, lint.banding[0].y), (2, 2));
+
+    // Staggered shading and a clean block raise neither.
+    let mut s = with_palette(16, 16);
+    apply(&mut s, json!([{ "op": "pixels_grid", "target": target(), "x": 2, "y": 2, "rows": [".wwww.", "wwrrrw", "wrrggg", "kkkkkk"], "legend": { "w": "#ffffff", "r": "#ff0000", "g": "#00ff00", "k": "#000000" } }])).unwrap();
+    let lint = lint_of(&s);
+    assert_eq!((lint.edge_bump_count, lint.banding_count), (0, 0), "{:?} {:?}", lint.edge_bumps, lint.banding);
+}

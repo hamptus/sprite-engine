@@ -31,7 +31,7 @@ export const OP_FAMILIES: readonly (readonly [family: string, ops: readonly stri
   ['selection', ['select', 'deselect', 'invert_selection', 'grow_selection', 'shrink_selection'], 'the color shape selects like a magic wand'],
   ['transforms', ['move', 'copy_to', 'flip', 'rotate', 'scale', 'clear'], 'act on the selection, or the whole cel when nothing is selected'],
   ['effects', ['outline', 'brightness_contrast', 'hsv', 'invert', 'replace_color', 'convolve', 'despeckle'], 'touch opaque pixels only'],
-  ['palette', ['set_palette', 'set_palette_color', 'sort_palette', 'add_ramp', 'quantize_palette', 'snap_to_palette', 'set_palette_lock'], 'presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on'],
+  ['palette', ['set_palette', 'set_palette_color', 'sort_palette', 'add_ramp', 'quantize_palette', 'snap_to_palette', 'set_palette_lock'], 'presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; add_ramp appends a blend between two colors and skips colors the palette already has; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on'],
   ['whole sprite', ['resize_canvas', 'scale_sprite', 'set_color_mode', 'add_slice', 'remove_slice'], 'scale_sprite method "dominant" shrinks without inventing colors; slices mark hitboxes and 9-slices'],
 ];
 
@@ -232,7 +232,7 @@ const DESCRIPTIONS: Record<ToolName, () => string> = {
     ),
   import_file: () =>
     lines(
-      'Brings in a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Without sprite_id it creates a new sprite. With sprite_id it adds the file to that sprite as a new top layer (one undo step), flattened, placed by as_layer {"name", "frame", "x", "y"}. Returns the sprite_id, a summary, and warnings for data that could not be kept.',
+      'Brings in a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Without sprite_id it creates a new sprite. With sprite_id it adds the file to that sprite as a new top layer (one undo step), flattened, placed by as_layer {"name", "frame", "x", "y"}. Returns the sprite_id, a summary, and warnings for data that could not be kept. Pass preview (true, or render_preview options) to also get a PNG of the result.',
       `Give exactly one source: data_base64 (the file in base64, at most ${service.MAX_INLINE_BYTES / 1024} KB decoded), upload_id for files up to 25 MB (POST the raw bytes, with a Content-Length header, to /v1/uploads on this server with the same bearer token; the JSON response holds upload_id), or from_sprite_id to copy another of your sprites into sprite_id as a layer (for reusing a character, prop, or tile across sprites).`,
       'spec.filename names the sprite (folders and extension are dropped). spec.format: "auto" (default, detected from the bytes), "aseprite", "png", "gif", or {"sheet": {"frame_width", "frame_height", "padding", "spacing", "columns", "rows", "max_frames"}}.',
       'A sheet is read left to right, then top to bottom. padding is the border around the whole sheet and spacing the gap between frames, both in pixels.',
@@ -268,7 +268,7 @@ const DESCRIPTIONS: Record<ToolName, () => string> = {
       'Use it to find layer ids and names before editing, to check the palette and transparent_index, or to get exact pixels. To judge how the sprite looks, render_preview is better.',
       'Fields: include (any of "structure", "palette", "pixels", "lint", "history"; default ["structure"]); pixels: {"target": {"layer", "frame"}, "region": {"x", "y", "w", "h"}, "composite"} where composite true reads the flattened frame instead of one layer.',
       '"history" returns the undo steps: {"labels" (oldest first, at most 100), "cursor" (how many are applied; labels[cursor - 1] is what undo would undo), "can_undo", "can_redo"}.',
-      '"lint" checks the sprite as it renders and returns counts, examples, and advice: colors outside the palette, pairs of colors too close to tell apart, isolated single pixels, and partly transparent pixels. Run it before exporting.',
+      '"lint" checks the sprite as it renders and returns counts, examples, and advice: colors outside the palette, pairs of colors too close to tell apart, isolated single pixels, single-pixel bumps and notches on straight edges (jaggies), bands of color that line up exactly (banding), and partly transparent pixels. Run it before exporting.',
       'Regions are at most 64x64 px and default to the whole sprite when it is at most 64x64.',
       'Pixels come back as text rows plus a legend mapping each character to a color, with "." for transparent: the form pixels_grid accepts, so you can edit rows and draw them back with mode "replace" (in the default mode "." does not erase).',
       'Example: {"sprite_id": "spr_...", "include": ["structure", "palette", "pixels"], "pixels": {"target": {"layer": "Layer 1", "frame": 0}, "region": {"x": 4, "y": 4, "w": 6, "h": 5}, "composite": false}}',
@@ -277,14 +277,14 @@ const DESCRIPTIONS: Record<ToolName, () => string> = {
     lines(
       'Undoes the newest step on a sprite: one apply_ops batch (or one palette import) per call, so a batch comes back as a whole.',
       'Use it to back out a batch that looked wrong in its preview instead of drawing over it, then send a corrected batch.',
-      'Returns the label of the step undone and the sprite summary. With nothing left to undo it says so; that is not an error.',
+      'Returns the label of the step undone, the sprite summary, and the palette as it is now. With nothing left to undo it says so; that is not an error.',
       'Redo with redo. Applying a new batch after undoing discards the steps that could have been redone.',
       'Example: {"sprite_id": "spr_..."}',
     ),
   redo: () =>
     lines(
       'Redoes the step most recently undone with undo, restoring that whole batch.',
-      'Returns the label of the step redone and the sprite summary. With nothing to redo it says so; that is not an error.',
+      'Returns the label of the step redone, the sprite summary, and the palette as it is now. With nothing to redo it says so; that is not an error.',
       'Redo only works until the next apply_ops: a new batch discards the undone steps.',
       'Example: {"sprite_id": "spr_..."}',
     ),
@@ -347,6 +347,10 @@ export function tools(): Tool[] {
         from_sprite_id: { ...SPRITE_ID_PROPERTY, description: 'Another sprite of yours to copy into sprite_id as a new layer, in place of a file.' },
         sprite_id: { ...SPRITE_ID_PROPERTY, description: 'An existing sprite to add to: the source becomes a new top layer (or, with a palette format, replaces its palette). Omit to create a new sprite.' },
         as_layer: { ...def('PasteSpec'), description: 'With sprite_id: the new layer\'s name, the frame the source\'s first frame lands on, and the canvas x and y of its top-left corner. All optional.' },
+        preview: {
+          description: 'true for a default preview of the sprite after the import, or an object of render_preview options.',
+          anyOf: [{ type: 'boolean' }, { type: 'object', properties: Object.fromEntries(Object.keys(preview.properties as object).map((key) => [key, {}])), additionalProperties: false }],
+        },
       },
       additionalProperties: false,
     },
@@ -437,7 +441,8 @@ const TOOLS: Record<ToolName, Handler> = {
   },
 
   async import_file(args, { env, keyId }) {
-    const result = await service.importSprite(env, keyId, args);
+    const { preview, ...input } = args;
+    const result = await service.importSprite(env, keyId, input);
     const layer = result.pasted?.created.find((c) => c.kind === 'layer');
     const head = result.palette_replaced
       ? `Replaced the palette of sprite ${result.sprite_id} (one undo step).`
@@ -445,7 +450,20 @@ const TOOLS: Record<ToolName, Handler> = {
         ? `Added layer "${layer?.name ?? ''}" (id ${layer?.id ?? '?'}) to sprite ${result.sprite_id} (one undo step).`
         : `Imported as sprite ${result.sprite_id}.`;
     const warnings = result.warnings.length > 0 ? `Warnings: ${result.warnings.join(' ')}` : undefined;
-    return text(head, `Sprite: ${summaryLine(result.summary)}`, ...(result.pasted ? reportLines(result.pasted.report) : []), result.pasted && !result.pasted.palette_changed ? undefined : paletteLine(result.summary), warnings);
+    const lines = [head, `Sprite: ${summaryLine(result.summary)}`, ...(result.pasted ? reportLines(result.pasted.report) : []), result.pasted && !result.pasted.palette_changed ? undefined : paletteLine(result.summary), warnings];
+    const content: CallToolResult['content'] = [];
+    if (preview !== undefined && preview !== null && preview !== false) {
+      // The import is done and saved, so a preview that fails is reported, not raised.
+      try {
+        const image = await service.preview(env, keyId, result.sprite_id, preview === true ? {} : preview);
+        content.push({ type: 'image', data: bytesToBase64(image.png), mimeType: 'image/png' });
+        lines.push(previewLine(image));
+      } catch (e) {
+        lines.push(`The import was applied, but the preview failed: ${JSON.stringify(publicError(e, 'mcp:import_file').toJSON())}`);
+      }
+    }
+    content.push({ type: 'text', text: lines.filter((l) => l !== undefined).join('\n') });
+    return { content };
   },
 
   async apply_ops(args, { env, keyId }) {
@@ -493,13 +511,13 @@ const TOOLS: Record<ToolName, Handler> = {
   async undo(args, { env, keyId }) {
     const outcome = await service.undo(env, keyId, spriteIdOf(args.sprite_id));
     const head = outcome.undone ? `Undid "${outcome.label ?? ''}".` : 'Nothing to undo.';
-    return text(head, `Sprite: ${summaryLine(outcome.summary)}`);
+    return text(head, `Sprite: ${summaryLine(outcome.summary)}`, outcome.undone ? paletteLine(outcome.summary) : undefined);
   },
 
   async redo(args, { env, keyId }) {
     const outcome = await service.redo(env, keyId, spriteIdOf(args.sprite_id));
     const head = outcome.undone ? `Redid "${outcome.label ?? ''}".` : 'Nothing to redo.';
-    return text(head, `Sprite: ${summaryLine(outcome.summary)}`);
+    return text(head, `Sprite: ${summaryLine(outcome.summary)}`, outcome.undone ? paletteLine(outcome.summary) : undefined);
   },
 
   async export(args, { env, keyId, origin }) {
