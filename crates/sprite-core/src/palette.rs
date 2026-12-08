@@ -278,20 +278,27 @@ impl Palette {
         }
     }
 
+    /// The index of the palette color that looks nearest to `target`: OKLab distance for color,
+    /// with alpha compared separately so an opaque target never matches a transparent entry
+    /// while an opaque one exists. An exact match wins outright.
     pub fn nearest_color_index(&self, target: Rgba, skip_index: Option<usize>) -> usize {
+        let want = target.to_oklab();
         let mut best_idx = 0;
-        let mut best_dist = u32::MAX;
+        let mut best_dist = f32::MAX;
         for (idx, c) in self.colors.iter().copied().enumerate() {
             if Some(idx) == skip_index {
                 continue;
             }
-            let dist = target.distance_sq(c);
+            if c == target {
+                return idx;
+            }
+            let lab = c.to_oklab();
+            let da = (target.a as f32 - c.a as f32) / 255.0;
+            // Alpha is weighted so a full alpha difference outweighs any color difference.
+            let dist = (want[0] - lab[0]).powi(2) + (want[1] - lab[1]).powi(2) + (want[2] - lab[2]).powi(2) + da * da * 4.0;
             if dist < best_dist {
                 best_dist = dist;
                 best_idx = idx;
-                if dist == 0 {
-                    break;
-                }
             }
         }
         best_idx

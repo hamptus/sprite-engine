@@ -4,7 +4,7 @@
 use crate::{
     error::{EngineError, ErrorCode},
     ops::{Bounds, Op, Point, SelectModeSpec, SelectShape},
-    refs::{resolve_frame, resolve_layer, Target},
+    refs::{resolve_frame, resolve_layer, CelRef},
 };
 use sprite_core::{
     canvas::CanvasBuffer,
@@ -112,7 +112,7 @@ fn current(doc: &Document, op: &str) -> Result<SelectionMask, EngineError> {
 }
 
 /// The magic wand: pixels of the target cel (in canvas space) matching the color at `at`.
-fn color_mask(doc: &Document, target: &Target, at: Point, tolerance: u8, contiguous: bool) -> Result<SelectionMask, EngineError> {
+fn color_mask(doc: &Document, target: &CelRef, at: Point, tolerance: u8, contiguous: bool) -> Result<SelectionMask, EngineError> {
     let layer = resolve_layer(doc, &target.layer)?;
     let frame = resolve_frame(doc, target.frame)?;
     let l = doc.layer(layer).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;

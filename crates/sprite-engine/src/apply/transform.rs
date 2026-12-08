@@ -77,7 +77,7 @@ pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
         }
         Op::CopyTo { target, to, dx, dy } => {
             let (src_layer, src_frame) = readable(doc, target)?;
-            let (dst_layer, dst_frame) = drawable(doc, to)?;
+            let (dst_layer, dst_frame) = drawable(doc, &to.target())?;
             let selection = doc.selection();
             let Some(mut block) = lift(doc, src_layer, src_frame, selection.as_deref())? else {
                 return Ok(());

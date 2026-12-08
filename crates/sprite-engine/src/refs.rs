@@ -36,7 +36,8 @@ pub enum ColorRef {
 
 /// One cel: a layer and a frame. Drawing, effect, and transform operations need an image layer
 /// that is visible and unlocked (its groups too); a hidden or locked layer fails with
-/// `invalid_input` until `set_layer` shows or unlocks it.
+/// `invalid_input` until `set_layer` shows or unlocks it. In an operation's main `target`,
+/// `frames` repeats the operation on several frames of the layer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Target {
@@ -45,6 +46,44 @@ pub struct Target {
     /// Frame index, starting at 0. Defaults to 0.
     #[serde(default)]
     pub frame: usize,
+    /// Repeat the operation on each of these frames instead of `frame`: an index, a list,
+    /// `{ "from", "to" }`, `{ "tag" }`, or `"all"`. Only in an operation's main `target`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<FrameSel>,
+}
+
+/// One cel: a layer and a frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CelRef {
+    /// Layer id or exact name.
+    pub layer: LayerRef,
+    /// Frame index, starting at 0. Defaults to 0.
+    #[serde(default)]
+    pub frame: usize,
+}
+
+impl CelRef {
+    /// This cel as an operation target.
+    pub fn target(&self) -> Target {
+        Target {
+            layer: self.layer.clone(),
+            frame: self.frame,
+            frames: None,
+        }
+    }
+}
+
+impl Target {
+    /// Fails when `frames` is set on a target that names exactly one cel (`what` says which).
+    pub fn single(&self, what: &str) -> Result<(), EngineError> {
+        if self.frames.is_some() {
+            return Err(EngineError::invalid(format!(
+                "{what} names one cel, so it takes `frame`, not `frames`"
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// A set of frames: one index, a list of indexes, an inclusive range `{ "from", "to" }`, the

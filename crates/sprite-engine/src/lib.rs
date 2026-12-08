@@ -7,6 +7,8 @@
 pub mod apply;
 pub mod error;
 pub mod export;
+mod font;
+pub mod lint;
 pub mod ops;
 pub mod read;
 pub mod record;

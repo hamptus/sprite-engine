@@ -32,6 +32,39 @@ async function createSprite(c = client(), spec: object = { width: 8, height: 8 }
   return /spr_[A-Za-z0-9_-]{22}/.exec(text)![0];
 }
 
+/** The text between the parentheses of `name(...)` in a description, matching nested brackets. */
+function signatureArgs(description: string, name: string): string {
+  const start = new RegExp(`[ ,]${name}\\(`).exec(description)!;
+  let depth = 0;
+  const from = start.index + start[0].length;
+  for (let i = from; i < description.length; i++) {
+    const ch = description[i];
+    if ('([{'.includes(ch)) depth++;
+    else if (')]}'.includes(ch)) {
+      if (depth === 0) return description.slice(from, i);
+      depth--;
+    }
+  }
+  throw new Error(`unclosed signature for ${name}`);
+}
+
+/** Splits signature arguments on the commas that are not inside brackets. */
+function topLevelArgs(args: string): string[] {
+  const out: string[] = [];
+  let depth = 0;
+  let current = '';
+  for (const ch of args) {
+    if ('([{'.includes(ch)) depth++;
+    if (')]}'.includes(ch)) depth--;
+    if (ch === ',' && depth === 0) {
+      out.push(current.trim());
+      current = '';
+    } else current += ch;
+  }
+  if (current.trim() !== '') out.push(current.trim());
+  return out;
+}
+
 function errorOf(result: ToolResult): { code: string; message: string; op_index?: number; details?: any } {
   expect(result.isError).toBe(true);
   return JSON.parse(result.content[0].text!);
@@ -79,17 +112,21 @@ describe('MCP server', () => {
     const variants = engineSchema.definitions.Op.oneOf as unknown as { required?: string[]; properties: Record<string, { enum?: string[] }> }[];
     for (const variant of variants) {
       const name = variant.properties.op.enum![0];
-      const match = new RegExp(`\\b${name}\\(([^)]*)\\)`).exec(apply.description);
-      expect(match, name).not.toBeNull();
-      // A field may carry a shape after a colon, as in `rect?: {x,y,w,h} | {from,to}`; compare names only.
-      const fields = match![1] === '' ? [] : match![1].split(', ').map((f) => f.split(':')[0]);
+      expect(apply.description, name).toMatch(new RegExp(`[ ,]${name}\\(`));
+      // A field may carry its JSON form after a colon, as in `rect?: {x, y, w, h} | {from, to}`; compare names only.
+      const fields = topLevelArgs(signatureArgs(apply.description, name)).map((f) => f.split(':')[0]);
       const required = (variant.required ?? []).filter((f) => f !== 'op');
       const optional = Object.keys(variant.properties).filter((f) => f !== 'op' && !required.includes(f));
       expect([...fields].sort(), name).toEqual([...required, ...optional.map((f) => `${f}?`)].sort());
     }
-    expect(apply.description).toContain('add_tag(name, from, to, color?, direction?, repeat?)');
-    expect(apply.description).toContain('pixels_grid(target, x, y, rows, legend, brush?, ink?, symmetry?, tiled?)');
-    expect(apply.description).toContain('erase(target, points?, rect?: {x,y,w,h} | {from,to}, brush?, symmetry?, tiled?)');
+    // Enum values and object shapes come from the schema, so a model need not guess them.
+    expect(apply.description).toContain('add_tag(name, from, to, color?, direction?: "forward"|"reverse"|"ping_pong"|"ping_pong_reverse", repeat?)');
+    expect(apply.description).toContain('line(target, from, to, color, brush?, ink?, symmetry?, tiled?)');
+    expect(apply.description).toContain('erase(target, points?, rect?: {x, y, w, h} | {from, to}, brush?, symmetry?, tiled?)');
+    expect(apply.description).toContain('brush: {size?: 1..64, shape?: "square"|"circle"}');
+    expect(apply.description).toContain('target: {layer, frame?, frames?}');
+    // No form names a Rust type or leaves a reference unresolved.
+    expect(apply.description).not.toMatch(/\$ref|Spec\b|: any\b/);
     expect(apply.inputSchema.properties!.ops.items).toEqual({ type: 'object' });
   });
 
@@ -101,7 +138,7 @@ describe('MCP server', () => {
     expect(props('render_preview')).toEqual(['sprite_id', ...Object.keys(defs.PreviewOptions.properties)].sort());
     expect(props('read_sprite')).toEqual(['sprite_id', ...Object.keys(defs.ReadRequest.properties)].sort());
     expect(props('export')).toEqual(['sprite_id', ...Object.keys(defs.ExportOptions.properties)].sort());
-    expect(props('import_file')).toEqual(['data_base64', 'spec', 'sprite_id', 'upload_id']);
+    expect(props('import_file')).toEqual(['as_layer', 'data_base64', 'from_sprite_id', 'spec', 'sprite_id', 'upload_id']);
     expect(tools.export.inputSchema.required).toEqual(expect.arrayContaining(['sprite_id', 'format']));
     // Dereferenced: no `$ref` is left for clients to resolve.
     for (const tool of Object.values(tools)) expect(JSON.stringify(tool.inputSchema), tool.name).not.toContain('$ref');
@@ -124,10 +161,15 @@ describe('MCP server', () => {
     expect(image.mimeType).toBe('image/png');
     const png = Uint8Array.from(atob(image.data!), (ch) => ch.charCodeAt(0));
     expect([...png.slice(0, 8)]).toEqual(PNG_SIGNATURE);
-    expect(pngSize(png)).toEqual({ width: 32, height: 32 });
+    // 8 px at scale 4, plus the default rulers: 7 px on the left and 9 px on top.
+    expect(pngSize(png)).toEqual({ width: 39, height: 41 });
     expect(text.type).toBe('text');
     expect(text.text).toMatch(/Applied 1 operation/);
-    expect(text.text).toMatch(/32x32/);
+    // The result says what changed, so the model need not count pixels in the image.
+    expect(text.text).toContain('Changed: Layer 1 frame 0: 36 px in [1, 1, 6, 6]. Colors in those cels: 1.');
+    expect(text.text).toMatch(/Note: 1 color in the edited cels is not in the palette \(#ff004d\)/);
+    expect(text.text).toMatch(/rulers/);
+    expect(text.text).toMatch(/39x41 PNG at scale 4/);
     expect(text.text).toMatch(/8x8/);
 
     // preview: true uses the default options; no preview means no image.
@@ -142,7 +184,7 @@ describe('MCP server', () => {
     const spriteId = await createSprite(c, { width: 16, height: 8, name: 'bar' });
     await c.callTool('apply_ops', { sprite_id: spriteId, ops: [{ op: 'add_frame' }, { op: 'add_tag', name: 'all', from: 0, to: 1 }] });
 
-    const preview = await c.callTool('render_preview', { sprite_id: spriteId, frames: 'all', layout: 'strip', scale: 2, frame_labels: false });
+    const preview = await c.callTool('render_preview', { sprite_id: spriteId, frames: 'all', layout: 'strip', scale: 2, frame_labels: false, rulers: false });
     expect(preview.content[0].type).toBe('image');
     expect(preview.content[1].text).toMatch(/frames 0, 1/);
     expect(preview.content[1].text).toMatch(/64x16/);
@@ -243,8 +285,54 @@ describe('MCP server', () => {
     expect(tools.find((t) => t.name === 'read_sprite')!.description).toMatch(/"history"/);
     // import_file states exactly when it creates a sprite and when it changes one.
     const importDescription = tools.find((t) => t.name === 'import_file')!.description;
-    expect(importDescription).toMatch(/always create a new sprite/);
-    expect(importDescription).toMatch(/Palette files are the one exception/);
+    expect(importDescription).toMatch(/Without sprite_id it creates a new sprite/);
+    expect(importDescription).toMatch(/With sprite_id it adds the file to that sprite as a new top layer/);
+    expect(importDescription).toMatch(/replaces that sprite's palette/);
+  });
+
+  it('results_carry_the_palette_and_feedback_a_model_needs', async () => {
+    const c = client();
+    const created = textOf(await c.callTool('create_sprite', { width: 16, height: 16, palette: ['#000000', '#ff0000', '#ffffff'], palette_lock: true }));
+    expect(created).toContain('Palette (locked: drawing snaps to these): 0 #000000, 1 #ff0000, 2 #ffffff');
+    const spriteId = /spr_[A-Za-z0-9_-]{22}/.exec(created)![0];
+
+    // The lock snaps an off-palette color, and the result says so.
+    const drawn = textOf(await c.callTool('apply_ops', { sprite_id: spriteId, ops: [{ op: 'text', target: { layer: 'Layer 1' }, x: 1, y: 1, text: 'Hi', color: '#f01010' }] }));
+    expect(drawn).toMatch(/Changed: Layer 1 frame 0: \d+ px in \[1, 1, \d+, \d+\]/);
+    expect(drawn).toMatch(/palette lock recolored \d+ pixels/);
+    expect(drawn).not.toMatch(/not in the palette/);
+
+    // A palette change repeats the palette; an edit that leaves it alone does not.
+    expect(drawn).not.toMatch(/^Palette/m);
+    const recolored = textOf(await c.callTool('apply_ops', { sprite_id: spriteId, ops: [{ op: 'set_palette_color', index: 1, color: '#00ff00' }] }));
+    expect(recolored).toMatch(/^Palette \(locked.*1 #00ff00/m);
+
+    // A bad field says what JSON it takes instead of naming an internal type.
+    const err = errorOf(await c.callTool('apply_ops', { sprite_id: spriteId, ops: [{ op: 'line', target: { layer: 'Layer 1' }, from: [0, 0], to: [3, 3], color: '#000000', brush: 3 }] }));
+    expect(err.message).toMatch(/brush must be \{ "shape"\?: "square" \| "circle", "size"\?: integer 1\.\.=64 \}, got 3/);
+    expect(err.op_index).toBe(0);
+
+    // One preview call returns the image and the sprite summary.
+    const preview = await c.callTool('render_preview', { sprite_id: spriteId, style: 'clean' });
+    expect(preview.content[0].type).toBe('image');
+    expect(pngSize(Uint8Array.from(atob(preview.content[0].data!), (ch) => ch.charCodeAt(0)))).toEqual({ width: 256, height: 256 });
+    expect(preview.content[1].text).toMatch(/Sprite: 16x16 rgba, 1 frame/);
+    expect(preview.content[1].text).not.toMatch(/rulers/);
+
+    const lint = JSON.parse(textOf(await c.callTool('read_sprite', { sprite_id: spriteId, include: ['lint'] }))).lint;
+    expect(lint).toMatchObject({ frames_checked: 1, colors: 1, off_palette_count: 1, partial_alpha_pixels: 0 });
+  });
+
+  it('import_file_adds_a_layer_to_an_existing_sprite', async () => {
+    const c = client();
+    const source = await createSprite(c, { width: 4, height: 4, background: '#ff0000' });
+    const target = await createSprite(c, { width: 8, height: 8 });
+    const text = textOf(await c.callTool('import_file', { from_sprite_id: source, sprite_id: target, as_layer: { name: 'prop', x: 2, y: 2 } }));
+    expect(text).toMatch(new RegExp(`Added layer "prop" \\(id \\d+\\) to sprite ${target} \\(one undo step\\)`));
+    expect(text).toContain('Changed: prop frame 0: 16 px in [2, 2, 4, 4].');
+    expect(textOf(await c.callTool('undo', { sprite_id: target }))).toMatch(/Undid "paste layer"/);
+    const err = errorOf(await c.callTool('import_file', { from_sprite_id: source }));
+    expect(err.message).toMatch(/give the sprite that receives it as sprite_id/);
   });
 
   it('unauthenticated_mcp_401', async () => {

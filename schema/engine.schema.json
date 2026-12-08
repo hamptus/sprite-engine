@@ -92,6 +92,19 @@
             "$ref": "#/definitions/CreatedRef"
           }
         },
+        "palette_changed": {
+          "description": "True when the batch changed the palette.",
+          "default": false,
+          "type": "boolean"
+        },
+        "report": {
+          "description": "What the batch did to the pixels: changed cels with their bounding boxes, color counts, and notes about likely mistakes.",
+          "default": {
+            "changes": [],
+            "colors": 0
+          },
+          "$ref": "#/definitions/EditReport"
+        },
         "summary": {
           "description": "The sprite after the batch.",
           "$ref": "#/definitions/SpriteSummary"
@@ -305,6 +318,69 @@
       },
       "additionalProperties": false
     },
+    "CelChange": {
+      "description": "One cel a batch changed.",
+      "type": "object",
+      "required": [
+        "frame",
+        "layer",
+        "layer_name",
+        "pixels_changed"
+      ],
+      "properties": {
+        "bounds": {
+          "description": "Bounding box of the changed pixels as `[x, y, w, h]` in canvas pixels.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 4,
+          "minItems": 4
+        },
+        "frame": {
+          "description": "Frame index.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "layer": {
+          "description": "Layer id.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "layer_name": {
+          "description": "Layer name.",
+          "type": "string"
+        },
+        "pixels_changed": {
+          "description": "Number of pixels whose color changed.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
+    },
+    "CelRef": {
+      "description": "One cel: a layer and a frame.",
+      "type": "object",
+      "required": [
+        "layer"
+      ],
+      "properties": {
+        "frame": {
+          "description": "Frame index, starting at 0. Defaults to 0.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "layer": {
+          "description": "Layer id or exact name.",
+          "$ref": "#/definitions/LayerRef"
+        }
+      },
+      "additionalProperties": false
+    },
     "ColorDitherSpec": {
       "description": "How colors are reduced when converting to indexed mode.",
       "oneOf": [
@@ -491,6 +567,11 @@
               "type": "null"
             }
           ]
+        },
+        "palette_lock": {
+          "description": "Snap everything drawn to the nearest palette color, so the sprite never leaves its palette (see the `set_palette_lock` operation). Defaults to false.",
+          "default": false,
+          "type": "boolean"
         },
         "width": {
           "description": "Width in pixels, 1..=1024.",
@@ -712,6 +793,57 @@
           ]
         }
       ]
+    },
+    "EditReport": {
+      "description": "What a batch did to the sprite's pixels.",
+      "type": "object",
+      "required": [
+        "changes",
+        "colors"
+      ],
+      "properties": {
+        "changes": {
+          "description": "The cels whose pixels changed, at most 12.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/CelChange"
+          }
+        },
+        "colors": {
+          "description": "Distinct colors in the changed cels.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "more_changes": {
+          "description": "Changed cels left out of `changes`.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "notes": {
+          "description": "Things worth a second look, in plain words: off-palette colors, a cel mostly overwritten, stray single pixels, a selection left active.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "off_palette": {
+          "description": "Colors in the changed cels that are not in the palette, as `#rrggbb` (at most 6 listed).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "off_palette_count": {
+          "description": "How many colors in the changed cels are not in the palette.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "snapped_pixels": {
+          "description": "Pixels the palette lock recolored to the nearest palette color.",
+          "type": "integer",
+          "minimum": 0.0
+        }
+      }
     },
     "EngineError": {
       "description": "An engine error, serialized as `{ code, message, op_index?, details? }`.",
@@ -956,6 +1088,49 @@
         }
       ]
     },
+    "FontSpec": {
+      "description": "A built-in pixel font.",
+      "oneOf": [
+        {
+          "description": "5 px wide, 7 px tall capitals (lower case descenders reach 1 px lower). Every printable ASCII character. The default.",
+          "type": "string",
+          "enum": [
+            "5x7"
+          ]
+        },
+        {
+          "description": "3 px wide, 5 px tall. Capitals, digits, and `. , ! ? : - + ' \" / ( ) = % # * _ < >`; lower case letters are drawn as capitals.",
+          "type": "string",
+          "enum": [
+            "3x5"
+          ]
+        }
+      ]
+    },
+    "FramePixel": {
+      "description": "A pixel position in a frame.",
+      "type": "object",
+      "required": [
+        "frame",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "frame": {
+          "description": "Frame index.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "x": {
+          "description": "Canvas x.",
+          "type": "integer"
+        },
+        "y": {
+          "description": "Canvas y.",
+          "type": "integer"
+        }
+      }
+    },
     "FrameSel": {
       "description": "A set of frames: one index, a list of indexes, an inclusive range `{ \"from\", \"to\" }`, the frames of a tag `{ \"tag\": \"walk\" }`, or `\"all\"`.",
       "anyOf": [
@@ -1029,6 +1204,25 @@
           "type": "string",
           "enum": [
             "radial"
+          ]
+        }
+      ]
+    },
+    "GridMode": {
+      "description": "How a `pixels_grid` treats its `.` and space cells.",
+      "oneOf": [
+        {
+          "description": "`.` and space leave the pixel below unchanged (the default).",
+          "type": "string",
+          "enum": [
+            "overlay"
+          ]
+        },
+        {
+          "description": "`.` and space erase the pixel, so the grid replaces its whole rectangle.",
+          "type": "string",
+          "enum": [
+            "replace"
           ]
         }
       ]
@@ -1379,6 +1573,81 @@
         "visible": {
           "description": "Whether the layer is shown. Hidden layers (or layers in a hidden group) reject drawing with `invalid_input`; show them with `set_layer` first.",
           "type": "boolean"
+        }
+      }
+    },
+    "LintReport": {
+      "description": "Checks of the whole sprite as it renders (visible layers merged, up to 64 frames).",
+      "type": "object",
+      "required": [
+        "colors",
+        "frames_checked",
+        "isolated_pixel_count",
+        "isolated_pixels",
+        "near_duplicate_colors",
+        "notes",
+        "off_palette",
+        "off_palette_count",
+        "partial_alpha_pixels"
+      ],
+      "properties": {
+        "colors": {
+          "description": "Distinct opaque colors in the checked frames.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "frames_checked": {
+          "description": "Frames checked (the first 64).",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "isolated_pixel_count": {
+          "description": "How many isolated pixels there are.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "isolated_pixels": {
+          "description": "Opaque pixels with no opaque neighbor (at most 16 listed): often strays.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FramePixel"
+          }
+        },
+        "near_duplicate_colors": {
+          "description": "Pairs of different colors that look the same (at most 8 listed): merge them with `replace_color`.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 2,
+            "minItems": 2
+          }
+        },
+        "notes": {
+          "description": "The findings in plain words, with what to do about each. Empty when nothing was found.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "off_palette": {
+          "description": "Colors that are not in the palette, as `#rrggbb` (at most 16 listed).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "off_palette_count": {
+          "description": "How many colors are not in the palette.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "partial_alpha_pixels": {
+          "description": "Pixels that are partly transparent. Pixel art usually has none; they come from blurs, smooth rotation, or imported images.",
+          "type": "integer",
+          "minimum": 0.0
         }
       }
     },
@@ -2203,7 +2472,7 @@
           "additionalProperties": false
         },
         {
-          "description": "Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0 of each row is at `x`. `.` and space leave the pixel below unchanged (they do not erase); every other character must be a key of `legend`. So writing a grid from `read` back onto a layer that already has pixels does not clear the pixels under its `.` cells: `clear` the area first, or map a character to `\"transparent\"` to erase on purpose.",
+          "description": "Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0 of each row is at `x`. Every character other than `.` and space must be a key of `legend`. By default `.` and space leave the pixel below unchanged; with `mode: \"replace\"` they erase it, so the grid replaces its whole rectangle.",
           "type": "object",
           "required": [
             "legend",
@@ -2242,6 +2511,11 @@
               "additionalProperties": {
                 "$ref": "#/definitions/ColorRef"
               }
+            },
+            "mode": {
+              "description": "`\"overlay\"` (default: `.` and space leave pixels unchanged) or `\"replace\"` (`.` and space erase, so the grid replaces its whole rectangle; use it to redraw a region read with `read_sprite`).",
+              "default": "overlay",
+              "$ref": "#/definitions/GridMode"
             },
             "op": {
               "type": "string",
@@ -2818,7 +3092,7 @@
           "additionalProperties": false
         },
         {
-          "description": "Fills the cel with a two-color gradient from `from` (first color) to `to` (second color). While something is selected only the selection is filled.",
+          "description": "Fills the cel with a two-color gradient from `from` (first color) to `to` (second color). While something is selected only the selection is filled. Without a selection the gradient covers the whole cel, so on a cel that already has pixels it fails unless `overwrite` is true: put gradients on their own layer, or `select` the area first. `dither: \"none\"` blends smoothly and so adds many in-between colors; the dithered kinds use only the two colors.",
           "type": "object",
           "required": [
             "colors",
@@ -2862,6 +3136,11 @@
                 "gradient"
               ]
             },
+            "overwrite": {
+              "description": "Allow the gradient to replace every pixel of a cel that already has some, when nothing is selected. Defaults to false.",
+              "default": false,
+              "type": "boolean"
+            },
             "selection_only": {
               "description": "Require a selection: fails with `no_selection` when nothing is selected. (An active selection always limits the gradient, with or without this.)",
               "default": false,
@@ -2879,6 +3158,61 @@
               },
               "maxItems": 2,
               "minItems": 2
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Writes text in a built-in pixel font. `x`, `y` is the top-left corner of the first character; `\\n` starts a new line.",
+          "type": "object",
+          "required": [
+            "color",
+            "op",
+            "target",
+            "text",
+            "x",
+            "y"
+          ],
+          "properties": {
+            "color": {
+              "description": "Text color.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "font": {
+              "description": "`\"5x7\"` (default, full ASCII) or `\"3x5\"` (capitals, digits, common punctuation).",
+              "default": "5x7",
+              "$ref": "#/definitions/FontSpec"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "text"
+              ]
+            },
+            "spacing": {
+              "description": "Empty pixels between characters, 0..=16. Defaults to 1.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "maximum": 16.0,
+              "minimum": 0.0
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "text": {
+              "description": "The text, at most 512 characters. Printable ASCII and `\\n`.",
+              "type": "string"
+            },
+            "x": {
+              "description": "Canvas x of the left edge of the text.",
+              "type": "integer"
+            },
+            "y": {
+              "description": "Canvas y of the top edge of the text.",
+              "type": "integer"
             }
           },
           "additionalProperties": false
@@ -3128,8 +3462,8 @@
               "$ref": "#/definitions/Target"
             },
             "to": {
-              "description": "The image cel to paste onto. May be the same cel.",
-              "$ref": "#/definitions/Target"
+              "description": "The image cel to paste onto. May be the same cel. When `target.frames` is given, each frame is pasted onto the same frame of `to.layer` and `to.frame` is not used.",
+              "$ref": "#/definitions/CelRef"
             }
           },
           "additionalProperties": false
@@ -3302,15 +3636,15 @@
               "description": "-100..=100. Defaults to 0.",
               "default": 0,
               "type": "integer",
-              "maximum": 32767.0,
-              "minimum": -32768.0
+              "maximum": 100.0,
+              "minimum": -100.0
             },
             "contrast": {
               "description": "-100..=100. Defaults to 0.",
               "default": 0,
               "type": "integer",
-              "maximum": 32767.0,
-              "minimum": -32768.0
+              "maximum": 100.0,
+              "minimum": -100.0
             },
             "frames": {
               "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
@@ -3358,7 +3692,9 @@
             "hue": {
               "description": "Hue shift in degrees, -180..=180. Defaults to 0.",
               "default": 0.0,
-              "type": "number"
+              "type": "number",
+              "maximum": 180.0,
+              "minimum": -180.0
             },
             "op": {
               "type": "string",
@@ -3369,7 +3705,9 @@
             "saturation": {
               "description": "Saturation change, -1..=1 (added to the 0..1 saturation). Defaults to 0.",
               "default": 0.0,
-              "type": "number"
+              "type": "number",
+              "maximum": 1.0,
+              "minimum": -1.0
             },
             "target": {
               "description": "The image cel to edit.",
@@ -3378,7 +3716,9 @@
             "value": {
               "description": "Value (brightness) change, -1..=1. Defaults to 0.",
               "default": 0.0,
-              "type": "number"
+              "type": "number",
+              "maximum": 1.0,
+              "minimum": -1.0
             }
           },
           "additionalProperties": false
@@ -3672,6 +4012,54 @@
           "additionalProperties": false
         },
         {
+          "description": "Recolors every opaque pixel to the palette color that looks nearest (alpha stays). Use it after effects, smooth gradients, rotation, or imports that left colors outside the palette. With `target`, only that cel (or its `frames`); without, every image cel.",
+          "type": "object",
+          "required": [
+            "op"
+          ],
+          "properties": {
+            "op": {
+              "type": "string",
+              "enum": [
+                "snap_to_palette"
+              ]
+            },
+            "target": {
+              "description": "The cel to recolor. Omit for the whole sprite.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Target"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "description": "Turns the palette lock on or off. While it is on, every pixel a batch draws or changes is snapped to the nearest palette color when the batch ends, so the sprite never leaves its palette (RGBA mode; indexed sprites are always on palette). Pixels already there are not touched: run `snap_to_palette` for those.",
+          "type": "object",
+          "required": [
+            "locked",
+            "op"
+          ],
+          "properties": {
+            "locked": {
+              "description": "`true` to lock, `false` to unlock.",
+              "type": "boolean"
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "set_palette_lock"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Changes the canvas size without scaling. Content is placed by `anchor`; pixels outside the new canvas are cut off. Clears the selection.",
           "type": "object",
           "required": [
@@ -3707,7 +4095,7 @@
           "additionalProperties": false
         },
         {
-          "description": "Scales the whole sprite (every cel and slice) with nearest neighbor sampling. Clears the selection.",
+          "description": "Scales the whole sprite (every cel and slice). Clears the selection.",
           "type": "object",
           "required": [
             "height",
@@ -3720,6 +4108,11 @@
               "type": "integer",
               "maximum": 1024.0,
               "minimum": 1.0
+            },
+            "method": {
+              "description": "`\"nearest\"` (default) or `\"dominant\"` (for shrinking: most common color per block).",
+              "default": "nearest",
+              "$ref": "#/definitions/ScaleMethod"
             },
             "op": {
               "type": "string",
@@ -3957,6 +4350,36 @@
         }
       ]
     },
+    "PasteSpec": {
+      "description": "Where a pasted image goes in an existing sprite.",
+      "type": "object",
+      "properties": {
+        "frame": {
+          "description": "Frame that receives the source's first frame. Later source frames go to the frames after it; source frames past the sprite's last frame are left out. Defaults to 0.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "name": {
+          "description": "Name of the new layer, at most 256 characters. Defaults to the source's name.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "x": {
+          "description": "Canvas x of the source's left edge. Defaults to 0.",
+          "default": 0,
+          "type": "integer"
+        },
+        "y": {
+          "description": "Canvas y of the source's top edge. Defaults to 0.",
+          "default": 0,
+          "type": "integer"
+        }
+      },
+      "additionalProperties": false
+    },
     "PixelGrid": {
       "description": "A region of pixels. With at most 62 distinct colors, `rows` holds one string per row with `.` for fully transparent pixels and `legend` maps every other character to its color; this is exactly the `pixels_grid` input format. Note that `pixels_grid` treats `.` as \"leave unchanged\", so writing these rows back onto a layer that is not blank keeps whatever is under the `.` cells. With more colors, `hex_rows` holds every pixel as `#rrggbbaa` (`#00000000` when transparent) and `legend` is empty.",
       "type": "object",
@@ -4045,7 +4468,7 @@
         },
         "target": {
           "description": "The layer and frame to read. With `composite: true` only the frame is used.",
-          "$ref": "#/definitions/Target"
+          "$ref": "#/definitions/CelRef"
         }
       },
       "additionalProperties": false
@@ -4080,6 +4503,13 @@
       "description": "What to render and how.",
       "type": "object",
       "properties": {
+        "background": {
+          "description": "A flat `#rrggbb` color behind transparent pixels in place of the checkerboard, to see the sprite on the background it will be used on. Defaults to none (`\"clean\"`: `#808080`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "checkerboard": {
           "description": "Draw a gray checkerboard behind transparent pixels. Defaults to true. When false, transparent pixels stay transparent in the PNG.",
           "default": true,
@@ -4096,7 +4526,7 @@
           "$ref": "#/definitions/FrameSel"
         },
         "grid": {
-          "description": "Draw a 1 px pixel grid (mid gray, 40% alpha) on each sprite pixel's top and left edge, inside the frame. Defaults to on when the scale is 4 or more; never drawn at scale 1.",
+          "description": "Draw a 1 px pixel grid (mid gray, 40% alpha) on each sprite pixel's top and left edge, inside the frame. Defaults to on when the scale is 4 or more in the `\"inspect\"` style; never drawn at scale 1.",
           "type": [
             "boolean",
             "null"
@@ -4139,6 +4569,13 @@
             }
           ]
         },
+        "rulers": {
+          "description": "Draw coordinate rulers along the top and left of each frame: ticks labeled with the sprite x and y they sit on, so positions can be read off the image. They add a dark margin to the image. Defaults to on in the `\"inspect\"` style.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "scale": {
           "description": "Output pixels per sprite pixel, 1..=16. Defaults to the largest scale that keeps the whole image within 512 px per side (at least 1). The image may not exceed 2048 px per side; an explicit scale that would is a `limit_exceeded` error.",
           "type": [
@@ -4147,9 +4584,33 @@
           ],
           "maximum": 16.0,
           "minimum": 1.0
+        },
+        "style": {
+          "description": "`\"inspect\"` (the default) or `\"clean\"`. `\"clean\"` shows the sprite as a viewer sees it: no grid, no rulers, a flat `background` (mid gray unless given), and a default scale that keeps the image within 256 px per side. Use it to judge shapes, shading, and readability; use `\"inspect\"` to find coordinates.",
+          "default": "inspect",
+          "$ref": "#/definitions/PreviewStyle"
         }
       },
       "additionalProperties": false
+    },
+    "PreviewStyle": {
+      "description": "What a preview is for.",
+      "oneOf": [
+        {
+          "description": "For editing: large, with a pixel grid, coordinate rulers, and a checkerboard behind transparent pixels.",
+          "type": "string",
+          "enum": [
+            "inspect"
+          ]
+        },
+        {
+          "description": "For judging the art the way a viewer sees it: no grid, no rulers, a flat background, and a default scale that keeps the image within 256 px per side.",
+          "type": "string",
+          "enum": [
+            "clean"
+          ]
+        }
+      ]
     },
     "ReadInclude": {
       "description": "A part of the sprite to return.",
@@ -4176,6 +4637,13 @@
           ]
         },
         {
+          "description": "Checks of the sprite as it renders: colors outside the palette, colors that look the same, isolated pixels, partly transparent pixels, with advice for each.",
+          "type": "string",
+          "enum": [
+            "lint"
+          ]
+        },
+        {
           "description": "The undo history: step labels, the cursor, and whether undo and redo are possible. The service fills this in from the history it stores; the engine keeps no history and returns none.",
           "type": "string",
           "enum": [
@@ -4189,7 +4657,7 @@
       "type": "object",
       "properties": {
         "include": {
-          "description": "Parts to return: `\"structure\"`, `\"palette\"`, `\"pixels\"`, `\"history\"`. Defaults to `[\"structure\"]`. Pixels are also returned whenever `pixels` is given.",
+          "description": "Parts to return: `\"structure\"`, `\"palette\"`, `\"pixels\"`, `\"lint\"`, `\"history\"`. Defaults to `[\"structure\"]`. Pixels are also returned whenever `pixels` is given.",
           "default": [
             "structure"
           ],
@@ -4221,6 +4689,17 @@
           "anyOf": [
             {
               "$ref": "#/definitions/HistoryListing"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lint": {
+          "description": "Checks of the sprite, when `\"lint\"` was included.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/LintReport"
             },
             {
               "type": "null"
@@ -4306,6 +4785,11 @@
           "type": "integer",
           "minimum": 0.0
         },
+        "rulers": {
+          "description": "Whether coordinate rulers were drawn.",
+          "default": false,
+          "type": "boolean"
+        },
         "scale": {
           "description": "Output pixels per sprite pixel.",
           "type": "integer",
@@ -4334,6 +4818,25 @@
           "type": "string",
           "enum": [
             "nearest"
+          ]
+        }
+      ]
+    },
+    "ScaleMethod": {
+      "description": "How a sprite is resampled when it is scaled.",
+      "oneOf": [
+        {
+          "description": "Nearest neighbor (the default): exact for whole-number enlargements.",
+          "type": "string",
+          "enum": [
+            "nearest"
+          ]
+        },
+        {
+          "description": "For shrinking: each new pixel takes the most common color of the block it replaces, which keeps flat areas and outlines clean. Use it to turn a large image into pixel art, then `quantize_palette` or `snap_to_palette`. Enlarging behaves like `\"nearest\"`.",
+          "type": "string",
+          "enum": [
+            "dominant"
           ]
         }
       ]
@@ -4461,7 +4964,7 @@
                 },
                 "target": {
                   "description": "The image cel to sample.",
-                  "$ref": "#/definitions/Target"
+                  "$ref": "#/definitions/CelRef"
                 },
                 "tolerance": {
                   "description": "Largest per-channel difference (alpha included) that still matches, 0..=255. Defaults to 0 (exact).",
@@ -4735,6 +5238,19 @@
             "$ref": "#/definitions/LayerSummary"
           }
         },
+        "palette": {
+          "description": "The palette colors by index, as `#rrggbb` (`#rrggbbaa` when not opaque).",
+          "default": [],
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "palette_lock": {
+          "description": "Whether the palette lock is on: everything drawn is snapped to the nearest palette color.",
+          "default": false,
+          "type": "boolean"
+        },
         "palette_size": {
           "description": "Number of palette entries; `{ \"index\": n }` colors take n from 0 to one less than this.",
           "type": "integer",
@@ -4836,7 +5352,7 @@
       }
     },
     "Target": {
-      "description": "One cel: a layer and a frame. Drawing, effect, and transform operations need an image layer that is visible and unlocked (its groups too); a hidden or locked layer fails with `invalid_input` until `set_layer` shows or unlocks it.",
+      "description": "One cel: a layer and a frame. Drawing, effect, and transform operations need an image layer that is visible and unlocked (its groups too); a hidden or locked layer fails with `invalid_input` until `set_layer` shows or unlocks it. In an operation's main `target`, `frames` repeats the operation on several frames of the layer.",
       "type": "object",
       "required": [
         "layer"
@@ -4847,6 +5363,17 @@
           "default": 0,
           "type": "integer",
           "minimum": 0.0
+        },
+        "frames": {
+          "description": "Repeat the operation on each of these frames instead of `frame`: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Only in an operation's main `target`.",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/FrameSel"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "layer": {
           "description": "Layer id or exact name.",

@@ -151,6 +151,8 @@ export interface RenderMeta {
   scale: number;
   /** The frames shown, in the order they appear (a tag strip lists the tag's frames). */
   frames: number[];
+  /** Whether coordinate rulers were drawn along the top and left. */
+  rulers: boolean;
 }
 
 /** A rendered preview: PNG bytes plus parsed metadata. */
@@ -165,5 +167,5 @@ export interface RenderedPreview extends RenderMeta {
 export function renderPreview(session: WasmSession, opts: object = {}): RenderedPreview {
   const { png, meta_json } = session.render(JSON.stringify(opts));
   const meta = JSON.parse(meta_json) as RenderMeta;
-  return { png, width: meta.width, height: meta.height, scale: meta.scale, frames: meta.frames };
+  return { png, width: meta.width, height: meta.height, scale: meta.scale, frames: meta.frames, rulers: meta.rulers };
 }

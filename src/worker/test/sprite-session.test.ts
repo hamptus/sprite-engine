@@ -469,6 +469,25 @@ describe('SpriteSession', () => {
     expect(alarm).toBeGreaterThan(Date.now() + 29 * DAY_MS);
   });
 
+  it('drawing_edits_touch_the_key_index_at_most_once_a_minute', async () => {
+    const { keyId, spriteId, stub } = newSprite();
+    await stub.create(keyId, spriteId, { width: 4, height: 4 });
+    const touchedAt = async () => Number(await metaValue(stub, 'index_touched_at'));
+    const draw = () => stub.apply([{ op: 'pixels', target: { layer: 'Layer 1' }, points: [[0, 0]], color: '#ff0000' }]);
+    const created = await touchedAt();
+    await runInDurableObject(stub, (_i, state) => void state.storage.sql.exec("UPDATE meta SET value = ? WHERE key = 'index_touched_at'", String(created - 1000)));
+    // A drawing batch a second after the last touch leaves the index alone.
+    await draw();
+    expect(await touchedAt()).toBe(created - 1000);
+    // A batch that changes what the list shows updates it at once.
+    await stub.apply([addLayer('ink')]);
+    expect(await touchedAt()).toBeGreaterThanOrEqual(created);
+    // So does any edit once the last touch is over a minute old.
+    await runInDurableObject(stub, (_i, state) => void state.storage.sql.exec("UPDATE meta SET value = '1' WHERE key = 'index_touched_at'"));
+    await draw();
+    expect(await touchedAt()).toBeGreaterThan(1);
+  });
+
   it('unknown_sprite_errors_sprite_not_found', async () => {
     const { stub } = newSprite();
     const calls = [

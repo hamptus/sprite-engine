@@ -491,6 +491,10 @@ pub struct Document {
     /// the canvas size clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     selection: Option<Arc<SelectionMask>>,
+    /// When set, hosts snap every edited pixel to the nearest palette color. Saved in projects
+    /// (so it is part of undo) but not in `.aseprite` files.
+    #[serde(default)]
+    pub palette_lock: bool,
 }
 
 /// Bytes of a tilemap grid of `cols` x `rows` tile references.
@@ -570,6 +574,7 @@ impl Document {
             external_files: Vec::new(),
             unknown_chunks: Vec::new(),
             group_blend_valid: false,
+            palette_lock: false,
             selection: None,
         })
     }
@@ -660,6 +665,7 @@ impl Document {
             external_files: Vec::new(),
             unknown_chunks: Vec::new(),
             group_blend_valid: false,
+            palette_lock: false,
             selection: None,
         };
         doc.validate()?;
@@ -1102,6 +1108,8 @@ impl Document {
             return;
         }
         let palette = self.palette.clone();
+        // Each distinct color is matched to the palette once.
+        let mut matched: std::collections::HashMap<[u8; 3], usize> = std::collections::HashMap::new();
         for layer in &mut self.layers {
             for cel in &mut layer.cels {
                 if let CelData::Image(buf) = &mut cel.data {
@@ -1114,10 +1122,9 @@ impl Document {
                             ColorMode::Rgba => src,
                             ColorMode::Grayscale => src.to_grayscale(),
                             ColorMode::Indexed { transparent_index } => {
-                                let idx = palette.nearest_color_index(
-                                    Rgba::new(src.r, src.g, src.b, 255),
-                                    Some(transparent_index as usize),
-                                );
+                                let idx = *matched.entry([src.r, src.g, src.b]).or_insert_with(|| {
+                                    palette.nearest_color_index(Rgba::new(src.r, src.g, src.b, 255), Some(transparent_index as usize))
+                                });
                                 let c = palette.get(idx).unwrap_or(src);
                                 Rgba::new(c.r, c.g, c.b, src.a)
                             }
@@ -2234,6 +2241,13 @@ impl Document {
     }
 
     pub fn resize_sprite_nearest(&mut self, new_width: u32, new_height: u32) -> Result<(), SpriteError> {
+        self.resize_sprite(new_width, new_height, false)
+    }
+
+    /// Scales every cel to the new size. With `dominant`, each output pixel of a shrinking image
+    /// takes the most common color of the source block it covers (see
+    /// `CanvasBuffer::scale_dominant`); otherwise nearest neighbor.
+    pub fn resize_sprite(&mut self, new_width: u32, new_height: u32, dominant: bool) -> Result<(), SpriteError> {
         validate_dimensions(new_width, new_height)?;
         self.check_resized_pixel_bytes(new_width, new_height)?;
         let sx = new_width as f32 / (self.width.max(1) as f32);
@@ -2251,7 +2265,11 @@ impl Document {
             for cel in &mut layer.cels {
                 match &mut cel.data {
                     CelData::Image(buf) => {
-                        *buf = Arc::new(buf.scale_nearest(new_width, new_height)?);
+                        *buf = Arc::new(if dominant {
+                            buf.scale_dominant(new_width, new_height)?
+                        } else {
+                            buf.scale_nearest(new_width, new_height)?
+                        });
                     }
                     CelData::Tilemap(grid) => {
                         let new_cols = new_width.div_ceil(tile_wh.0);

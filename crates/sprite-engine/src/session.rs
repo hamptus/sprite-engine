@@ -80,6 +80,29 @@ pub struct CreateSpec {
     /// Sprite name, at most 256 characters. Defaults to `"Sprite"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Snap everything drawn to the nearest palette color, so the sprite never leaves its
+    /// palette (see the `set_palette_lock` operation). Defaults to false.
+    #[serde(default)]
+    pub palette_lock: bool,
+}
+
+/// Where a pasted image goes in an existing sprite.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PasteSpec {
+    /// Name of the new layer, at most 256 characters. Defaults to the source's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Frame that receives the source's first frame. Later source frames go to the frames after
+    /// it; source frames past the sprite's last frame are left out. Defaults to 0.
+    #[serde(default)]
+    pub frame: usize,
+    /// Canvas x of the source's left edge. Defaults to 0.
+    #[serde(default)]
+    pub x: i32,
+    /// Canvas y of the source's top edge. Defaults to 0.
+    #[serde(default)]
+    pub y: i32,
 }
 
 /// File format of an import.
@@ -307,6 +330,12 @@ pub struct SpriteSummary {
     /// index 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transparent_index: Option<u8>,
+    /// The palette colors by index, as `#rrggbb` (`#rrggbbaa` when not opaque).
+    #[serde(default)]
+    pub palette: Vec<String>,
+    /// Whether the palette lock is on: everything drawn is snapped to the nearest palette color.
+    #[serde(default)]
+    pub palette_lock: bool,
     /// Bytes of cel data the sprite holds, out of a 32 MB cap.
     pub cel_bytes: u64,
     /// The active selection, or `None` when nothing is selected.
@@ -380,6 +409,13 @@ pub struct ApplyResult {
     pub summary: SpriteSummary,
     /// Layers, frames, tags, slices, and palette entries the batch created, in order.
     pub created: Vec<CreatedRef>,
+    /// What the batch did to the pixels: changed cels with their bounding boxes, color counts,
+    /// and notes about likely mistakes.
+    #[serde(default)]
+    pub report: crate::lint::EditReport,
+    /// True when the batch changed the palette.
+    #[serde(default)]
+    pub palette_changed: bool,
 }
 
 /// One sprite being edited. The session owns no undo history: every edit returns an
@@ -401,6 +437,7 @@ impl Session {
         let name = spec.name.clone().unwrap_or_else(|| "Sprite".into());
         crate::refs::check_name("Sprite name", &name)?;
         let mut doc = Document::new(name, spec.width, spec.height, mode)?;
+        doc.palette_lock = spec.palette_lock;
         if let Some(palette) = &spec.palette {
             doc.palette = build_palette(palette)?;
         }
@@ -564,7 +601,19 @@ impl Session {
         }
         let label = label.map(str::to_owned).unwrap_or_else(|| default_label(ops));
         let mut created = Vec::new();
-        let record = self.apply_with(&label, |doc| {
+        let drawing = |op: &Op| matches!(op.name(), "pixels" | "pixels_grid" | "line" | "rect" | "ellipse" | "polygon" | "curve" | "fill" | "gradient" | "text");
+        // Covering existing art is only a likely mistake when the batch drew without asking to replace.
+        let replaces = |op: &Op| match op {
+            Op::Gradient { overwrite, .. } => *overwrite,
+            Op::PixelsGrid { mode, .. } => *mode == crate::ops::GridMode::Replace,
+            other => !drawing(other) && other.target().is_some() || matches!(other.name(), "flatten" | "merge_down" | "set_palette" | "set_palette_color" | "quantize_palette" | "set_color_mode" | "resize_canvas" | "scale_sprite" | "delete_frame" | "delete_layer"),
+        };
+        let hints = crate::lint::ReportHints {
+            overwrites: !ops.iter().any(replaces),
+            strays: !ops.iter().any(|op| matches!(op, Op::Text { .. })),
+            drew: ops.iter().any(drawing),
+        };
+        let (record, report, palette_changed) = self.edit(&label, hints, |doc| {
             for (i, op) in ops.iter().enumerate() {
                 apply_op(doc, op, &mut created).map_err(|e| e.at_op(i))?;
             }
@@ -574,8 +623,85 @@ impl Session {
             applied: ops.len(),
             summary: self.summary(),
             created,
+            report,
+            palette_changed,
         };
         Ok((result, record))
+    }
+
+    /// Pastes another sprite into this one as a new top layer, as one undo step: each source
+    /// frame, flattened as it renders, lands on the frame `spec.frame` plus its index, with its
+    /// top-left corner at `spec.x`, `spec.y`. Pixels outside the canvas are cut off.
+    pub fn paste(&mut self, source: &Document, spec: &PasteSpec) -> Result<(ApplyResult, UndoRecord), EngineError> {
+        let name = spec.name.clone().unwrap_or_else(|| source.name.clone());
+        crate::refs::check_name("Layer name", &name)?;
+        if name.is_empty() {
+            return Err(EngineError::invalid("The pasted layer needs a name"));
+        }
+        let limit: i32 = 4096;
+        if spec.x.abs() > limit || spec.y.abs() > limit {
+            return Err(EngineError::invalid(format!("paste x and y must be -{limit}..={limit}, got {}, {}", spec.x, spec.y)));
+        }
+        let mut created = Vec::new();
+        let mut left_out = 0usize;
+        let (record, mut report, palette_changed) = self.edit("paste layer", crate::lint::ReportHints::default(), |doc| {
+            let first = crate::refs::resolve_frame(doc, spec.frame)?;
+            let id = doc.add_image_layer(name.clone(), None)?;
+            let fits = (doc.frame_count() - first).min(source.frame_count());
+            left_out = source.frame_count() - fits;
+            for i in 0..fits {
+                let image = source.composite_frame(i, false);
+                let buf = doc.ensure_editable_cel_buffer(id, first + i)?;
+                for y in 0..image.height() as i32 {
+                    for x in 0..image.width() as i32 {
+                        let px = image.get_pixel(x, y);
+                        if px.a != 0 {
+                            buf.set_pixel(x + spec.x, y + spec.y, px);
+                        }
+                    }
+                }
+                doc.coerce_cel(id, first + i);
+            }
+            created.push(CreatedRef::Layer { id, name: name.clone(), tileset_id: None });
+            Ok(())
+        })?;
+        if left_out > 0 {
+            report.notes.push(format!(
+                "{left_out} source frame{} did not fit after frame {} and {} left out; add frames first to paste a whole animation.",
+                if left_out == 1 { "" } else { "s" },
+                spec.frame,
+                if left_out == 1 { "was" } else { "were" },
+            ));
+        }
+        let result = ApplyResult {
+            applied: 1,
+            summary: self.summary(),
+            created,
+            report,
+            palette_changed,
+        };
+        Ok((result, record))
+    }
+
+    /// Runs `edit` on a copy of the document, applies the palette lock, and keeps the copy only
+    /// if `edit` succeeds and the result is a valid document. Returns the undo record, a report
+    /// of what changed, and whether the palette changed.
+    fn edit(
+        &mut self,
+        label: &str,
+        hints: crate::lint::ReportHints,
+        edit: impl FnOnce(&mut Document) -> Result<(), EngineError>,
+    ) -> Result<(UndoRecord, crate::lint::EditReport, bool), EngineError> {
+        let mut doc = self.doc.clone();
+        edit(&mut doc)?;
+        let snapped = crate::apply::palette::enforce_palette_lock(&self.doc, &mut doc);
+        doc.validate()
+            .map_err(|e| EngineError::internal(format!("edit left the sprite invalid: {e}")))?;
+        let report = crate::lint::edit_report(&self.doc, &doc, &snapped, hints);
+        let palette_changed = self.doc.palette != doc.palette;
+        let record = UndoRecord::capture(label, &self.doc, &doc);
+        self.doc = doc;
+        Ok((record, report, palette_changed))
     }
 
     /// Runs `edit` on a copy of the document and keeps the copy only if `edit` succeeds and the
@@ -586,13 +712,7 @@ impl Session {
         label: &str,
         edit: impl FnOnce(&mut Document) -> Result<(), EngineError>,
     ) -> Result<UndoRecord, EngineError> {
-        let mut doc = self.doc.clone();
-        edit(&mut doc)?;
-        doc.validate()
-            .map_err(|e| EngineError::internal(format!("edit left the sprite invalid: {e}")))?;
-        let record = UndoRecord::capture(label, &self.doc, &doc);
-        self.doc = doc;
-        Ok(record)
+        Ok(self.edit(label, crate::lint::ReportHints::default(), edit)?.0)
     }
 
     /// Restores the sprite to the state before `record`'s edit and returns the inverse record,
@@ -657,6 +777,8 @@ impl Session {
                 })
                 .collect(),
             palette_size: doc.palette.len(),
+            palette: doc.palette.colors().iter().map(|c| c.to_hex(c.a != 255).to_lowercase()).collect(),
+            palette_lock: doc.palette_lock,
             transparent_index: crate::read::transparent_index(doc),
             cel_bytes: doc.cel_pixel_bytes(),
             selection: doc.selection().and_then(|m| {

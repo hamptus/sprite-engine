@@ -47,7 +47,7 @@ describe('HTTP API', () => {
       { op: 'add_layer', name: 'ink' },
       { op: 'pixels_grid', target: { layer: 'ink', frame: 0 }, x: 0, y: 0, rows: ['ab', 'ba'], legend: { a: '#ff0000', b: '#0000ff' } },
     ];
-    const applied = await fetchWorker(`/v1/sprites/${sprite_id}/ops`, authed(TOKEN_A, { json: { ops, label: 'draw', preview: { scale: 2 } } }));
+    const applied = await fetchWorker(`/v1/sprites/${sprite_id}/ops`, authed(TOKEN_A, { json: { ops, label: 'draw', preview: { scale: 2, rulers: false } } }));
     expect(applied.status).toBe(200);
     const outcome = (await applied.json()) as { result: { applied: number }; preview: { png_base64: string; width: number } };
     expect(outcome.result.applied).toBe(2);
@@ -57,7 +57,10 @@ describe('HTTP API', () => {
     const preview = await fetchWorker(`/v1/sprites/${sprite_id}/preview`, authed(TOKEN_A, { json: { scale: 4 } }));
     expect(preview.status).toBe(200);
     expect(preview.headers.get('content-type')).toBe('image/png');
-    expect(preview.headers.get('x-image-width')).toBe('32');
+    // 8 px at scale 4, plus the 7 px left ruler that is on by default from scale 4.
+    expect(preview.headers.get('x-image-width')).toBe('39');
+    const plain = await fetchWorker(`/v1/sprites/${sprite_id}/preview`, authed(TOKEN_A, { json: { scale: 4, rulers: false } }));
+    expect(plain.headers.get('x-image-width')).toBe('32');
     expect([...new Uint8Array(await preview.arrayBuffer()).slice(0, 8)]).toEqual(PNG_SIGNATURE);
 
     const read = await fetchWorker(`/v1/sprites/${sprite_id}/read`, authed(TOKEN_A, { json: { include: ['structure'] } }));
@@ -242,11 +245,32 @@ describe('HTTP API', () => {
     const undo = await fetchWorker(`/v1/sprites/${id}/undo`, authed(TOKEN_A, { method: 'POST' }));
     expect(await undo.json()).toMatchObject({ undone: true, label: 'import palette' });
 
-    // A palette format needs a sprite, and a sprite id needs a palette format.
+    // A palette format needs a sprite, and cannot be placed as a layer.
     const noSprite = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64, spec: { format: 'palette_hex' } } }));
     expect(noSprite.status).toBe(422);
-    const notPalette = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: DURATIONS_ASEPRITE_BASE64, sprite_id: id } }));
-    expect(notPalette.status).toBe(422);
+    const asLayer = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64, sprite_id: id, spec: { format: 'palette_hex' }, as_layer: {} } }));
+    expect(asLayer.status).toBe(422);
+  });
+
+  it('import_into_existing_sprite_adds_a_layer', async () => {
+    const id = await createSprite();
+    const res = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { data_base64: DURATIONS_ASEPRITE_BASE64, sprite_id: id, as_layer: { name: 'pasted', x: 1, y: 1 } } }));
+    expect(res.status).toBe(201);
+    const body = (await res.json()) as { sprite_id: string; summary: { layers: { name: string }[] }; pasted: { created: { kind: string; name: string }[] } };
+    expect(body.sprite_id).toBe(id);
+    expect(body.summary.layers.map((l) => l.name)).toEqual(['Layer 1', 'pasted']);
+    expect(body.pasted.created).toMatchObject([{ kind: 'layer', name: 'pasted' }]);
+    const undo = await fetchWorker(`/v1/sprites/${id}/undo`, authed(TOKEN_A, { method: 'POST' }));
+    expect(await undo.json()).toMatchObject({ undone: true, label: 'paste layer' });
+
+    // Copying one sprite into another, and the ways that call can be wrong.
+    const other = await createSprite();
+    const copy = await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: { from_sprite_id: other, sprite_id: id } }));
+    expect(copy.status).toBe(201);
+    expect(((await copy.json()) as { summary: { layers: unknown[] } }).summary.layers).toHaveLength(2);
+    for (const bad of [{ from_sprite_id: other }, { from_sprite_id: id, sprite_id: id }, { from_sprite_id: other, sprite_id: id, data_base64: DURATIONS_ASEPRITE_BASE64 }, { data_base64: DURATIONS_ASEPRITE_BASE64, as_layer: {} }]) {
+      expect((await fetchWorker('/v1/sprites/import', authed(TOKEN_A, { json: bad }))).status, JSON.stringify(Object.keys(bad))).toBe(422);
+    }
   });
 
   it('inline_base64_over_256kb_413', async () => {
