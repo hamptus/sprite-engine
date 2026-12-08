@@ -512,7 +512,10 @@ fn two_servers_on_one_folder_keep_each_others_sprites() {
 
     // One server's save does not put back the other's older listing data. "two" has 3 frames;
     // the first server cuts it to 1 while the fresh server only knows it from the index.
+    // It has also read the sprite, which only moves its last-used time.
+    call_tool(&mut c, 20, "read_sprite", json!({ "sprite_id": two }));
     call_tool(&mut a, 10, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "delete_frame", "frames": [1, 2] }] }));
+    call_tool(&mut c, 21, "render_preview", json!({ "sprite_id": two }));
     call_tool(&mut c, 11, "create_sprite", json!({ "width": 8, "height": 8, "name": "three" }));
     let index = fs::read_to_string(dir.join(".sprite-engine/index.json")).unwrap();
     let index: Value = serde_json::from_str(&index).unwrap();

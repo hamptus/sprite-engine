@@ -427,6 +427,14 @@ impl LocalStore {
                     // It was in the index and another server deleted it since.
                     continue;
                 }
+                // A read only moves the last-used time. That alone must not write this server's
+                // copy of the entry over one another server has changed since.
+                if let (Some(k), Some(theirs)) = (known, out.get_mut(id)) {
+                    if k != &ours && sans_last_used(k) == sans_last_used(&ours) {
+                        theirs.last_used_at_ms = theirs.last_used_at_ms.max(live.meta.last_used_at_ms);
+                        continue;
+                    }
+                }
                 if known != Some(&ours) || !out.contains_key(id) {
                     out.insert(id.clone(), live.meta.clone());
                     wrote.push((id.clone(), ours));
@@ -1278,6 +1286,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
 
 fn entry_json(entry: &PersistedEntry) -> serde_json::Value {
     serde_json::to_value(entry).unwrap_or(serde_json::Value::Null)
+}
+
+fn sans_last_used(entry: &serde_json::Value) -> serde_json::Value {
+    let mut e = entry.clone();
+    if let Some(obj) = e.as_object_mut() {
+        obj.remove("last_used_at_ms");
+    }
+    e
 }
 
 fn file_fingerprint(path: &Path) -> Result<FileFingerprint, StoreError> {
