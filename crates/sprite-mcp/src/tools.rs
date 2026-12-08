@@ -3,16 +3,17 @@
 //! Tool names, descriptions, op signatures, and error JSON match the hosted MCP server, adapted
 //! for local disk paths (`import_file.path`, `.aseprite` paths on disk, and local `export` paths).
 
-use crate::store::{LocalExportFile, LocalStore, StoreError, MAX_INLINE_BYTES, MAX_LABEL_CHARS, MAX_OPS};
+use crate::store::{ImportRequest, LocalExportFile, LocalStore, StoreError, MAX_INLINE_BYTES, MAX_LABEL_CHARS, MAX_OPS};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Map, Value};
 use sprite_engine::export::ExportOptions;
+use sprite_engine::lint::EditReport;
 use sprite_engine::read::ReadRequest;
 use sprite_engine::render::PreviewOptions;
 use sprite_engine::schema::{engine_schema, parse_input, parse_ops};
 use sprite_engine::session::{
-    CreateSpec, ImportSpec, LayerKindName, PaletteFileFormat, SpriteSummary,
+    CreateSpec, ImportSpec, LayerKindName, PaletteFileFormat, PasteSpec, SpriteSummary,
 };
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -33,67 +34,37 @@ pub const TOOL_NAMES: &[&str] = &[
     "delete_sprite",
 ];
 
-pub const INSTRUCTIONS: &str = "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk.\nTypical session: create_sprite (or import_file with a local path), then apply_ops in small batches with preview set so you see each result, read_sprite when you need layer ids or exact pixels, undo when a batch looks wrong, and export to write aseprite, png, gif, sheet, or svg files.\nEvery tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry.";
+pub const INSTRUCTIONS: &str = concat!(
+    "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk.\n",
+    "Typical session: create_sprite (or import_file with a local path), then apply_ops in small batches with preview set so you see each result, read_sprite when you need layer ids or exact pixels, undo when a batch looks wrong, and export to write aseprite, png, gif, sheet, or svg files.\n",
+    "Making good pixel art: choose a small palette first and draw only with its colors (palette_lock enforces this). Block in the silhouette as flat shapes with pixels_grid, check that it reads at 1x, then add shading. Use one light direction and two or three shades per material from a ramp (add_ramp), not gradients or blur. Put parts on separate layers (body, face, weapon, shadow) so they can be fixed and animated apart. Keep outlines one pixel wide and one consistent color choice. For animation, finish frame 0, copy it with add_frame copy: true, and change only what moves; compare frames in a strip or with onion.\n",
+    "Before you finish: render_preview with style \"clean\", read_sprite with include [\"lint\"], and fix what they show.\n",
+    "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry."
+);
 
-const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
+/// Every operation, grouped for the `apply_ops` description. A test keeps this in step with the
+/// `Op` variants in the engine schema.
+pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     (
         "layers",
-        &[
-            "add_layer",
-            "rename_layer",
-            "delete_layer",
-            "move_layer",
-            "set_layer",
-            "duplicate_layer",
-            "merge_down",
-            "flatten",
-        ],
-        "kinds image, group, tilemap; set_layer changes visible, locked, opacity, blend_mode",
+        &["add_layer", "rename_layer", "delete_layer", "move_layer", "set_layer", "duplicate_layer", "merge_down", "flatten"],
+        "index 0 is the bottom layer; merge_down merges a layer into the one below",
     ),
     (
         "frames and cels",
-        &[
-            "add_frame",
-            "delete_frame",
-            "set_frame_duration",
-            "link_cels",
-            "unlink_cel",
-            "set_cel",
-            "clear_cel",
-        ],
-        "frames is an index, a list, {\"from\", \"to\"}, {\"tag\"}, or \"all\"; add_frame copy: true duplicates the previous frame",
+        &["add_frame", "delete_frame", "set_frame_duration", "link_cels", "unlink_cel", "set_cel", "clear_cel"],
+        "add_frame copy: true duplicates the previous frame; link_cels makes frames share one image",
     ),
-    (
-        "tags and metadata",
-        &["add_tag", "remove_tag", "set_user_data"],
-        "from and to are inclusive; direction is forward, reverse, ping_pong, or ping_pong_reverse",
-    ),
+    ("tags and metadata", &["add_tag", "remove_tag", "set_user_data"], "from and to are inclusive frame indexes"),
     (
         "drawing",
-        &[
-            "pixels",
-            "pixels_grid",
-            "line",
-            "rect",
-            "ellipse",
-            "polygon",
-            "curve",
-            "fill",
-            "gradient",
-            "erase",
-        ],
-        "pixels_grid draws text rows through a legend; filled fills rect, ellipse, and polygon",
+        &["pixels", "pixels_grid", "line", "rect", "ellipse", "polygon", "curve", "fill", "gradient", "text", "erase"],
+        "pixels_grid draws text rows through a legend (mode \"replace\" also erases under blank cells); filled fills rect, ellipse, and polygon; gradient fills the whole cel or the selection and refuses to cover existing pixels without overwrite: true; text draws a built-in pixel font (ASCII; \"5x7\" is 6 px per character and 9 px per line, \"3x5\" is 4 px per character and 6 px per line, capitals and digits only)",
     ),
     (
         "selection",
-        &[
-            "select",
-            "deselect",
-            "invert_selection",
-            "grow_selection",
-            "shrink_selection",
-        ],
-        "shapes rect, ellipse, polygon, color, all; modes replace, add, subtract, intersect",
+        &["select", "deselect", "invert_selection", "grow_selection", "shrink_selection"],
+        "the color shape selects like a magic wand",
     ),
     (
         "transforms",
@@ -102,44 +73,25 @@ const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     ),
     (
         "effects",
-        &[
-            "outline",
-            "brightness_contrast",
-            "hsv",
-            "invert",
-            "replace_color",
-            "convolve",
-            "despeckle",
-        ],
+        &["outline", "brightness_contrast", "hsv", "invert", "replace_color", "convolve", "despeckle"],
         "touch opaque pixels only",
     ),
     (
         "palette",
-        &[
-            "set_palette",
-            "set_palette_color",
-            "sort_palette",
-            "add_ramp",
-            "quantize_palette",
-        ],
-        "presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16",
+        &["set_palette", "set_palette_color", "sort_palette", "add_ramp", "quantize_palette", "snap_to_palette", "set_palette_lock"],
+        "presets endesga-32, pico-8, sweetie-16, db16, db32, gameboy, grayscale-16; snap_to_palette recolors existing pixels to the nearest palette color; set_palette_lock snaps everything drawn from then on",
     ),
     (
         "whole sprite",
-        &[
-            "resize_canvas",
-            "scale_sprite",
-            "set_color_mode",
-            "add_slice",
-            "remove_slice",
-        ],
-        "color modes rgba, indexed, grayscale; slices mark hitboxes and 9-slices",
+        &["resize_canvas", "scale_sprite", "set_color_mode", "add_slice", "remove_slice"],
+        "scale_sprite method \"dominant\" shrinks without inventing colors; slices mark hitboxes and 9-slices",
     ),
 ];
 
+/// Fields listed first in signatures, in this order; the rest follow in schema order.
 const FIELD_ORDER: &[&str] = &[
-    "target", "layer", "object", "name", "frames", "x", "y", "from", "to", "control", "points",
-    "rect", "at", "rows", "legend", "color", "colors", "width", "height",
+    "target", "layer", "object", "kind", "name", "frame", "frames", "x", "y", "w", "h", "size", "shape", "from", "to",
+    "control", "points", "rect", "at", "rows", "legend", "color", "colors", "width", "height",
 ];
 
 /// Returns the cached MCP `tools/list` payload.
@@ -213,22 +165,40 @@ fn build_tool_definitions() -> Vec<Value> {
         s
     };
 
+    let preview_keys: Map<String, Value> = preview_schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .map(|props| props.keys().map(|k| (k.clone(), json!({}))).collect())
+        .unwrap_or_default();
+    let mut paste_schema = deref_def(&defs, "PasteSpec");
+    if let Some(obj) = paste_schema.as_object_mut() {
+        obj.insert(
+            "description".into(),
+            json!("With sprite_id: the new layer's name, the frame the source's first frame lands on, and the canvas x and y of its top-left corner. All optional."),
+        );
+    }
+
     let import_schema = json!({
         "type": "object",
         "properties": {
             "path": {
                 "type": "string",
-                "description": "Local file path (absolute or relative to the working directory) to an .aseprite, .ase, PNG, GIF, sprite sheet, or palette file (up to 25 MB). Give this or data_base64, not both."
+                "description": "Local file path (absolute or relative to the working directory) to an .aseprite, .ase, PNG, GIF, sprite sheet, or palette file (up to 25 MB). Give exactly one of path, data_base64, and from_sprite_id."
             },
             "data_base64": {
                 "type": "string",
-                "description": format!("The file in standard or URL-safe base64, at most {MAX_INLINE_BYTES} bytes once decoded. Give this or path, not both.")
+                "description": format!("The file in standard or URL-safe base64, at most {MAX_INLINE_BYTES} bytes once decoded.")
+            },
+            "from_sprite_id": {
+                "type": "string",
+                "description": "Another sprite to copy into sprite_id as a new layer, in place of a file."
             },
             "spec": import_spec_merged,
             "sprite_id": {
                 "type": "string",
-                "description": "Only with a palette format (palette_gpl, palette_pal, palette_hex): the sprite whose palette to replace."
-            }
+                "description": "An existing sprite to add to: the source becomes a new top layer (or, with a palette format, replaces its palette). Omit to create a new sprite."
+            },
+            "as_layer": paste_schema
         },
         "additionalProperties": false
     });
@@ -250,27 +220,32 @@ fn build_tool_definitions() -> Vec<Value> {
                 "description": "A name for this undo step, such as \"draw sword\"."
             },
             "preview": {
-                "description": "true for a default preview, or render_preview options. Recommended on every batch.",
-                "anyOf": [{ "type": "boolean" }, preview_schema]
+                "description": "true for a default preview, or an object of render_preview options (frames, layout, scale, style, background, rulers, grid, checkerboard, frame_labels, layers, include_hidden, onion). Recommended on every batch.",
+                "anyOf": [
+                    { "type": "boolean" },
+                    { "type": "object", "properties": Value::Object(preview_keys), "additionalProperties": false }
+                ]
             }
         },
         "required": ["sprite_id", "ops"],
         "additionalProperties": false
     });
 
-    let op_lines = build_op_family_lines(&defs);
+    let op_lines = op_family_lines(&defs);
+    let shared_line = shared_forms_line(&defs);
 
     let specs: Vec<(&str, String, Value, bool, bool)> = vec![
         (
             "create_sprite",
             [
                 "Creates a new sprite, saves it as a real .aseprite file on disk, and returns its sprite_id, which every other tool takes. Start here, or with import_file to open an existing file.",
-                "The sprite starts with one frame (frame 0) and one image layer named \"Layer 1\".",
-                "Fields: width and height (required, 1 to 1024 px), name, color_mode (\"rgba\" default, \"indexed\", \"grayscale\"), palette (a preset or a list of hex colors), background (fills frame 0 of the bottom layer, which is renamed \"Background\").",
-                "Palette presets: \"endesga-32\" (default), \"pico-8\", \"sweetie-16\", \"db16\", \"db32\", \"gameboy\", \"grayscale-16\".",
-                "Colors everywhere are \"#rgb\", \"#rrggbb\", \"#rrggbbaa\", \"transparent\", or a palette entry {\"index\": n}.",
-                "Gotcha: in indexed mode a transparent entry is put at index 0 when the first palette color is opaque, so every palette color shifts up by one ({\"index\": 1} is then the first color). Check transparent_index in the summary before using index colors, or use hex colors.",
-                "Example: {\"width\": 32, \"height\": 32, \"color_mode\": \"rgba\", \"palette\": \"pico-8\", \"background\": \"#1d2b53\", \"name\": \"hero\"}",
+                r#"The sprite starts with one frame (frame 0) and one image layer named "Layer 1"."#,
+                r#"Fields: width and height (required, 1 to 1024 px), name, color_mode ("rgba" default, "indexed", "grayscale"), palette (a preset or a list of hex colors), palette_lock (true snaps everything drawn to the nearest palette color, so the sprite cannot drift off its palette), background (fills frame 0 of the bottom layer, which is renamed "Background")."#,
+                "The result lists the palette colors by index. Pick a small palette and draw only with its colors: 16x16 to 64x64 px and 4 to 16 colors suit most game sprites.",
+                r#"Palette presets: "endesga-32" (default), "pico-8", "sweetie-16", "db16", "db32", "gameboy", "grayscale-16"."#,
+                r##"Colors everywhere are "#rgb", "#rrggbb", "#rrggbbaa", "transparent", or a palette entry {"index": n}."##,
+                r#"Gotcha: in indexed mode a transparent entry is put at index 0 when the first palette color is opaque, so every palette color shifts up by one ({"index": 1} is then the first color). Check transparent_index in the summary before using index colors, or use hex colors."#,
+                r##"Example: {"width": 32, "height": 32, "color_mode": "rgba", "palette": "pico-8", "palette_lock": true, "background": "#1d2b53", "name": "hero"}"##,
             ]
             .join("\n"),
             create_schema,
@@ -280,12 +255,14 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "import_file",
             [
-                "Creates a new sprite from a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Opening an existing .aseprite file by local path edits it in place. Returns the sprite_id, path, summary, and warnings.",
-                &format!("Give exactly one source: path (a local file path, up to 25 MB), or data_base64 (at most {} KB decoded).", MAX_INLINE_BYTES / 1024),
-                "spec.filename names the sprite (folders and extension are dropped). spec.format: \"auto\" (default, detected from the bytes), \"aseprite\", \"png\", \"gif\", or {\"sheet\": {\"frame_width\", \"frame_height\", \"padding\", \"spacing\", \"columns\", \"rows\", \"max_frames\"}}.",
-                "Gotcha: a PNG imports as a single frame. To split a strip or grid into frames, use the sheet format.",
-                "Palette files are the one exception: spec.format \"palette_gpl\", \"palette_pal\", or \"palette_hex\" together with sprite_id replaces that sprite's palette as one undo step and creates nothing.",
-                "Example: {\"path\": \"./assets/hero.aseprite\"}",
+                r#"Brings in a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Without sprite_id it creates a new sprite; opening an existing .aseprite file by local path edits that file in place. With sprite_id it adds the file to that sprite as a new top layer (one undo step), flattened, placed by as_layer {"name", "frame", "x", "y"}. Returns the sprite_id, the file path, a summary, and warnings for data that could not be kept."#.to_owned(),
+                format!("Give exactly one source: path (a local file path, up to 25 MB), data_base64 (the file in base64, at most {} KB decoded), or from_sprite_id to copy another sprite into sprite_id as a layer (for reusing a character, prop, or tile across sprites).", MAX_INLINE_BYTES / 1024),
+                r#"spec.filename names the sprite (folders and extension are dropped). spec.format: "auto" (default, detected from the bytes), "aseprite", "png", "gif", or {"sheet": {"frame_width", "frame_height", "padding", "spacing", "columns", "rows", "max_frames"}}."#.to_owned(),
+                "A sheet is read left to right, then top to bottom. padding is the border around the whole sheet and spacing the gap between frames, both in pixels.".to_owned(),
+                "Gotcha: a PNG imports as a single frame. To split a strip or grid into frames, use the sheet format.".to_owned(),
+                "A source with several frames lands on as_layer.frame and the frames after it; frames that do not fit are left out and reported, so add frames first. Pixels outside the canvas are cut off.".to_owned(),
+                r#"Palette files: spec.format "palette_gpl", "palette_pal", or "palette_hex" together with sprite_id replaces that sprite's palette as one undo step and adds no layer."#.to_owned(),
+                r#"Example: {"path": "./assets/coin.png", "spec": {"format": {"sheet": {"frame_width": 8, "frame_height": 8, "padding": 2, "spacing": 1}}}}"#.to_owned(),
             ]
             .join("\n"),
             import_schema,
@@ -295,13 +272,15 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "apply_ops",
             [
-                "Edits a sprite: applies a batch of operations as one undo step and atomically saves the .aseprite file. The batch is atomic (if any operation fails, none apply) and runs in order.",
-                "Each item is {\"op\": \"<name>\", ...fields}. Most take target {\"layer\": <id or exact name>, \"frame\": <index, default 0>}. Points are [x, y] from the top left (0, 0); colors are hex strings, \"transparent\", or {\"index\": n}.",
-                "Operations by family, as op(fields): required fields are plain, optional ones end in ?:",
-                &op_lines.join("\n"),
-                "Check your work: pass preview (true, or render_preview options such as {\"frames\": \"all\", \"scale\": 4}) to get a PNG of the result from the same call.",
-                "Gotchas: drawing on a hidden or locked layer fails until set_layer makes it visible and unlocked. In pixels_grid, \".\" and space leave the pixel unchanged; map a character to \"transparent\" to erase. While a selection exists, drawing, effects, and transforms only touch selected pixels; deselect when done.",
-                &format!("Errors are {{\"code\", \"message\", \"op_index\", \"details\"}}. At most {MAX_OPS} operations per batch."),
+                "Edits a sprite: applies a batch of operations as one undo step and saves the .aseprite file. The batch is atomic (if any operation fails, none apply) and runs in order, so later operations see the frames and layers earlier ones made.".to_owned(),
+                r#"Each item is {"op": "<name>", ...fields}. Points are [x, y] from the top left (0, 0). A color is a hex string, "transparent", or {"index": n}. A layer is its id or exact name. frames is an index, a list, {"from", "to"}, {"tag"}, or "all". A target with "frames" in place of "frame" (default 0) repeats the operation on each of those frames."#.to_owned(),
+                "Operations by family, as op(fields): required fields are plain, optional ones end in ?, and a field that is not a plain number, string, flag, or point shows its JSON form:".to_owned(),
+                op_lines.join("\n"),
+                shared_line,
+                r#"Check your work: pass preview (true, or render_preview options such as {"frames": "all", "scale": 4}) to get a PNG of the result from the same call. Request one with every batch. The text result also says what changed (each cel, how many pixels, and their bounding box as [x, y, w, h]) and notes likely mistakes: colors outside the palette, a cel mostly overwritten, stray single pixels, a selection left active."#.to_owned(),
+                r#"Gotchas: drawing on a hidden or locked layer (or one inside a hidden or locked group) fails until set_layer makes it visible and unlocked. In pixels_grid, "." and space leave the pixel unchanged unless mode is "replace". In indexed mode palette indexes may be shifted by one (see transparent_index). While a selection exists, drawing, effects, and transforms only touch selected pixels; deselect when done."#.to_owned(),
+                format!(r#"Errors are {{"code", "message", "op_index", "details"}}: op_index is the failing operation and the message names the field path and the accepted forms. Nothing was applied, so fix that operation and send the batch again. At most {MAX_OPS} operations per batch."#),
+                r##"Example: {"sprite_id": "spr_...", "ops": [{"op": "add_layer", "name": "sky", "index": 0}, {"op": "gradient", "target": {"layer": "sky"}, "from": [0, 0], "to": [0, 15], "colors": ["#1d2b53", "#7e2553"], "dither": "bayer4"}, {"op": "pixels_grid", "target": {"layer": "Layer 1"}, "x": 4, "y": 4, "rows": [".yyyy.", "yykyky", "yyyyyy", "ykyyky", ".ykky."], "legend": {"y": "#ffec27", "k": "#000000"}}, {"op": "line", "target": {"layer": "Layer 1"}, "from": [2, 12], "to": [11, 12], "color": "#000000", "brush": {"size": 2, "shape": "circle"}}], "label": "sky and face", "preview": {"scale": 8}}"##.to_owned(),
             ]
             .join("\n"),
             apply_ops_schema,
@@ -311,9 +290,12 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "render_preview",
             [
-                "Renders the sprite to a PNG you can look at: one frame, a strip, or a grid of frames, scaled up with nearest neighbor. Previews are not stored on disk.",
-                "Fields: frames (an index, a list, {\"from\", \"to\"}, {\"tag\": \"walk\"}, or \"all\"; default frame 0), layout (\"single\", \"strip\", \"grid\"), scale (1 to 16), checkerboard (default true), grid (default on at scale 4+), frame_labels, layers, include_hidden, onion ({\"prev\": n, \"next\": n}).",
-                "Gotcha: frame_labels (default true in strip and grid) adds a band with each frame index above every frame and 1 px separators. Set frame_labels to false for exact sizes.",
+                "Renders the sprite to a PNG you can look at: one frame, a strip, or a grid of frames, scaled up with nearest neighbor. Previews are how you check your work: after edits, to compare animation frames side by side, or to look at one layer. They are not stored on disk.",
+                r#"Two styles. "inspect" (default) is for editing: a pixel grid, a checkerboard behind transparency, and rulers along the top and left whose ticks give the sprite x and y of the pixel under them, so you can read coordinates off the image. "clean" is for judging the art as a viewer sees it: no grid or rulers, a flat background, sized to about 256 px. Look at a clean preview before calling a sprite finished."#,
+                r#"Fields: frames (an index, a list, {"from", "to"}, {"tag": "walk"}, or "all"; default frame 0), layout ("single", "strip", "grid"; default single for one frame, grid for several), scale (1 to 16; default fits the image within 512 px), style, background (a hex color behind transparent pixels in place of the checkerboard), rulers (default on in "inspect"), grid (default on at scale 4 and up in "inspect"), checkerboard, frame_labels, layers (render only these), include_hidden, onion ({"prev": n, "next": n} faint neighboring frames)."#,
+                "Returns the image, then a line with the frames shown, the image size, and a one-line sprite summary.",
+                "Gotcha: rulers add a dark margin, and frame_labels (default true in strip and grid) add a band with each frame index above every frame and 1 px separators, so the image is larger than frames x width x scale. Set both to false for exact sizes.",
+                r#"Example: {"sprite_id": "spr_...", "frames": {"tag": "bounce"}, "layout": "strip", "scale": 8, "style": "inspect", "rulers": true, "grid": true, "onion": {"prev": 1, "next": 0}, "frame_labels": true}"#,
             ]
             .join("\n"),
             with_sprite_id(&defs, "PreviewOptions", &[]),
@@ -323,10 +305,14 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "read_sprite",
             [
-                "Reads a sprite as data: its structure (size, color mode, frames, layers, tags, selection), its palette, the pixels of one region, or its undo history.",
-                "Fields: include (any of \"structure\", \"palette\", \"pixels\", \"history\"; default [\"structure\"]); pixels: {\"target\": {\"layer\", \"frame\"}, \"region\": {\"x\", \"y\", \"w\", \"h\"}, \"composite\"}.",
+                "Reads a sprite as data: its structure (size, color mode, frames, layers with ids and visible and locked flags, tags, selection), its palette, the pixels of one region, or its undo history.",
+                "Use it to find layer ids and names before editing, to check the palette and transparent_index, or to get exact pixels. To judge how the sprite looks, render_preview is better.",
+                r#"Fields: include (any of "structure", "palette", "pixels", "lint", "history"; default ["structure"]); pixels: {"target": {"layer", "frame"}, "region": {"x", "y", "w", "h"}, "composite"} where composite true reads the flattened frame instead of one layer."#,
+                r#""history" returns the undo steps: {"labels" (oldest first, at most 100), "cursor" (how many are applied; labels[cursor - 1] is what undo would undo), "can_undo", "can_redo"}."#,
+                r#""lint" checks the sprite as it renders and returns counts, examples, and advice: colors outside the palette, pairs of colors too close to tell apart, isolated single pixels, and partly transparent pixels. Run it before exporting."#,
                 "Regions are at most 64x64 px and default to the whole sprite when it is at most 64x64.",
-                "Pixels come back as text rows plus a legend mapping each character to a color, with \".\" for transparent: the form pixels_grid accepts.",
+                r#"Pixels come back as text rows plus a legend mapping each character to a color, with "." for transparent: the form pixels_grid accepts, so you can edit rows and draw them back with mode "replace" (in the default mode "." does not erase)."#,
+                r#"Example: {"sprite_id": "spr_...", "include": ["structure", "palette", "pixels"], "pixels": {"target": {"layer": "Layer 1", "frame": 0}, "region": {"x": 4, "y": 4, "w": 6, "h": 5}, "composite": false}}"#,
             ]
             .join("\n"),
             with_sprite_id(&defs, "ReadRequest", &[]),
@@ -335,14 +321,27 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         (
             "undo",
-            "Undoes the newest step on a sprite (one apply_ops batch or palette import) and updates its .aseprite file. Returns the label undone and the sprite summary.\nExample: {\"sprite_id\": \"spr_...\"}".into(),
+            [
+                "Undoes the newest step on a sprite and updates its .aseprite file: one apply_ops batch (or one import into the sprite) per call, so a batch comes back as a whole.",
+                "Use it to back out a batch that looked wrong in its preview instead of drawing over it, then send a corrected batch.",
+                "Returns the label of the step undone and the sprite summary. With nothing left to undo it says so; that is not an error.",
+                "Redo with redo. Applying a new batch after undoing discards the steps that could have been redone.",
+                r#"Example: {"sprite_id": "spr_..."}"#,
+            ]
+            .join("\n"),
             only_sprite_id.clone(),
             false,
             false,
         ),
         (
             "redo",
-            "Redoes the step most recently undone with undo and updates its .aseprite file. Applying a new batch after undoing discards redo steps.\nExample: {\"sprite_id\": \"spr_...\"}".into(),
+            [
+                "Redoes the step most recently undone with undo, restoring that whole batch, and updates the .aseprite file.",
+                "Returns the label of the step redone and the sprite summary. With nothing to redo it says so; that is not an error.",
+                "Redo only works until the next apply_ops: a new batch discards the undone steps.",
+                r#"Example: {"sprite_id": "spr_..."}"#,
+            ]
+            .join("\n"),
             only_sprite_id.clone(),
             false,
             false,
@@ -350,10 +349,12 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "export",
             [
-                "Exports a sprite to local files in the exports folder and returns their absolute file paths and resource links.",
-                "Formats: \"aseprite\" (the whole sprite), \"png\" (one PNG per frame), \"gif\" (one animation), \"sheet\" (a sprite sheet PNG plus JSON data identical to Aseprite --sheet --data), \"svg\" (one per frame).",
-                "Fields: format (required), filename (base name without extension; default the sprite name), frames, layers, scale (1 to 16), and sheet for the \"sheet\" format.",
-                "Gotcha: \"aseprite\" always holds every frame and layer at scale 1, so leave frames, layers, and scale out for it.",
+                "Exports a sprite to local files in the exports folder and returns their absolute file paths, as text and as resource links.",
+                r#"Formats: "aseprite" (the whole sprite; opens in Aseprite and imports back here), "png" (one PNG per frame), "gif" (one animation), "sheet" (a sprite sheet PNG plus JSON data identical to Aseprite --sheet --data), "svg" (one per frame)."#,
+                r#"Fields: format (required), filename (base name without extension; default the sprite name), frames (an index, a list, {"from", "to"}, {"tag": "walk"}, or "all"), layers (render only these), scale (1 to 16), and sheet for the "sheet" format."#,
+                r#"sheet fields: layout ("horizontal" default, "vertical", {"rows": {"columns": n}}, {"columns": {"rows": n}}, "packed"), json ("hash" default, or "array"), border_padding, shape_padding, inner_padding, trim, extrude, split_layers, split_tags, filename_format."#,
+                r#"Gotcha: "aseprite" always holds every frame and layer at scale 1, so leave frames, layers, and scale out for it. The sprite's own .aseprite file is already kept up to date on every edit; its path is in each result."#,
+                r#"Example: {"sprite_id": "spr_...", "format": "sheet", "frames": {"tag": "blink"}, "scale": 2, "sheet": {"layout": {"rows": {"columns": 2}}, "trim": true, "border_padding": 1, "shape_padding": 1, "json": "array", "filename_format": "{tag}_{frame}"}}"#,
             ]
             .join("\n"),
             with_sprite_id(&defs, "ExportOptions", &["format"]),
@@ -362,14 +363,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         (
             "list_sprites",
-            "Lists tracked local sprites, most recently used first: sprite_id, name, path, width, height, frames, layers, created_at, and last_used_at.\nExample: {}".into(),
+            "Lists tracked local sprites, most recently used first: sprite_id, name, path, width, height, frames, layers, created_at, and last_used_at.\nUse it to find a sprite_id from an earlier session, or to pick sprites to delete.\nExample: {}".into(),
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             true,
             false,
         ),
         (
             "delete_sprite",
-            "Removes a sprite and its undo history. Also deletes its .aseprite file if sprite-engine created it (never deletes files imported from an existing local .aseprite path).\nExample: {\"sprite_id\": \"spr_...\"}".into(),
+            "Removes a sprite and its undo history. This cannot be undone. Also deletes its .aseprite file if sprite-engine created it (never deletes files imported from an existing local .aseprite path). Exported files stay.\nExample: {\"sprite_id\": \"spr_...\"}".into(),
             only_sprite_id,
             false,
             true,
@@ -418,6 +419,7 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
                 format!("Created sprite {}.", created.sprite_id),
                 format!("File: {}", created.path.display()),
                 format!("Sprite: {}", summary_line(&created.summary)),
+                palette_line(&created.summary),
                 "Next: draw with apply_ops, with preview set to see the result.".into(),
             ]))
         }
@@ -488,32 +490,30 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
     }
 }
 
+fn opt_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<Option<&'a str>, StoreError> {
+    match obj.get(key) {
+        Some(Value::String(s)) => Ok(Some(s.as_str())),
+        Some(Value::Null) | None => Ok(None),
+        Some(_) => Err(StoreError::invalid_input(format!("\"{key}\" must be a string."))),
+    }
+}
+
 fn handle_import(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     for k in obj.keys() {
-        if !matches!(k.as_str(), "path" | "data_base64" | "spec" | "sprite_id") {
+        if !matches!(k.as_str(), "path" | "data_base64" | "from_sprite_id" | "spec" | "sprite_id" | "as_layer") {
             return Err(StoreError::invalid_input(format!(
-                "Unknown field \"{k}\" in import_file."
+                "Unknown field \"{k}\" in import_file. The fields are path, data_base64, from_sprite_id, spec, sprite_id, as_layer."
             )));
         }
     }
-    let path = match obj.get("path") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err(StoreError::invalid_input("\"path\" must be a string.")),
-    };
-    let data_base64 = match obj.get("data_base64") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err(StoreError::invalid_input("\"data_base64\" must be a string.")),
-    };
-    let target_sprite_id = match obj.get("sprite_id") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err(StoreError::invalid_input("\"sprite_id\" must be a string.")),
+    let as_layer: Option<PasteSpec> = match obj.get("as_layer") {
+        None | Some(Value::Null) => None,
+        Some(val @ Value::Object(_)) => Some(parse_input(&val.to_string())?),
+        Some(_) => return Err(StoreError::invalid_input("\"as_layer\" must be an object such as {\"name\": \"hero\", \"frame\": 0, \"x\": 4, \"y\": 4}.")),
     };
 
     let (spec, palette_format) = match obj.get("spec") {
-        None | Some(Value::Null) => (ImportSpec::default(), None),
+        None | Some(Value::Null) => (None, None),
         Some(Value::Object(spec_obj)) => {
             let pfmt = match spec_obj.get("format").and_then(Value::as_str) {
                 Some("palette_gpl") => Some(PaletteFileFormat::Gpl),
@@ -522,41 +522,65 @@ fn handle_import(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Val
                 _ => None,
             };
             if pfmt.is_some() {
-                (ImportSpec::default(), pfmt)
+                (None, pfmt)
             } else {
                 let parsed: ImportSpec = parse_input(&Value::Object(spec_obj.clone()).to_string())?;
-                (parsed, None)
+                (Some(parsed), None)
             }
         }
         Some(_) => return Err(StoreError::invalid_input("\"spec\" must be an object.")),
     };
 
-    let imported = store.import_file(path, data_base64, spec, palette_format, target_sprite_id)?;
+    let imported = store.import_file(ImportRequest {
+        path: opt_str(obj, "path")?,
+        data_base64: opt_str(obj, "data_base64")?,
+        from_sprite_id: opt_str(obj, "from_sprite_id")?,
+        spec,
+        palette_format,
+        sprite_id: opt_str(obj, "sprite_id")?,
+        as_layer,
+    })?;
     let mut lines = Vec::new();
     if imported.reloaded_from_disk {
-        lines.push("Note: reloaded external edits from the .aseprite file on disk as a new undo step.".into());
+        lines.push(RELOAD_NOTE.into());
     }
     if imported.palette_replaced {
-        lines.push(format!(
-            "Replaced the palette of sprite {} (one undo step).",
-            imported.sprite_id
-        ));
+        lines.push(format!("Replaced the palette of sprite {} (one undo step).", imported.sprite_id));
+    } else if let Some(pasted) = &imported.pasted {
+        let layer = pasted.created.iter().find_map(|c| {
+            let v = serde_json::to_value(c).ok()?;
+            (v.get("kind").and_then(Value::as_str) == Some("layer")).then_some(v)
+        });
+        let name = layer.as_ref().and_then(|l| l.get("name")).and_then(Value::as_str).unwrap_or("");
+        let id = layer.as_ref().and_then(|l| l.get("id")).map_or("?".to_owned(), Value::to_string);
+        lines.push(format!("Added layer \"{name}\" (id {id}) to sprite {} (one undo step).", imported.sprite_id));
     } else {
         lines.push(format!("Imported as sprite {}.", imported.sprite_id));
     }
     lines.push(format!("File: {}", imported.path.display()));
     lines.push(format!("Sprite: {}", summary_line(&imported.summary)));
+    match &imported.pasted {
+        Some(pasted) => {
+            lines.extend(report_lines(&pasted.report));
+            if pasted.palette_changed {
+                lines.push(palette_line(&imported.summary));
+            }
+        }
+        None => lines.push(palette_line(&imported.summary)),
+    }
     if !imported.warnings.is_empty() {
         lines.push(format!("Warnings: {}", imported.warnings.join(" ")));
     }
     Ok(text_result(&lines))
 }
 
+const RELOAD_NOTE: &str = "Note: reloaded external edits from the .aseprite file on disk as a new undo step.";
+
 fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     for k in obj.keys() {
         if !matches!(k.as_str(), "sprite_id" | "ops" | "label" | "preview") {
             return Err(StoreError::invalid_input(format!(
-                "Unknown field \"{k}\" in apply_ops."
+                "Unknown field \"{k}\" in apply_ops. The fields are sprite_id, ops, label, preview."
             )));
         }
     }
@@ -565,18 +589,14 @@ fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<
         .get("ops")
         .ok_or_else(|| StoreError::invalid_input("\"ops\" is required and must be an array."))?;
     let ops = parse_ops(&ops_val.to_string())?;
-    let label = match obj.get("label") {
-        Some(Value::String(s)) => Some(s.as_str()),
-        Some(Value::Null) | None => None,
-        Some(_) => return Err(StoreError::invalid_input("\"label\" must be a string.")),
-    };
+    let label = opt_str(obj, "label")?;
     let preview_opts: Option<PreviewOptions> = match obj.get("preview") {
         None | Some(Value::Null) | Some(Value::Bool(false)) => None,
         Some(Value::Bool(true)) => Some(PreviewOptions::default()),
         Some(val @ Value::Object(_)) => Some(parse_input(&val.to_string())?),
         Some(_) => {
             return Err(StoreError::invalid_input(
-                "\"preview\" must be a boolean or a PreviewOptions object.",
+                "\"preview\" must be true or an object of render_preview options such as {\"scale\": 8}.",
             ))
         }
     };
@@ -584,7 +604,7 @@ fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<
     let outcome = store.apply_ops(&id, &ops, label, preview_opts.as_ref())?;
     let mut lines = Vec::new();
     if outcome.reloaded_from_disk {
-        lines.push("Note: reloaded external edits from the .aseprite file on disk as a new undo step.".into());
+        lines.push(RELOAD_NOTE.into());
     }
     let label_str = label.map(|l| format!(" \"{l}\"")).unwrap_or_default();
     let n = outcome.result.applied;
@@ -596,8 +616,12 @@ fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<
         let created_json = serde_json::to_string(&outcome.result.created).unwrap_or_default();
         lines.push(format!("Created: {created_json}"));
     }
+    lines.extend(report_lines(&outcome.result.report));
     lines.push(format!("File: {}", outcome.path.display()));
     lines.push(format!("Sprite: {}", summary_line(&outcome.result.summary)));
+    if outcome.result.palette_changed {
+        lines.push(palette_line(&outcome.result.summary));
+    }
 
     let mut content = Vec::new();
     if let Some(img) = outcome.preview {
@@ -725,8 +749,9 @@ fn preview_line(img: &sprite_engine::render::RenderedImage) -> String {
         let joined: Vec<String> = img.frames.iter().map(usize::to_string).collect();
         format!("frames {}", joined.join(", "))
     };
+    let rulers = if img.rulers { " The rulers on the top and left label sprite x and y." } else { "" };
     format!(
-        "Preview: {frames} as a {}x{} PNG at scale {}.",
+        "Preview: {frames} as a {}x{} PNG at scale {}.{rulers}",
         img.width, img.height, img.scale
     )
 }
@@ -747,6 +772,52 @@ fn export_text(files: &[LocalExportFile]) -> String {
         ));
     }
     lines.join("\n")
+}
+
+/// The palette by index, such as `Palette: 0 #000000, 1 #1d2b53`. Long palettes are cut at 64
+/// entries; read_sprite returns all of them.
+pub fn palette_line(s: &SpriteSummary) -> String {
+    let shown: Vec<String> = s.palette.iter().take(64).enumerate().map(|(i, c)| format!("{i} {c}")).collect();
+    let more = if s.palette.len() > shown.len() {
+        format!(
+            ", and {} more (read_sprite with include [\"palette\"] lists all)",
+            s.palette.len() - shown.len()
+        )
+    } else {
+        String::new()
+    };
+    let rgba = serde_json::to_value(s.color_mode).ok().as_ref().and_then(Value::as_str) == Some("rgba");
+    let locked = if s.palette_lock && rgba { " (locked: drawing snaps to these)" } else { "" };
+    format!("Palette{locked}: {}{more}", shown.join(", "))
+}
+
+/// What a batch changed, in lines: the changed cels with pixel counts and bounding boxes, the
+/// color count, and the engine's notes.
+pub fn report_lines(report: &EditReport) -> Vec<String> {
+    let mut lines = Vec::new();
+    if report.changes.is_empty() {
+        lines.push("Changed: no pixels.".to_owned());
+    } else {
+        let cels: Vec<String> = report
+            .changes
+            .iter()
+            .map(|c| {
+                let bounds = c
+                    .bounds
+                    .map(|b| format!(" in [{}, {}, {}, {}]", b[0], b[1], b[2], b[3]))
+                    .unwrap_or_default();
+                format!("{} frame {}: {} px{bounds}", c.layer_name, c.frame, c.pixels_changed)
+            })
+            .collect();
+        let more = if report.more_changes > 0 {
+            format!("; and {} more cels", report.more_changes)
+        } else {
+            String::new()
+        };
+        lines.push(format!("Changed: {}{more}. Colors in those cels: {}.", cels.join("; "), report.colors));
+    }
+    lines.extend(report.notes.iter().map(|n| format!("Note: {n}")));
+    lines
 }
 
 pub fn summary_line(s: &SpriteSummary) -> String {
@@ -805,7 +876,11 @@ pub fn summary_line(s: &SpriteSummary) -> String {
         ),
         format!("layers: {}", layers.join(", ")),
         format!("tags: {tags}"),
-        format!("palette {} colors{transparent}", s.palette_size),
+        format!(
+            "palette {} colors{transparent}{}",
+            s.palette_size,
+            if s.palette_lock { ", locked" } else { "" }
+        ),
     ];
     if let Some(ref sel) = s.selection {
         parts.push(format!(
@@ -889,52 +964,224 @@ fn with_sprite_id(defs: &Map<String, Value>, def_name: &str, extra_required: &[&
     })
 }
 
-fn build_op_family_lines(defs: &Map<String, Value>) -> Vec<String> {
-    let variants = defs
-        .get("Op")
+/// Definitions written as one word in signatures, because the tool description explains them once.
+const FORM_ALIASES: &[(&str, &str)] = &[("ColorRef", "color"), ("LayerRef", "layer"), ("FrameSel", "frames")];
+
+fn is_scalar_form(form: &str) -> bool {
+    matches!(form, "int" | "num" | "str" | "bool" | "any")
+}
+
+fn is_alias_form(form: &str) -> bool {
+    FORM_ALIASES.iter().any(|(_, alias)| *alias == form)
+}
+
+fn field_rank(field: &str) -> usize {
+    FIELD_ORDER.iter().position(|f| *f == field).unwrap_or(FIELD_ORDER.len())
+}
+
+fn number_text(v: &Value) -> Option<String> {
+    let f = v.as_f64()?;
+    Some(if f.fract() == 0.0 { format!("{}", f as i64) } else { format!("{f}") })
+}
+
+/// Whether `form` is an integer range such as `1..64`.
+fn is_range(form: &str) -> bool {
+    let int = |s: &str| {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    };
+    form.split_once("..").is_some_and(|(a, b)| int(a) && int(b))
+}
+
+/// The JSON a schema accepts, written compactly: `"square"|"circle"`,
+/// `{size: 1..64, shape?: "square"|"circle"}`, `[int, int]`. Objects nested deeper than one level
+/// are `{...}`.
+pub fn schema_form(defs: &Map<String, Value>, schema: &Value, depth: usize) -> String {
+    let empty = Map::new();
+    let Some(mut node) = schema.as_object() else {
+        return "any".into();
+    };
+    if let Some(r) = node.get("$ref").and_then(Value::as_str) {
+        let name = r.trim_start_matches("#/definitions/");
+        if let Some((_, alias)) = FORM_ALIASES.iter().find(|(n, _)| *n == name) {
+            return (*alias).into();
+        }
+        node = defs.get(name).and_then(Value::as_object).unwrap_or(&empty);
+    }
+    if let Some(values) = node.get("enum").and_then(Value::as_array) {
+        return values.iter().map(Value::to_string).collect::<Vec<_>>().join("|");
+    }
+    for key in ["oneOf", "anyOf"] {
+        if let Some(alts) = node.get(key).and_then(Value::as_array) {
+            let mut forms: Vec<String> = Vec::new();
+            for alt in alts {
+                if alt.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                let form = schema_form(defs, alt, depth);
+                if !forms.contains(&form) {
+                    forms.push(form);
+                }
+            }
+            let sep = if forms.iter().all(|f| f.starts_with('"')) { "|" } else { " | " };
+            return forms.join(sep);
+        }
+    }
+    if let Some([only]) = node.get("allOf").and_then(Value::as_array).map(Vec::as_slice) {
+        return schema_form(defs, only, depth);
+    }
+    let ty = match node.get("type") {
+        Some(Value::String(s)) => s.as_str(),
+        Some(Value::Array(list)) => list.iter().filter_map(Value::as_str).find(|t| *t != "null").unwrap_or(""),
+        _ => "",
+    };
+    match ty {
+        "integer" | "number" => {
+            match (node.get("minimum").and_then(number_text), node.get("maximum").and_then(number_text)) {
+                (Some(min), Some(max)) => format!("{min}..{max}"),
+                _ if ty == "integer" => "int".into(),
+                _ => "num".into(),
+            }
+        }
+        "string" => "str".into(),
+        "boolean" => "bool".into(),
+        "array" => match node.get("items") {
+            Some(Value::Array(items)) => {
+                let forms: Vec<String> = items.iter().map(|i| schema_form(defs, i, depth + 1)).collect();
+                format!("[{}]", forms.join(", "))
+            }
+            None | Some(Value::Null) => "[...]".into(),
+            Some(items) => {
+                let item = schema_form(defs, items, depth + 1);
+                let min = node.get("minItems").and_then(Value::as_u64);
+                // A fixed-length list, such as a point.
+                match min {
+                    Some(n) if (1..=4).contains(&n) && node.get("maxItems").and_then(Value::as_u64) == min => {
+                        format!("[{}]", vec![item; n as usize].join(", "))
+                    }
+                    _ => format!("[{item}, ...]"),
+                }
+            }
+        },
+        "object" => {
+            let Some(props) = node.get("properties").and_then(Value::as_object) else {
+                return match node.get("additionalProperties") {
+                    Some(extra @ Value::Object(_)) => format!("{{<key>: {}}}", schema_form(defs, extra, depth + 1)),
+                    _ => "{...}".into(),
+                };
+            };
+            if depth >= 2 {
+                return "{...}".into();
+            }
+            let required: HashSet<&str> = node
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            // Required fields first, then in the usual order. A plain value shows only its name.
+            let mut keys: Vec<&String> = props.keys().collect();
+            keys.sort_by_key(|k| (!required.contains(k.as_str()), field_rank(k)));
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|key| {
+                    let form = schema_form(defs, &props[key], depth + 1);
+                    let plain = is_scalar_form(&form) || is_alias_form(&form) || form == "[int, int]";
+                    let mark = if required.contains(key.as_str()) { "" } else { "?" };
+                    if plain {
+                        format!("{key}{mark}")
+                    } else {
+                        format!("{key}{mark}: {form}")
+                    }
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        _ => "any".into(),
+    }
+}
+
+/// The form of one field of one op, or `None` for plain values (a number, a string, a flag) and
+/// points, which need no explaining.
+fn field_form(defs: &Map<String, Value>, schema: &Value) -> Option<String> {
+    let form = schema_form(defs, schema, 0);
+    if is_range(&form) {
+        // A range is worth showing unless it is only the limit of the number type.
+        let (min, max) = form.split_once("..")?;
+        let type_limit =
+            matches!(min, "0" | "1" | "-32768") && matches!(max, "65535" | "32767" | "4294967295");
+        return (!type_limit).then_some(form);
+    }
+    let plain = is_scalar_form(&form)
+        || is_alias_form(&form)
+        || matches!(form.as_str(), "[int, int]" | "[[int, int], ...]" | "[color, ...]");
+    (!plain).then_some(form)
+}
+
+fn op_variants(defs: &Map<String, Value>) -> &[Value] {
+    defs.get("Op")
         .and_then(|o| o.get("oneOf"))
         .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(&[], Vec::as_slice)
+}
 
-    let sig = |name: &str| op_signature(&variants, name);
-    let mut listed: HashSet<&str> = HashSet::new();
-    let mut lines = Vec::new();
-    for (family, ops, hint) in OP_FAMILIES {
-        for op in *ops {
-            listed.insert(*op);
-        }
-        let sigs: Vec<String> = ops.iter().map(|op| sig(op)).collect();
-        let mut chars = hint.chars();
-        let cap_hint = match chars.next() {
-            Some(c) => format!("{}{}", c.to_uppercase(), chars.as_str()),
-            None => String::new(),
+fn variant_name(variant: &Value) -> Option<&str> {
+    variant.pointer("/properties/op/enum/0").and_then(Value::as_str)
+}
+
+/// Op names in the schema, in schema order.
+pub fn schema_op_names(defs: &Map<String, Value>) -> Vec<&str> {
+    op_variants(defs).iter().filter_map(variant_name).collect()
+}
+
+/// Fields that have the same non-obvious form in two or more ops, such as `brush` or `target`.
+/// They are explained once in the tool description instead of in every signature.
+pub fn shared_field_forms(defs: &Map<String, Value>) -> Vec<(String, String)> {
+    let mut seen: Vec<(String, Vec<(String, usize)>)> = Vec::new();
+    for variant in op_variants(defs) {
+        let Some(props) = variant.get("properties").and_then(Value::as_object) else {
+            continue;
         };
-        lines.push(format!("- {family}: {}. {cap_hint}.", sigs.join(", ")));
-    }
-    let mut other = Vec::new();
-    for v in &variants {
-        if let Some(name) = v
-            .pointer("/properties/op/enum/0")
-            .and_then(Value::as_str)
-        {
-            if !listed.contains(name) {
-                other.push(sig(name));
+        for (field, schema) in props {
+            if field == "op" {
+                continue;
+            }
+            let Some(form) = field_form(defs, schema) else {
+                continue;
+            };
+            let at = seen.iter().position(|(f, _)| f == field).unwrap_or_else(|| {
+                seen.push((field.clone(), Vec::new()));
+                seen.len() - 1
+            });
+            let forms = &mut seen[at].1;
+            match forms.iter_mut().find(|(f, _)| *f == form) {
+                Some(entry) => entry.1 += 1,
+                None => forms.push((form, 1)),
             }
         }
     }
-    if !other.is_empty() {
-        lines.push(format!("- other: {}.", other.join(", ")));
+    let mut shared = Vec::new();
+    for (field, forms) in seen {
+        let mut best: Option<(String, usize)> = None;
+        for (form, count) in forms {
+            if best.as_ref().is_none_or(|(_, n)| count > *n) {
+                best = Some((form, count));
+            }
+        }
+        if let Some((form, count)) = best {
+            if count >= 2 {
+                shared.push((field, form));
+            }
+        }
     }
-    lines
+    shared
 }
 
-fn op_signature(variants: &[Value], name: &str) -> String {
-    let Some(variant) = variants.iter().find(|v| {
-        v.pointer("/properties/op/enum/0")
-            .and_then(Value::as_str)
-            == Some(name)
-    }) else {
+/// A compact call signature for one op from its schema variant, such as
+/// `add_tag(name, from, to, color?, direction?: "forward"|"reverse"|"ping_pong"|"ping_pong_reverse", repeat?)`.
+/// Required fields are plain, optional ones end in `?`, and a field whose value is not a plain
+/// number, string, flag, or point shows its JSON form unless `shared_field_forms` explains it.
+pub fn op_signature(defs: &Map<String, Value>, shared: &[(String, String)], name: &str) -> String {
+    let Some(variant) = op_variants(defs).iter().find(|v| variant_name(v) == Some(name)) else {
         return format!("{name}()");
     };
     let Some(props) = variant.get("properties").and_then(Value::as_object) else {
@@ -945,53 +1192,52 @@ fn op_signature(variants: &[Value], name: &str) -> String {
         .and_then(Value::as_array)
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
-
-    let rank = |field: &str| {
-        FIELD_ORDER
-            .iter()
-            .position(|f| *f == field)
-            .unwrap_or(FIELD_ORDER.len())
-    };
-    let mut req_fields: Vec<&str> = props
-        .keys()
-        .map(String::as_str)
-        .filter(|k| *k != "op" && required.contains(*k))
+    let mut fields: Vec<&str> = props.keys().map(String::as_str).filter(|k| *k != "op").collect();
+    fields.sort_by_key(|f| (!required.contains(f), field_rank(f)));
+    let parts: Vec<String> = fields
+        .into_iter()
+        .map(|field| {
+            let mark = if required.contains(field) { "" } else { "?" };
+            match field_form(defs, &props[field]) {
+                Some(form) if !shared.iter().any(|(f, s)| f == field && *s == form) => {
+                    format!("{field}{mark}: {form}")
+                }
+                _ => format!("{field}{mark}"),
+            }
+        })
         .collect();
-    let mut opt_fields: Vec<&str> = props
-        .keys()
-        .map(String::as_str)
-        .filter(|k| *k != "op" && !required.contains(*k))
-        .collect();
-    req_fields.sort_by_key(|f| rank(f));
-    opt_fields.sort_by_key(|f| rank(f));
-
-    let label = |field: &str, mark: &str| {
-        let is_rect_area = props.get(field).is_some_and(references_rect_area);
-        if is_rect_area {
-            format!("{field}{mark}: {{x,y,w,h}} | {{from,to}}")
-        } else {
-            format!("{field}{mark}")
-        }
-    };
-
-    let mut parts = Vec::new();
-    for f in req_fields {
-        parts.push(label(f, ""));
-    }
-    for f in opt_fields {
-        parts.push(label(f, "?"));
-    }
     format!("{name}({})", parts.join(", "))
 }
 
-fn references_rect_area(field: &Value) -> bool {
-    if field.get("$ref").and_then(Value::as_str) == Some("#/definitions/RectArea") {
-        return true;
+/// The family lines for `apply_ops`, with each op's signature. An op the families do not list
+/// still appears, under "other", so the list cannot silently drift from the schema.
+fn op_family_lines(defs: &Map<String, Value>) -> Vec<String> {
+    let shared = shared_field_forms(defs);
+    let sig = |name: &str| op_signature(defs, &shared, name);
+    let mut listed: HashSet<&str> = HashSet::new();
+    let mut lines = Vec::new();
+    for (family, ops, hint) in OP_FAMILIES {
+        listed.extend(ops.iter().copied());
+        let sigs: Vec<String> = ops.iter().map(|op| sig(op)).collect();
+        // A hint that opens with an op name keeps its lower case.
+        let word: String = hint.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+        let hint = if word.contains('_') {
+            (*hint).to_owned()
+        } else {
+            let mut chars = hint.chars();
+            chars.next().map(|c| format!("{}{}", c.to_uppercase(), chars.as_str())).unwrap_or_default()
+        };
+        lines.push(format!("- {family}: {}. {hint}.", sigs.join(", ")));
     }
-    if let Some(any_of) = field.get("anyOf").and_then(Value::as_array) {
-        return any_of
-            .iter()
-            .any(|v| v.get("$ref").and_then(Value::as_str) == Some("#/definitions/RectArea"));
+    let other: Vec<String> = schema_op_names(defs).into_iter().filter(|n| !listed.contains(n)).map(sig).collect();
+    if !other.is_empty() {
+        lines.push(format!("- other: {}.", other.join(", ")));
     }
-    false
+    lines
+}
+
+/// One line giving the form of every field `shared_field_forms` lists.
+fn shared_forms_line(defs: &Map<String, Value>) -> String {
+    let forms: Vec<String> = shared_field_forms(defs).into_iter().map(|(field, form)| format!("{field}: {form}")).collect();
+    format!("Shared fields: {}.", forms.join("; "))
 }

@@ -11,6 +11,22 @@ The engine code and WASM never leave the server. Callers send operations and get
 
 Requirements: Node 22.18 or later (the scripts in `scripts/` are TypeScript that Node runs directly), plus Rust with the `wasm32-unknown-unknown` target and `wasm-pack` to build the engine.
 
+## Native local MCP server (no Worker, no network)
+
+`crates/sprite-mcp` is a stdio MCP server that runs the engine in-process and keeps every sprite as a real `.aseprite` file in a folder you choose. It needs no account, API key, Node, or Cloudflare. It has the same ten tools as the hosted server, with local paths in place of uploads and download links.
+
+```bash
+cargo install --path crates/sprite-mcp
+```
+
+```bash
+claude mcp add sprite-local -- sprite-mcp --dir ~/sprites
+```
+
+`--dir` (or `SPRITE_ENGINE_DIR`, default `./sprites`) holds the `.aseprite` files and the undo history; `--exports` (or `SPRITE_ENGINE_EXPORTS`, default `<dir>/exports`) receives exported files. `import_file` takes a `path`, and opening an existing `.aseprite` file edits it in place. Edits made to a file in Aseprite are picked up on the next call as an undo step.
+
+Run its tests with `cargo test -p sprite-mcp`.
+
 ## Local mode
 
 Local mode needs only this repo and the toolchain above (Node, plus Rust and `wasm-pack` to build the engine): no Cloudflare account, no credentials, and no network. `wrangler dev` simulates the Durable Objects, their SQLite storage, and R2 on local disk (under `.wrangler/state`), and nothing in the Worker calls a remote API. `npm run dev` builds the WASM first.

@@ -14,8 +14,9 @@ use sprite_engine::export::ExportOptions;
 use sprite_engine::ops::Op;
 use sprite_engine::read::{HistoryListing, ReadInclude, ReadRequest, ReadResult};
 use sprite_engine::render::{PreviewOptions, RenderedImage};
+use sprite_core::document::Document;
 use sprite_engine::session::{
-    ApplyResult, CreateSpec, ImportFormat, ImportSpec, PaletteFileFormat, Session, SpriteSummary,
+    ApplyResult, CreateSpec, ImportFormat, ImportSpec, PaletteFileFormat, PasteSpec, Session, SpriteSummary,
 };
 use sprite_engine::UndoRecord;
 use std::collections::HashMap;
@@ -129,6 +130,27 @@ pub struct ImportedSprite {
     pub warnings: Vec<String>,
     pub palette_replaced: bool,
     pub reloaded_from_disk: bool,
+    /// The edit result when the source was added to an existing sprite as a layer.
+    pub pasted: Option<ApplyResult>,
+}
+
+/// What `import_file` was asked to bring in, and where.
+#[derive(Debug, Default)]
+pub struct ImportRequest<'a> {
+    /// A local file to read.
+    pub path: Option<&'a str>,
+    /// The file inline, in base64.
+    pub data_base64: Option<&'a str>,
+    /// Another sprite to copy in as a layer, in place of a file.
+    pub from_sprite_id: Option<&'a str>,
+    /// How to read the file; `None` detects the format.
+    pub spec: Option<ImportSpec>,
+    /// Set when the file is a palette that replaces the palette of `sprite_id`.
+    pub palette_format: Option<PaletteFileFormat>,
+    /// An existing sprite that receives the source as a new layer or a new palette.
+    pub sprite_id: Option<&'a str>,
+    /// Where the new layer goes in `sprite_id`.
+    pub as_layer: Option<PasteSpec>,
 }
 
 /// Result of `apply_ops`.
@@ -370,23 +392,56 @@ impl LocalStore {
         })
     }
 
-    /// Imports a sprite from a local file `path` or inline `data_base64`, or replaces an existing
-    /// sprite's palette when `palette_format` is `Some`.
-    pub fn import_file(
-        &mut self,
-        path: Option<&str>,
-        data_base64: Option<&str>,
-        spec: ImportSpec,
-        palette_format: Option<PaletteFileFormat>,
-        target_sprite_id: Option<&str>,
-    ) -> Result<ImportedSprite, StoreError> {
-        let (bytes, source_path) = match (path, data_base64) {
-            (Some(_), Some(_)) | (None, None) => {
+    /// Brings in a file or another sprite. Without `sprite_id` it creates a new sprite. With
+    /// `sprite_id` it changes that sprite as one undo step: a palette format replaces its palette,
+    /// and anything else is added as a new top layer placed by `as_layer`.
+    pub fn import_file(&mut self, request: ImportRequest<'_>) -> Result<ImportedSprite, StoreError> {
+        let ImportRequest { path, data_base64, from_sprite_id, spec, palette_format, sprite_id: target_sprite_id, as_layer } =
+            request;
+        let sources = [path, data_base64, from_sprite_id].iter().filter(|s| s.is_some()).count();
+        if sources != 1 {
+            return Err(StoreError::invalid_input(
+                "Give exactly one source: path (a local file path), data_base64, or from_sprite_id (another sprite).",
+            ));
+        }
+        if as_layer.is_some() && target_sprite_id.is_none() {
+            return Err(StoreError::invalid_input(
+                "as_layer places the source as a new layer of an existing sprite; give that sprite as sprite_id, or leave as_layer out to create a new sprite.",
+            ));
+        }
+        if as_layer.is_some() && palette_format.is_some() {
+            return Err(StoreError::invalid_input(
+                "as_layer cannot be used with a palette format; a palette file only replaces the palette.",
+            ));
+        }
+
+        if let Some(source_id) = from_sprite_id {
+            let Some(target) = target_sprite_id else {
                 return Err(StoreError::invalid_input(
-                    "Give exactly one of \"path\" (local file path) or \"data_base64\".",
+                    "from_sprite_id copies another sprite in as a new layer; give the sprite that receives it as sprite_id.",
+                ));
+            };
+            if source_id == target {
+                return Err(StoreError::invalid_input(
+                    "from_sprite_id and sprite_id are the same sprite; to copy within one sprite use duplicate_layer or copy_to in apply_ops.",
                 ));
             }
-            (Some(p), None) => {
+            if spec.is_some() || palette_format.is_some() {
+                return Err(StoreError::invalid_input("spec describes a file; leave it out with from_sprite_id."));
+            }
+            let (source, source_reloaded) = {
+                let (entry, reloaded) = self.load_and_sync_entry(source_id)?;
+                (entry.session.as_ref().expect("loaded").document().clone(), reloaded)
+            };
+            if source_reloaded {
+                self.persist_after_reload(source_id)?;
+            }
+            return self.paste_into(target, &source, &as_layer.unwrap_or_default(), Vec::new());
+        }
+
+        let spec = spec.unwrap_or_default();
+        let (bytes, source_path) = match (path, data_base64) {
+            (Some(p), _) => {
                 let abs = absolutize(Path::new(p))?;
                 let meta = fs::metadata(&abs).map_err(|e| {
                     StoreError::invalid_input(format!(
@@ -420,6 +475,7 @@ impl LocalStore {
                 (data, Some(abs))
             }
             (None, Some(b64)) => (decode_inline_base64(b64)?, None),
+            (None, None) => unreachable!("one source was checked above"),
         };
 
         if let Some(pfmt) = palette_format {
@@ -448,13 +504,8 @@ impl LocalStore {
                 warnings: Vec::new(),
                 palette_replaced: true,
                 reloaded_from_disk: reloaded,
+                pasted: None,
             });
-        }
-
-        if target_sprite_id.is_some() {
-            return Err(StoreError::invalid_input(
-                "sprite_id is only used with a palette format (palette_gpl, palette_pal, palette_hex); other imports create a new sprite, so leave sprite_id out.",
-            ));
         }
 
         let mut spec = spec;
@@ -474,6 +525,9 @@ impl LocalStore {
         });
 
         let (session, warnings) = Session::import(&bytes, &spec)?;
+        if let Some(target) = target_sprite_id {
+            return self.paste_into(target, session.document(), &as_layer.unwrap_or_default(), warnings);
+        }
         let summary = session.summary();
         let sprite_id = new_sprite_id();
         let name = session.document().name.clone();
@@ -521,6 +575,39 @@ impl LocalStore {
             warnings,
             palette_replaced: false,
             reloaded_from_disk: false,
+            pasted: None,
+        })
+    }
+
+    /// Adds `source` to an existing sprite as a new top layer, as one undo step, and saves it.
+    fn paste_into(
+        &mut self,
+        sprite_id: &str,
+        source: &Document,
+        place: &PasteSpec,
+        warnings: Vec<String>,
+    ) -> Result<ImportedSprite, StoreError> {
+        let (result, path, snap_bytes, reloaded) = {
+            let (entry, reloaded) = self.load_and_sync_entry(sprite_id)?;
+            let session = entry.session.as_mut().expect("loaded");
+            let (result, record) = session.paste(source, place)?;
+            let label = record.label.clone();
+            push_history(&mut entry.history, &mut entry.cursor, label, record);
+            let fp = write_aseprite_file(&entry.meta.aseprite_path, session)?;
+            let snap_bytes = session.save()?;
+            update_meta_after_edit(&mut entry.meta, &result.summary, fp);
+            (result, entry.meta.aseprite_path.clone(), snap_bytes, reloaded)
+        };
+        write_atomic(&self.snapshot_path(sprite_id), &snap_bytes)?;
+        self.save_index()?;
+        Ok(ImportedSprite {
+            sprite_id: sprite_id.to_owned(),
+            path,
+            summary: result.summary.clone(),
+            warnings,
+            palette_replaced: false,
+            reloaded_from_disk: reloaded,
+            pasted: Some(result),
         })
     }
 

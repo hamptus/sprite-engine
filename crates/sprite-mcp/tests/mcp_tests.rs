@@ -296,3 +296,177 @@ fn stdio_framing_and_error_reporting() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn text_of(tool_result: &Value) -> String {
+    assert_ne!(tool_result["isError"], json!(true), "tool failed: {tool_result}");
+    tool_result["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn png_size(tool_result: &Value) -> (u32, u32) {
+    use base64::Engine;
+    let data = tool_result["content"][0]["data"].as_str().expect("image content first");
+    let png = base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+    let be = |at: usize| u32::from_be_bytes([png[at], png[at + 1], png[at + 2], png[at + 3]]);
+    (be(16), be(20))
+}
+
+#[test]
+fn apply_ops_description_lists_every_op_with_its_form() {
+    let dir = temp_dir("signatures");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let listed = call(&mut store, 1, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let description = |name: &str| {
+        tools.iter().find(|t| t["name"] == name).unwrap()["description"].as_str().unwrap().to_owned()
+    };
+    let apply = description("apply_ops");
+
+    // Every op in the engine schema is in a family, so none falls into "other".
+    let schema = serde_json::to_value(sprite_engine::schema::engine_schema()).unwrap();
+    let variants = schema["definitions"]["Op"]["oneOf"].as_array().unwrap();
+    assert!(variants.len() >= 59);
+    for variant in variants {
+        let name = variant["properties"]["op"]["enum"][0].as_str().unwrap();
+        assert!(apply.contains(&format!("{name}(")), "apply_ops does not describe {name}");
+    }
+    assert!(!apply.contains("- other:"), "an op is missing from OP_FAMILIES");
+
+    // Signatures show the JSON a field takes, and shared fields are explained once.
+    assert!(apply.contains(r#"direction?: "forward"|"reverse"|"ping_pong"|"ping_pong_reverse""#), "{apply}");
+    assert!(apply.contains("Shared fields: "), "{apply}");
+    assert!(apply.contains(r#""square"|"circle""#), "{apply}");
+    assert!(apply.contains("text("));
+    assert!(apply.contains("snap_to_palette("));
+
+    assert!(description("import_file").contains("from_sprite_id"));
+    assert!(description("render_preview").contains("\"clean\""));
+    assert!(description("read_sprite").contains("\"lint\""));
+    let init = call(&mut store, 2, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("Making good pixel art"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn results_carry_the_palette_and_feedback_a_model_needs() {
+    let dir = temp_dir("feedback");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+
+    let created = call_tool(
+        &mut store,
+        1,
+        "create_sprite",
+        json!({ "width": 16, "height": 16, "name": "gem", "palette": ["#101020", "#30a0f0", "#f0f0f0"], "palette_lock": true }),
+    );
+    let sprite_id = extract_sprite_id(&created);
+    let created_text = text_of(&created);
+    assert!(created_text.contains("Palette (locked: drawing snaps to these): 0 #101020, 1 #30a0f0, 2 #f0f0f0"), "{created_text}");
+
+    // An off-palette color is snapped, and the result says what changed and where.
+    let drawn = text_of(&call_tool(
+        &mut store,
+        2,
+        "apply_ops",
+        json!({ "sprite_id": sprite_id, "ops": [{ "op": "text", "target": { "layer": "Layer 1" }, "x": 1, "y": 1, "text": "Hi", "color": "#f01010" }] }),
+    ));
+    assert!(drawn.contains("Changed: Layer 1 frame 0: "), "{drawn}");
+    assert!(drawn.contains(" px in [1, 1, "), "{drawn}");
+    assert!(drawn.contains("palette lock recolored"), "{drawn}");
+    assert!(!drawn.lines().any(|l| l.starts_with("Palette")), "{drawn}");
+
+    // A palette change repeats the palette.
+    let recolored = text_of(&call_tool(
+        &mut store,
+        3,
+        "apply_ops",
+        json!({ "sprite_id": sprite_id, "ops": [{ "op": "set_palette_color", "index": 1, "color": "#00ff00" }] }),
+    ));
+    assert!(recolored.lines().any(|l| l.starts_with("Palette (locked") && l.contains("1 #00ff00")), "{recolored}");
+
+    // A bad field says what JSON it takes.
+    let bad = call_tool(
+        &mut store,
+        4,
+        "apply_ops",
+        json!({ "sprite_id": sprite_id, "ops": [{ "op": "line", "target": { "layer": "Layer 1" }, "from": [0, 0], "to": [3, 3], "color": "#000000", "brush": 3 }] }),
+    );
+    assert_eq!(bad["isError"], json!(true));
+    let err: Value = serde_json::from_str(bad["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(err["message"].as_str().unwrap().contains(r#""square" | "circle""#), "{err}");
+    assert_eq!(err["op_index"], json!(0));
+
+    // A clean preview is sized for looking at and has no rulers; an inspect preview has them.
+    let clean = call_tool(&mut store, 5, "render_preview", json!({ "sprite_id": sprite_id, "style": "clean" }));
+    assert_eq!(png_size(&clean), (256, 256));
+    assert!(!text_of(&clean).contains("rulers"));
+    let inspect = call_tool(&mut store, 6, "render_preview", json!({ "sprite_id": sprite_id }));
+    assert!(text_of(&inspect).contains("The rulers on the top and left label sprite x and y."));
+
+    let read = text_of(&call_tool(&mut store, 7, "read_sprite", json!({ "sprite_id": sprite_id, "include": ["lint"] })));
+    let lint: Value = serde_json::from_str(&read).unwrap();
+    assert!(lint["lint"].is_object(), "{read}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_adds_a_file_or_another_sprite_as_a_layer() {
+    let dir = temp_dir("paste");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+
+    let prop = extract_sprite_id(&call_tool(&mut store, 1, "create_sprite", json!({ "width": 4, "height": 4, "name": "coin" })));
+    call_tool(
+        &mut store,
+        2,
+        "apply_ops",
+        json!({ "sprite_id": prop, "ops": [{ "op": "rect", "target": { "layer": "Layer 1" }, "from": [0, 0], "to": [3, 3], "color": "#ffcc00", "filled": true }] }),
+    );
+    let scene = extract_sprite_id(&call_tool(&mut store, 3, "create_sprite", json!({ "width": 16, "height": 16, "name": "scene" })));
+
+    // Another sprite, by id.
+    let pasted = text_of(&call_tool(
+        &mut store,
+        4,
+        "import_file",
+        json!({ "from_sprite_id": prop, "sprite_id": scene, "as_layer": { "name": "coin", "x": 6, "y": 5 } }),
+    ));
+    assert!(pasted.contains(&format!("Added layer \"coin\" (id 2) to sprite {scene} (one undo step).")), "{pasted}");
+    assert!(pasted.contains("coin frame 0: 16 px in [6, 5, 4, 4]"), "{pasted}");
+
+    // A file on disk: the coin's own .aseprite file.
+    let from_file = text_of(&call_tool(
+        &mut store,
+        5,
+        "import_file",
+        json!({ "path": dir.join("coin.aseprite").to_str().unwrap(), "sprite_id": scene, "as_layer": { "name": "coin 2", "x": 0, "y": 0 } }),
+    ));
+    assert!(from_file.contains("Added layer \"coin 2\""), "{from_file}");
+    assert!(from_file.contains("layers: Layer 1 (id 1), coin (id 2), coin 2 (id 3)"), "{from_file}");
+
+    // Each paste is one undo step, and the file on disk follows.
+    let undone = text_of(&call_tool(&mut store, 6, "undo", json!({ "sprite_id": scene })));
+    assert!(!undone.contains("coin 2"), "{undone}");
+    let bytes = fs::read(dir.join("scene.aseprite")).unwrap();
+    let (doc, _) = decode_aseprite_with_warnings("scene", &bytes).unwrap();
+    assert_eq!(doc.layers().len(), 2);
+
+    // Misuse is explained.
+    for (args, needle) in [
+        (json!({ "from_sprite_id": prop }), "give the sprite that receives it as sprite_id"),
+        (json!({ "from_sprite_id": scene, "sprite_id": scene }), "same sprite"),
+        (json!({ "path": "x.png", "as_layer": {} }), "as_layer places the source"),
+        (json!({ "sprite_id": scene }), "exactly one source"),
+    ] {
+        let result = call_tool(&mut store, 9, "import_file", args);
+        assert_eq!(result["isError"], json!(true));
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(needle), "{result}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
