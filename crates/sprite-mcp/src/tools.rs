@@ -613,7 +613,7 @@ fn preview_options_of(obj: &Map<String, Value>) -> Result<Option<PreviewOptions>
     }
 }
 
-const RELOAD_NOTE: &str = "Note: reloaded external edits from the .aseprite file on disk as a new undo step.";
+const RELOAD_NOTE: &str = "Note: the .aseprite file was changed on disk (by Aseprite or another server), so it was reloaded as a new undo step. Layer ids may have changed: go by the summary, or use layer names.";
 
 fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     for k in obj.keys() {
@@ -799,11 +799,12 @@ fn export_text(files: &[LocalExportFile]) -> String {
     )];
     for f in files {
         lines.push(format!(
-            "- {} ({}, {} bytes): {}",
+            "- {} ({}, {} bytes): {}{}",
             f.name,
             f.mime,
             f.size,
-            f.path.display()
+            f.path.display(),
+            if f.replaced { " (replaced the earlier file of this name; pass filename to keep both)" } else { "" }
         ));
     }
     lines.join("\n")

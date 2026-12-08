@@ -499,12 +499,26 @@ fn two_servers_on_one_folder_keep_each_others_sprites() {
     let edited = call_tool(&mut a, 5, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "add_frame" }] }));
     assert_ne!(edited["isError"], json!(true), "{edited}");
 
-    // A deleted sprite stays deleted, and a fresh server finds the rest.
-    call_tool(&mut b, 6, "delete_sprite", json!({ "sprite_id": one }));
-    call_tool(&mut a, 7, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "add_frame" }] }));
+    // A sprite deleted by one server is gone for the other, which had it loaded, and stays gone.
+    let deleted = call_tool(&mut b, 6, "delete_sprite", json!({ "sprite_id": one }));
+    assert_ne!(deleted["isError"], json!(true), "{deleted}");
+    let gone = call_tool(&mut a, 7, "apply_ops", json!({ "sprite_id": one, "ops": [{ "op": "add_frame" }] }));
+    assert_eq!(gone["isError"], json!(true), "{gone}");
+    assert!(!dir.join("one.aseprite").exists());
+    call_tool(&mut a, 8, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "add_frame" }] }));
     let mut c = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
-    let listed = text_of(&call_tool(&mut c, 8, "list_sprites", json!({})));
-    assert!(listed.contains(&two), "{listed}");
+    let listed = text_of(&call_tool(&mut c, 9, "list_sprites", json!({})));
+    assert!(listed.contains(&two) && !listed.contains(&one), "{listed}");
+
+    // One server's save does not put back the other's older listing data. "two" has 3 frames;
+    // the first server cuts it to 1 while the fresh server only knows it from the index.
+    call_tool(&mut a, 10, "apply_ops", json!({ "sprite_id": two, "ops": [{ "op": "delete_frame", "frames": [1, 2] }] }));
+    call_tool(&mut c, 11, "create_sprite", json!({ "width": 8, "height": 8, "name": "three" }));
+    let index = fs::read_to_string(dir.join(".sprite-engine/index.json")).unwrap();
+    let index: Value = serde_json::from_str(&index).unwrap();
+    let entry = index["sprites"].as_array().unwrap().iter().find(|e| e["sprite_id"] == json!(two)).unwrap();
+    assert_eq!(entry["frames"], json!(1), "{entry}");
+    assert!(!dir.join(".sprite-engine/index.lock").exists());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -556,6 +570,29 @@ fn opening_the_same_file_twice_gives_the_same_sprite() {
     let second = call_tool(&mut store, 4, "import_file", json!({ "path": file.to_str().unwrap() }));
     assert_eq!(extract_sprite_id(&first), extract_sprite_id(&second));
     assert!(text_of(&second).contains("already open"), "{second}");
+    // Another spelling of the same path is still the same file.
+    let other = user.join(".").join("art.aseprite");
+    let third = call_tool(&mut store, 5, "import_file", json!({ "path": other.to_str().unwrap() }));
+    assert_eq!(extract_sprite_id(&first), extract_sprite_id(&third));
+
+    // An export that replaces a different file of the same name says so.
+    let id = extract_sprite_id(&first);
+    call_tool(&mut store, 6, "export", json!({ "sprite_id": id, "format": "png", "scale": 2 }));
+    let sheet = text_of(&call_tool(&mut store, 7, "export", json!({ "sprite_id": id, "format": "sheet" })));
+    assert!(sheet.contains("replaced the earlier file"), "{sheet}");
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&user);
+}
+
+#[test]
+fn an_unreadable_index_is_set_aside() {
+    let dir = temp_dir("badindex");
+    fs::create_dir_all(dir.join(".sprite-engine")).unwrap();
+    fs::write(dir.join(".sprite-engine/index.json"), b"{ not json").unwrap();
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let created = call_tool(&mut store, 1, "create_sprite", json!({ "width": 8, "height": 8, "name": "fresh" }));
+    assert_ne!(created["isError"], json!(true), "{created}");
+    let kept = fs::read_dir(dir.join(".sprite-engine")).unwrap().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+    assert!(kept);
+    let _ = fs::remove_dir_all(&dir);
 }

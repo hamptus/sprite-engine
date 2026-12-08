@@ -19,6 +19,7 @@ use sprite_engine::session::{
     ApplyResult, CreateSpec, ImportFormat, ImportSpec, PaletteFileFormat, PasteSpec, Session, SpriteSummary,
 };
 use sprite_engine::UndoRecord;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Read;
@@ -178,6 +179,8 @@ pub struct LocalExportFile {
     pub mime: String,
     pub size: usize,
     pub path: PathBuf,
+    /// A different file of this name was in the exports folder and was replaced.
+    pub replaced: bool,
 }
 
 /// Structured error for store-level codes that sit alongside engine error codes.
@@ -267,6 +270,9 @@ pub struct LocalStore {
     sprites: HashMap<String, LiveSprite>,
     /// Sprites this process deleted, so a merge with the index on disk does not bring them back.
     deleted: HashSet<String>,
+    /// Each sprite's index entry as this process last read or wrote it, to tell its own changes
+    /// from those of another server on the same folder.
+    synced: RefCell<HashMap<String, serde_json::Value>>,
 }
 
 impl LocalStore {
@@ -282,8 +288,20 @@ impl LocalStore {
             config,
             sprites: HashMap::new(),
             deleted: HashSet::new(),
+            synced: RefCell::new(HashMap::new()),
         };
-        store.load_index()?;
+        if let Err(err) = store.load_index() {
+            // An index that cannot be read is set aside, so the server still starts. The
+            // .aseprite files stay where they are and can be imported again.
+            let path = store.index_path();
+            let aside = path.with_extension(format!("json.unreadable-{}", now_ms()));
+            fs::rename(&path, &aside).map_err(|_| err.clone())?;
+            eprintln!(
+                "sprite-mcp: {}. The index was moved to {} and a new one started; import your .aseprite files again to list them.",
+                err.message,
+                aside.display()
+            );
+        }
         Ok(store)
     }
 
@@ -311,42 +329,58 @@ impl LocalStore {
         self.snapshots_dir().join(format!("{sprite_id}.spst"))
     }
 
-    /// The entries of the index file on disk; none when there is no file yet.
-    fn read_index_file(&self) -> Result<Vec<PersistedEntry>, StoreError> {
+    /// The entries of the index file on disk; `None` when there is no file yet.
+    fn read_index_file(&self) -> Result<Option<Vec<PersistedEntry>>, StoreError> {
         let path = self.index_path();
         if !path.exists() {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let text = fs::read_to_string(&path)
             .map_err(|e| StoreError::internal(format!("Could not read {}: {e}", path.display())))?;
         let index: PersistedIndex = serde_json::from_str(&text)
             .map_err(|e| StoreError::internal(format!("Could not parse {}: {e}", path.display())))?;
-        Ok(index.sprites)
+        Ok(Some(index.sprites))
     }
 
-    /// Learns of sprites in the index on disk that this process does not hold yet: the ones
-    /// from earlier runs, and the ones another server on the same folder created since.
+    /// Brings this process in line with the index on disk, which other servers on the same
+    /// folder also write: sprites they created appear, sprites they deleted go away, and their
+    /// newer listing data replaces ours for sprites this process has not loaded.
     fn load_index(&mut self) -> Result<(), StoreError> {
-        for entry in self.read_index_file()? {
-            if self.sprites.contains_key(&entry.sprite_id) || self.deleted.contains(&entry.sprite_id) {
+        let Some(disk) = self.read_index_file()? else {
+            return Ok(());
+        };
+        let on_disk: HashMap<String, PersistedEntry> = disk.into_iter().map(|e| (e.sprite_id.clone(), e)).collect();
+        let mut synced = self.synced.borrow_mut();
+        // A sprite that was in the index and is not any more was deleted by another server.
+        let gone: Vec<String> =
+            self.sprites.keys().filter(|id| synced.contains_key(*id) && !on_disk.contains_key(*id)).cloned().collect();
+        for id in gone {
+            self.sprites.remove(&id);
+            synced.remove(&id);
+        }
+        for (id, entry) in on_disk {
+            if self.deleted.contains(&id) {
                 continue;
             }
-            self.sprites.insert(
-                entry.sprite_id.clone(),
-                LiveSprite {
-                    meta: entry,
-                    session: None,
-                    history: Vec::new(),
-                    cursor: 0,
-                },
-            );
+            match self.sprites.get_mut(&id) {
+                None => {
+                    synced.insert(id.clone(), entry_json(&entry));
+                    self.sprites.insert(id, LiveSprite { meta: entry, session: None, history: Vec::new(), cursor: 0 });
+                }
+                Some(live) => {
+                    if live.session.is_none() && synced.get(&id) == Some(&entry_json(&live.meta)) {
+                        synced.insert(id, entry_json(&entry));
+                        live.meta = entry;
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     /// Writes the index. Several servers may share one folder (two agent sessions in one
-    /// project), so the file on disk is merged in under a lock: entries this process does not
-    /// know are kept, not overwritten.
+    /// project), so the write starts from the file on disk, under a lock, and changes only the
+    /// entries this process created, changed, or deleted.
     fn save_index(&self) -> Result<(), StoreError> {
         fs::create_dir_all(self.state_dir())
             .map_err(|e| StoreError::internal(format!("Could not create state dir: {e}")))?;
@@ -376,17 +410,36 @@ impl LocalStore {
             }
         }
         let result = (|| {
-            let mut entries: Vec<PersistedEntry> = self.sprites.values().map(|s| s.meta.clone()).collect();
-            for other in self.read_index_file().unwrap_or_default() {
-                if !self.sprites.contains_key(&other.sprite_id) && !self.deleted.contains(&other.sprite_id) {
-                    entries.push(other);
+            let mut synced = self.synced.borrow_mut();
+            // No readable index on disk means there is nothing to merge with.
+            let disk = self.read_index_file().ok().flatten();
+            let mut out: HashMap<String, PersistedEntry> = disk
+                .iter()
+                .flatten()
+                .filter(|e| !self.deleted.contains(&e.sprite_id))
+                .map(|e| (e.sprite_id.clone(), e.clone()))
+                .collect();
+            let mut wrote = Vec::new();
+            for (id, live) in &self.sprites {
+                let ours = entry_json(&live.meta);
+                let known = synced.get(id);
+                if disk.is_some() && known.is_some() && !out.contains_key(id) {
+                    // It was in the index and another server deleted it since.
+                    continue;
+                }
+                if known != Some(&ours) || !out.contains_key(id) {
+                    out.insert(id.clone(), live.meta.clone());
+                    wrote.push((id.clone(), ours));
                 }
             }
+            let mut entries: Vec<PersistedEntry> = out.into_values().collect();
             entries.sort_by(|a, b| a.sprite_id.cmp(&b.sprite_id));
             let index = PersistedIndex { sprites: entries };
             let bytes = serde_json::to_vec_pretty(&index)
                 .map_err(|e| StoreError::internal(format!("Could not serialize index: {e}")))?;
-            write_atomic(&self.index_path(), &bytes)
+            write_atomic(&self.index_path(), &bytes)?;
+            synced.extend(wrote);
+            Ok(())
         })();
         if held {
             let _ = fs::remove_file(&lock);
@@ -494,6 +547,8 @@ impl LocalStore {
         let (bytes, source_path) = match (path, data_base64) {
             (Some(p), _) => {
                 let abs = absolutize(Path::new(p))?;
+                // One spelling per file, so the same file is not opened as two sprites.
+                let abs = fs::canonicalize(&abs).unwrap_or(abs);
                 let meta = fs::metadata(&abs).map_err(|e| {
                     StoreError::invalid_input(format!(
                         "Could not read file \"{}\": {e}",
@@ -577,7 +632,7 @@ impl LocalStore {
 
         if is_in_place_aseprite && target_sprite_id.is_none() {
             let _ = self.load_index();
-            let open = self.sprites.iter().find(|(_, s)| Some(&s.meta.aseprite_path) == source_path.as_ref()).map(|(id, _)| id.clone());
+            let open = self.sprites.iter().find(|(_, s)| Some(&s.meta.aseprite_path) == source_path.as_ref() || fs::canonicalize(&s.meta.aseprite_path).ok().as_ref() == source_path.as_ref()).map(|(id, _)| id.clone());
             if let Some(sprite_id) = open {
                 let (summary, path, reloaded) = {
                     let (entry, reloaded) = self.load_and_sync_entry(&sprite_id)?;
@@ -921,8 +976,10 @@ impl LocalStore {
         for file in files {
             let safe_name = sanitize_filename(&file.name);
             let out_path = self.config.exports_dir.join(&safe_name);
+            let replaced = fs::read(&out_path).is_ok_and(|old| old != file.bytes);
             write_atomic(&out_path, &file.bytes)?;
             written.push(LocalExportFile {
+                replaced,
                 name: safe_name,
                 mime: file.mime,
                 size: file.bytes.len(),
@@ -960,6 +1017,8 @@ impl LocalStore {
 
     /// Deletes a sprite from the store. Removes its `.aseprite` file only if sprite-mcp created it.
     pub fn delete_sprite(&mut self, sprite_id: &str) -> Result<Option<PathBuf>, StoreError> {
+        // The sprite may be one another server on the same folder created.
+        let _ = self.load_index();
         let entry = self.sprites.remove(sprite_id).ok_or_else(|| {
             StoreError::sprite_not_found(format!(
                 "No sprite \"{sprite_id}\". Use list_sprites to see existing sprites."
@@ -1022,15 +1081,20 @@ impl LocalStore {
         sprite_id: &str,
     ) -> Result<(&mut LiveSprite, bool), StoreError> {
         let snap_path = self.snapshot_path(sprite_id);
-        if !self.sprites.contains_key(sprite_id) {
-            // It may be a sprite another server on the same folder created.
-            let _ = self.load_index();
-        }
+        // Another server on the same folder may have created or deleted sprites.
+        let _ = self.load_index();
         let entry = self.sprites.get_mut(sprite_id).ok_or_else(|| {
             StoreError::sprite_not_found(format!(
-                "No sprite \"{sprite_id}\". Use list_sprites to see existing sprites."
+                "No sprite \"{sprite_id}\" (it may have been deleted). Use list_sprites to see existing sprites."
             ))
         })?;
+        if entry.meta.aseprite_path.is_dir() {
+            return Err(StoreError::invalid_input(format!(
+                "{} is a folder, not a file, so sprite \"{sprite_id}\" cannot be read or saved. Remove or rename the folder{}.",
+                entry.meta.aseprite_path.display(),
+                if entry.meta.owned_file { " and the next call writes the sprite again" } else { " and put the file back" }
+            )));
+        }
 
         // The `.aseprite` file may have been deleted. A file this server made is written again
         // from the last saved state; a file the user opened in place is theirs to put back.
@@ -1210,6 +1274,10 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         )));
     }
     Ok(())
+}
+
+fn entry_json(entry: &PersistedEntry) -> serde_json::Value {
+    serde_json::to_value(entry).unwrap_or(serde_json::Value::Null)
 }
 
 fn file_fingerprint(path: &Path) -> Result<FileFingerprint, StoreError> {
