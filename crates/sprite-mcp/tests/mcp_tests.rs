@@ -348,12 +348,13 @@ fn apply_ops_description_lists_every_op_with_its_form() {
     assert!(description("render_preview").contains("\"clean\""));
     assert!(description("read_sprite").contains("\"lint\""));
     let init = call(&mut store, 2, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "t", "version": "1" } }));
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("How to draw a good sprite"));
+    assert!(init["result"]["instructions"].as_str().unwrap().contains("This is a drawing tool, not a style"));
     // Some clients never show the instructions, so the method must also ride in the tool descriptions.
-    assert!(description("apply_ops").contains("How to draw a good sprite"));
+    assert!(description("apply_ops").contains("This is a drawing tool, not a style"));
+    assert!(description("apply_ops").contains("By hand:"));
     assert!(description("create_sprite").contains("finish"));
     let ops_desc = description("apply_ops");
-    let ex = ops_desc.lines().find(|l| l.starts_with("Example, a 24x24 mushroom")).expect("apply_ops example");
+    let ex = ops_desc.lines().find(|l| l.starts_with("Example of the quick way, a 24x24 mushroom")).expect("apply_ops example");
     let mut example: Value = serde_json::from_str(&ex[ex.find('{').unwrap()..]).expect("example is JSON");
     let sprite = extract_sprite_id(&call_tool(&mut store, 3, "create_sprite", json!({ "width": 24, "height": 24 })));
     example["sprite_id"] = json!(sprite);
