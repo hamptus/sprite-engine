@@ -250,6 +250,7 @@ fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, fra
     let norm = (lx * lx + ly * ly + lz * lz).sqrt();
     let (lx, ly, lz) = (lx / norm, ly / norm, lz / norm);
     let (layer, frame) = drawable(doc, target)?;
+    let hi_res = doc.width().max(doc.height()) > 48;
     let frames = match frames {
         Some(sel) => resolve_frames(doc, sel)?,
         None => vec![frame],
@@ -301,10 +302,14 @@ fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, fra
                 let nz = (1.0 - nx * nx - ny * ny).max(0.0).sqrt();
                 let mut lit = nx * lx + ny * ly + nz * lz;
                 let wide = w.min(h) >= 6;
-                // On big forms, wobble the band edges in 2 to 3 px clumps so tones read as
-                // clusters (leaves, shingles, fur) rather than smooth stripes.
-                if w.min(h) >= 10 {
-                    lit += 0.2 * clump_noise(x, y);
+                // Wobble the band edges in 2 to 3 px clumps so tones read as clusters (leaves,
+                // shingles, fur) rather than smooth stripes. That suits low-resolution sprites; on a
+                // canvas over 48 px the clumps read as mottling, so they fade out on forms from 24
+                // to 40 px and big forms get smooth bands.
+                let size = w.min(h);
+                if size >= 10 {
+                    let amount = if hi_res { ((40 - size) as f32 / 16.0).clamp(0.0, 1.0) } else { 1.0 };
+                    lit += 0.2 * amount * clump_noise(x, y);
                 }
                 let step: i8 = if wide && lit > 0.97 {
                     2

@@ -750,6 +750,23 @@ fn finish_shades_and_outlines_every_frame() {
 }
 
 #[test]
+fn finish_keeps_big_forms_smooth() {
+    // 3 px texture clumps read as mottling on a big form, so a big disc gets smooth tone bands.
+    let mut s = with_palette(96, 96);
+    apply(&mut s, json!([{ "op": "ellipse", "target": target(), "from": [4, 4], "to": [91, 91], "color": "#c9a227", "filled": true }, { "op": "finish" }])).unwrap();
+    let mut changes = 0;
+    for y in 10..86 {
+        for x in 10..85 {
+            if px(&s, "Layer 1", 0, x, y).a != 0 && px(&s, "Layer 1", 0, x + 1, y).a != 0 && px(&s, "Layer 1", 0, x, y) != px(&s, "Layer 1", 0, x + 1, y) {
+                changes += 1;
+            }
+        }
+    }
+    // Smooth bands cross each row only a few times.
+    assert!(changes < 76 * 6, "{changes} tone changes across rows");
+}
+
+#[test]
 fn finish_says_when_art_touches_the_canvas_edge() {
     let mut s = with_palette(16, 16);
     let r = apply(&mut s, json!([{ "op": "rect", "target": target(), "from": [0, 4], "to": [8, 15], "color": "#00ff00", "filled": true }, { "op": "finish" }])).unwrap();
