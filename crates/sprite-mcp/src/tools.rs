@@ -1,7 +1,6 @@
 //! MCP tool definitions, dereferenced JSON Schemas, and tool dispatch.
 //!
-//! Tool names, descriptions, op signatures, and error JSON match the hosted MCP server, adapted
-//! for local disk paths (`import_file.path`, `.aseprite` paths on disk, and local `export` paths).
+//! Tool inputs use local disk paths (`import_file.path`, `.aseprite` paths on disk, and local `export` paths).
 
 use crate::store::{ImportRequest, LocalExportFile, LocalStore, StoreError, MAX_INLINE_BYTES, MAX_LABEL_CHARS, MAX_OPS};
 use base64::engine::general_purpose::STANDARD;

@@ -1,9 +1,9 @@
 /target
 /node_modules
-/dist
 /.wrangler
-/.superpowers
 /src/worker/pkg
+/dist
+/.superpowers
 /playwright-report
 /test-results
 .DS_Store
@@ -11,3 +11,8 @@
 .env.*
 .dev.vars
 *.log
+
+# Local generated scenes, datasets and pilots (kept out of git)
+/_artifacts
+/.worktrees
+/.playwright-mcp
