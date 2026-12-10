@@ -2,7 +2,7 @@
 //! naming the operation; unknown fields are rejected so typos fail loudly.
 
 use crate::{
-    refs::{ColorRef, FrameSel, LayerRef, Target},
+    refs::{CelRef, ColorRef, FrameSel, LayerRef, Target},
     session::ColorModeSpec,
 };
 use schemars::JsonSchema;
@@ -444,7 +444,7 @@ pub enum SelectShape {
     /// Pixels of one cel that match the color at `at` (magic wand).
     Color {
         /// The image cel to sample.
-        target: Target,
+        target: CelRef,
         /// Pixel whose color is matched `[x, y]`. Must be on the canvas.
         at: Point,
         /// Largest per-channel difference (alpha included) that still matches, 0..=255.
@@ -518,6 +518,49 @@ pub enum OutlinePlace {
     Inside,
 }
 
+/// Where the light comes from, for `shade`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LightSpec {
+    /// From the upper left (the default).
+    #[default]
+    TopLeft,
+    /// From straight above.
+    Top,
+    /// From the upper right.
+    TopRight,
+    /// From the left.
+    Left,
+    /// From the right.
+    Right,
+}
+
+/// The outline `finish` draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FinishOutline {
+    /// Each outline pixel is a deep shade of the color it borders (the default), as in
+    /// hand-made "selective" outlines.
+    #[default]
+    Color,
+    /// The darkest palette color all around.
+    Dark,
+    /// No outline.
+    None,
+}
+
+/// What `shade` treats as one form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadeBy {
+    /// Each area of one flat color is its own form (the default): draw each part in its own
+    /// base color and every part gets its own light and shadow.
+    #[default]
+    Parts,
+    /// The layer's whole silhouette is one form.
+    Whole,
+}
+
 /// A 3x3 convolution filter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -580,6 +623,44 @@ pub enum ColorDitherSpec {
     Ordered,
     /// Floyd-Steinberg error diffusion.
     FloydSteinberg,
+}
+
+/// How a `pixels_grid` treats its `.` and space cells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GridMode {
+    /// `.` and space leave the pixel below unchanged (the default).
+    #[default]
+    Overlay,
+    /// `.` and space erase the pixel, so the grid replaces its whole rectangle.
+    Replace,
+}
+
+/// A built-in pixel font.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub enum FontSpec {
+    /// 5 px wide, 7 px tall capitals (lower case descenders reach 1 px lower). Every printable
+    /// ASCII character. The default.
+    #[default]
+    #[serde(rename = "5x7")]
+    Standard,
+    /// 3 px wide, 5 px tall. Capitals, digits, and `. , ! ? : - + ' " / ( ) = % # * _ < >`; lower
+    /// case letters are drawn as capitals.
+    #[serde(rename = "3x5")]
+    Tiny,
+}
+
+/// How a sprite is resampled when it is scaled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScaleMethod {
+    /// Nearest neighbor (the default): exact for whole-number enlargements.
+    #[default]
+    Nearest,
+    /// For shrinking: each new pixel takes the most common color of the block it replaces, which
+    /// keeps flat areas and outlines clean. Use it to turn a large image into pixel art, then
+    /// `quantize_palette` or `snap_to_palette`. Enlarging behaves like `"nearest"`.
+    Dominant,
 }
 
 /// One edit to the sprite. A batch of operations applies atomically: if any fails, none apply.
@@ -784,10 +865,9 @@ pub enum Op {
         tiled: Option<TiledSpec>,
     },
     /// Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0
-    /// of each row is at `x`. `.` and space leave the pixel below unchanged (they do not erase);
-    /// every other character must be a key of `legend`. So writing a grid from `read` back onto a
-    /// layer that already has pixels does not clear the pixels under its `.` cells: `clear` the
-    /// area first, or map a character to `"transparent"` to erase on purpose.
+    /// of each row is at `x`. Every character other than `.` and space must be a key of `legend`.
+    /// By default `.` and space leave the pixel below unchanged; with `mode: "replace"` they
+    /// erase it, so the grid replaces its whole rectangle.
     PixelsGrid {
         /// The image cel to draw on.
         target: Target,
@@ -799,6 +879,11 @@ pub enum Op {
         rows: Vec<String>,
         /// Color of each character, such as `{ "#": "#000000", "s": { "index": 3 } }`.
         legend: BTreeMap<char, ColorRef>,
+        /// `"overlay"` (default: `.` and space leave pixels unchanged) or `"replace"` (`.` and
+        /// space erase, so the grid replaces its whole rectangle; use it to redraw a region read
+        /// with `read_sprite`).
+        #[serde(default)]
+        mode: GridMode,
         /// Brush tip. Defaults to a 1 px square.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brush: Option<BrushSpec>,
@@ -959,7 +1044,10 @@ pub enum Op {
         sample: FillSample,
     },
     /// Fills the cel with a two-color gradient from `from` (first color) to `to` (second color).
-    /// While something is selected only the selection is filled.
+    /// While something is selected only the selection is filled. Without a selection the gradient
+    /// covers the whole cel, so on a cel that already has pixels it fails unless `overwrite` is
+    /// true: put gradients on their own layer, or `select` the area first. `dither: "none"` blends
+    /// smoothly and so adds many in-between colors; the dithered kinds use only the two colors.
     Gradient {
         /// The image cel to draw on.
         target: Target,
@@ -979,6 +1067,31 @@ pub enum Op {
         /// selection always limits the gradient, with or without this.)
         #[serde(default)]
         selection_only: bool,
+        /// Allow the gradient to replace every pixel of a cel that already has some, when
+        /// nothing is selected. Defaults to false.
+        #[serde(default)]
+        overwrite: bool,
+    },
+    /// Writes text in a built-in pixel font. `x`, `y` is the top-left corner of the first
+    /// character; `\n` starts a new line.
+    Text {
+        /// The image cel to draw on.
+        target: Target,
+        /// Canvas x of the left edge of the text.
+        x: i32,
+        /// Canvas y of the top edge of the text.
+        y: i32,
+        /// The text, at most 512 characters. Printable ASCII and `\n`.
+        text: String,
+        /// Text color.
+        color: ColorRef,
+        /// `"5x7"` (default, full ASCII) or `"3x5"` (capitals, digits, common punctuation).
+        #[serde(default)]
+        font: FontSpec,
+        /// Empty pixels between characters, 0..=16. Defaults to 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[schemars(range(min = 0, max = 16))]
+        spacing: Option<u8>,
     },
     /// Erases pixels to transparent: individual `points`, or a filled `rect`. Give exactly one.
     Erase {
@@ -1044,8 +1157,9 @@ pub enum Op {
     CopyTo {
         /// The cel to copy from (any image layer).
         target: Target,
-        /// The image cel to paste onto. May be the same cel.
-        to: Target,
+        /// The image cel to paste onto. May be the same cel. When `target.frames` is given, each
+        /// frame is pasted onto the same frame of `to.layer` and `to.frame` is not used.
+        to: CelRef,
         /// Pixels to shift right. Defaults to 0.
         #[serde(default)]
         dx: i32,
@@ -1111,9 +1225,11 @@ pub enum Op {
         target: Target,
         /// -100..=100. Defaults to 0.
         #[serde(default)]
+        #[schemars(range(min = -100, max = 100))]
         brightness: i16,
         /// -100..=100. Defaults to 0.
         #[serde(default)]
+        #[schemars(range(min = -100, max = 100))]
         contrast: i16,
         /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
         /// Defaults to the target frame.
@@ -1126,12 +1242,15 @@ pub enum Op {
         target: Target,
         /// Hue shift in degrees, -180..=180. Defaults to 0.
         #[serde(default)]
+        #[schemars(range(min = -180, max = 180))]
         hue: f32,
         /// Saturation change, -1..=1 (added to the 0..1 saturation). Defaults to 0.
         #[serde(default)]
+        #[schemars(range(min = -1, max = 1))]
         saturation: f32,
         /// Value (brightness) change, -1..=1. Defaults to 0.
         #[serde(default)]
+        #[schemars(range(min = -1, max = 1))]
         value: f32,
         /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
         /// Defaults to the target frame.
@@ -1175,6 +1294,39 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<FrameSel>,
     },
+    /// Shades flat colors into rounded forms: across each form the side facing the light gets
+    /// lighter, warmer tones and the far side darker, cooler ones (two steps each way on forms 6
+    /// px or wider). Tones come from the palette when it has a close match and are added to it
+    /// otherwise. Draw each part as one flat base color, shade, then outline. Near-black pixels
+    /// (outlines) are left alone.
+    Shade {
+        /// The image cel to edit.
+        target: Target,
+        /// `"top_left"` (default), `"top"`, `"top_right"`, `"left"`, or `"right"`.
+        #[serde(default)]
+        light: LightSpec,
+        /// `"parts"` (default, each flat color area) or `"whole"` (the layer's silhouette).
+        #[serde(default)]
+        by: ShadeBy,
+        /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
+        /// Defaults to the target frame.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frames: Option<FrameSel>,
+    },
+    /// Finishes flat-colored art in one step, on every frame: shades each flat color area into
+    /// a rounded form (as `shade`), then outlines each layer with deep shades of the colors it
+    /// borders. Run it once, after the shapes are drawn and before small details like eyes.
+    Finish {
+        /// Layer id or name. Defaults to every visible image layer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        layer: Option<LayerRef>,
+        /// `"top_left"` (default), `"top"`, `"top_right"`, `"left"`, or `"right"`.
+        #[serde(default)]
+        light: LightSpec,
+        /// `"color"` (default), `"dark"`, or `"none"`.
+        #[serde(default)]
+        outline: FinishOutline,
+    },
     /// Removes stray pixels with a 3x3 median filter over opaque pixels.
     Despeckle {
         /// The image cel to edit.
@@ -1211,14 +1363,15 @@ pub enum Op {
         /// `"hue"`, `"luminance"`, or `"saturation"`.
         by: PaletteSortSpec,
     },
-    /// Appends `steps` colors blending from `from` to `to`, both included. The palette may hold
-    /// at most 256 colors.
+    /// Appends `steps` colors blending from `from` to `to`, both included. Colors the palette
+    /// already has are not added again, so the result's `created` says how many entries were
+    /// added and where. The palette may hold at most 256 colors.
     AddRamp {
         /// First color of the ramp.
         from: ColorRef,
         /// Last color of the ramp.
         to: ColorRef,
-        /// Number of colors to add, 2..=256.
+        /// Number of colors in the ramp, 2..=256.
         steps: u16,
     },
     /// Replaces the palette with at most `max_colors` colors picked from the sprite's pixels
@@ -1227,6 +1380,22 @@ pub enum Op {
     QuantizePalette {
         /// 2..=256 (3..=256 in indexed mode).
         max_colors: u16,
+    },
+    /// Recolors every opaque pixel to the palette color that looks nearest (alpha stays). Use it
+    /// after effects, smooth gradients, rotation, or imports that left colors outside the
+    /// palette. With `target`, only that cel (or its `frames`); without, every image cel.
+    SnapToPalette {
+        /// The cel to recolor. Omit for the whole sprite.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+    },
+    /// Turns the palette lock on or off. While it is on, every pixel a batch draws or changes is
+    /// snapped to the nearest palette color when the batch ends, so the sprite never leaves its
+    /// palette (RGBA mode; indexed sprites are always on palette). Pixels already there are not
+    /// touched: run `snap_to_palette` for those.
+    SetPaletteLock {
+        /// `true` to lock, `false` to unlock.
+        locked: bool,
     },
     /// Changes the canvas size without scaling. Content is placed by `anchor`; pixels outside
     /// the new canvas are cut off. Clears the selection.
@@ -1242,8 +1411,7 @@ pub enum Op {
         #[serde(default)]
         anchor: AnchorSpec,
     },
-    /// Scales the whole sprite (every cel and slice) with nearest neighbor sampling. Clears the
-    /// selection.
+    /// Scales the whole sprite (every cel and slice). Clears the selection.
     ScaleSprite {
         /// New width, 1..=1024.
         #[schemars(range(min = 1, max = 1024))]
@@ -1251,6 +1419,9 @@ pub enum Op {
         /// New height, 1..=1024.
         #[schemars(range(min = 1, max = 1024))]
         height: u32,
+        /// `"nearest"` (default) or `"dominant"` (for shrinking: most common color per block).
+        #[serde(default)]
+        method: ScaleMethod,
     },
     /// Converts the sprite to another color mode. To indexed, pixels map to the nearest palette
     /// color (optionally dithered) and a transparent entry is added at index 0 when the first
@@ -1322,6 +1493,7 @@ impl Op {
             Op::Fill { .. } => "fill",
             Op::Gradient { .. } => "gradient",
             Op::Erase { .. } => "erase",
+            Op::Text { .. } => "text",
             Op::Select { .. } => "select",
             Op::Deselect {} => "deselect",
             Op::InvertSelection {} => "invert_selection",
@@ -1340,16 +1512,123 @@ impl Op {
             Op::ReplaceColor { .. } => "replace_color",
             Op::Convolve { .. } => "convolve",
             Op::Despeckle { .. } => "despeckle",
+            Op::Shade { .. } => "shade",
+            Op::Finish { .. } => "finish",
             Op::SetPalette { .. } => "set_palette",
             Op::SetPaletteColor { .. } => "set_palette_color",
             Op::SortPalette { .. } => "sort_palette",
             Op::AddRamp { .. } => "add_ramp",
             Op::QuantizePalette { .. } => "quantize_palette",
+            Op::SnapToPalette { .. } => "snap_to_palette",
+            Op::SetPaletteLock { .. } => "set_palette_lock",
             Op::ResizeCanvas { .. } => "resize_canvas",
             Op::ScaleSprite { .. } => "scale_sprite",
             Op::SetColorMode { .. } => "set_color_mode",
             Op::AddSlice { .. } => "add_slice",
             Op::RemoveSlice { .. } => "remove_slice",
+        }
+    }
+
+    /// The main cel of this operation, when it has one: the `target` that may carry `frames`.
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            Op::UnlinkCel { target }
+            | Op::SetCel { target, .. }
+            | Op::ClearCel { target }
+            | Op::Pixels { target, .. }
+            | Op::PixelsGrid { target, .. }
+            | Op::Line { target, .. }
+            | Op::Rect { target, .. }
+            | Op::Ellipse { target, .. }
+            | Op::Polygon { target, .. }
+            | Op::Curve { target, .. }
+            | Op::Fill { target, .. }
+            | Op::Gradient { target, .. }
+            | Op::Erase { target, .. }
+            | Op::Text { target, .. }
+            | Op::Move { target, .. }
+            | Op::CopyTo { target, .. }
+            | Op::Flip { target, .. }
+            | Op::Rotate { target, .. }
+            | Op::Scale { target, .. }
+            | Op::Clear { target }
+            | Op::Outline { target, .. }
+            | Op::BrightnessContrast { target, .. }
+            | Op::Hsv { target, .. }
+            | Op::Invert { target, .. }
+            | Op::ReplaceColor { target, .. }
+            | Op::Convolve { target, .. }
+            | Op::Despeckle { target, .. }
+            | Op::Shade { target, .. } => Some(target),
+            Op::SnapToPalette { target } => target.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// This operation aimed at one frame: `target.frame` set and `target.frames` cleared. A
+    /// `copy_to` pastes onto the same frame of its destination layer.
+    pub fn at_frame(&self, frame: usize) -> Op {
+        let mut op = self.clone();
+        let aim = |t: &mut Target| {
+            t.frame = frame;
+            t.frames = None;
+        };
+        match &mut op {
+            Op::UnlinkCel { target }
+            | Op::SetCel { target, .. }
+            | Op::ClearCel { target }
+            | Op::Pixels { target, .. }
+            | Op::PixelsGrid { target, .. }
+            | Op::Line { target, .. }
+            | Op::Rect { target, .. }
+            | Op::Ellipse { target, .. }
+            | Op::Polygon { target, .. }
+            | Op::Curve { target, .. }
+            | Op::Fill { target, .. }
+            | Op::Gradient { target, .. }
+            | Op::Erase { target, .. }
+            | Op::Text { target, .. }
+            | Op::Move { target, .. }
+            | Op::Flip { target, .. }
+            | Op::Rotate { target, .. }
+            | Op::Scale { target, .. }
+            | Op::Clear { target }
+            | Op::Outline { target, .. }
+            | Op::BrightnessContrast { target, .. }
+            | Op::Hsv { target, .. }
+            | Op::Invert { target, .. }
+            | Op::ReplaceColor { target, .. }
+            | Op::Convolve { target, .. }
+            | Op::Despeckle { target, .. }
+            | Op::Shade { target, .. } => aim(target),
+            Op::CopyTo { target, to, .. } => {
+                aim(target);
+                to.frame = frame;
+            }
+            Op::SnapToPalette { target: Some(target) } => aim(target),
+            _ => {}
+        }
+        op
+    }
+
+    /// Whether the operation changes a cel's image, so that cels linked together need it only
+    /// once. The cel operations (`unlink_cel`, `set_cel`, `clear_cel`) act on each cel instead.
+    pub fn edits_image(&self) -> bool {
+        !matches!(self, Op::UnlinkCel { .. } | Op::SetCel { .. } | Op::ClearCel { .. })
+    }
+
+    /// The operation's own `frames` field (effects have one), when given.
+    pub fn own_frames(&self) -> Option<&FrameSel> {
+        match self {
+            Op::Outline { frames, .. }
+            | Op::BrightnessContrast { frames, .. }
+            | Op::Hsv { frames, .. }
+            | Op::Invert { frames, .. }
+            | Op::ReplaceColor { frames, .. }
+            | Op::Convolve { frames, .. }
+            | Op::Despeckle { frames, .. }
+            | Op::Shade { frames, .. } => frames.as_ref(),
+            _ => None,
         }
     }
 }

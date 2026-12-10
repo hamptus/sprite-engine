@@ -40,7 +40,7 @@ pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) 
             let oy = offset(*height, doc.height(), fy);
             Ok(doc.resize_canvas(*width, *height, ox, oy)?)
         }
-        Op::ScaleSprite { width, height } => Ok(doc.resize_sprite_nearest(*width, *height)?),
+        Op::ScaleSprite { width, height, method } => Ok(doc.resize_sprite(*width, *height, *method == crate::ops::ScaleMethod::Dominant)?),
         Op::AddSlice {
             name,
             bounds,

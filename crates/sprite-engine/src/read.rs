@@ -4,7 +4,7 @@
 use crate::{
     error::{EngineError, ErrorCode},
     ops::Bounds,
-    refs::{resolve_frame, resolve_layer, Target},
+    refs::{resolve_frame, resolve_layer, CelRef},
     session::{Session, SpriteSummary},
 };
 use schemars::JsonSchema;
@@ -27,10 +27,13 @@ pub const LEGEND_CHARS: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUV
 pub enum ReadInclude {
     /// The sprite summary: size, color mode, frames, layers, tags, selection.
     Structure,
-    /// The palette as `#rrggbbaa` colors, plus the transparent index in indexed mode.
+    /// The palette as `#rrggbb` colors (`#rrggbbaa` when not opaque), plus the transparent index in indexed mode.
     Palette,
     /// Pixels of one region, as described by `pixels`.
     Pixels,
+    /// Checks of the sprite as it renders: colors outside the palette, colors that look the
+    /// same, isolated pixels, partly transparent pixels, with advice for each.
+    Lint,
     /// The undo history: step labels, the cursor, and whether undo and redo are possible. The
     /// service fills this in from the history it stores; the engine keeps no history and returns
     /// none.
@@ -42,7 +45,7 @@ pub enum ReadInclude {
 #[serde(deny_unknown_fields)]
 pub struct PixelsRequest {
     /// The layer and frame to read. With `composite: true` only the frame is used.
-    pub target: Target,
+    pub target: CelRef,
     /// Region in canvas pixels, at most 64x64 and inside the canvas. Defaults to the whole sprite
     /// when it is at most 64x64; larger sprites need a region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,7 +60,7 @@ pub struct PixelsRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRequest {
-    /// Parts to return: `"structure"`, `"palette"`, `"pixels"`, `"history"`. Defaults to
+    /// Parts to return: `"structure"`, `"palette"`, `"pixels"`, `"lint"`, `"history"`. Defaults to
     /// `["structure"]`.
     /// Pixels are also returned whenever `pixels` is given.
     #[serde(default = "default_include")]
@@ -90,10 +93,10 @@ pub struct PixelGrid {
     /// Rows of legend characters, top to bottom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<Vec<String>>,
-    /// Rows of `#rrggbbaa` colors, used instead of `rows` when the region has over 62 colors.
+    /// Rows of `#rrggbb` colors (`#rrggbbaa` when not opaque), used instead of `rows` when the region has over 62 colors.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hex_rows: Option<Vec<Vec<String>>>,
-    /// Character to `#rrggbbaa` color, assigned from `a-z`, `A-Z`, `0-9` in first-seen order
+    /// Character to `#rrggbb` color (`#rrggbbaa` when not opaque), assigned from `a-z`, `A-Z`, `0-9` in first-seen order
     /// (row by row, left to right).
     #[serde(default)]
     pub legend: BTreeMap<char, String>,
@@ -105,7 +108,7 @@ pub struct ReadResult {
     /// Sprite summary, when `"structure"` was included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SpriteSummary>,
-    /// Palette colors as `#rrggbbaa`, by index, when `"palette"` was included.
+    /// Palette colors as `#rrggbb` (`#rrggbbaa` when not opaque), by index, when `"palette"` was included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette: Option<Vec<String>>,
     /// In indexed mode, the palette index that means transparent (with `"palette"`). When a
@@ -116,6 +119,9 @@ pub struct ReadResult {
     /// The pixel region, when pixels were asked for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<PixelGrid>,
+    /// Checks of the sprite, when `"lint"` was included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint: Option<crate::lint::LintReport>,
     /// The undo history, when `"history"` was included (added by the service).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<HistoryListing>,
@@ -136,9 +142,10 @@ pub struct HistoryListing {
     pub can_redo: bool,
 }
 
-/// `#rrggbbaa` in lower case.
+/// `#rrggbb` in lower case, or `#rrggbbaa` when the color is not opaque: the form the sprite
+/// summary, edit reports, and lint use, so colors compare as text.
 pub fn hex_rgba(c: Rgba) -> String {
-    format!("#{:02x}{:02x}{:02x}{:02x}", c.r, c.g, c.b, c.a)
+    c.to_hex(c.a != 255).to_lowercase()
 }
 
 /// The transparent palette index in indexed mode.
@@ -167,6 +174,7 @@ pub(crate) fn read(session: &Session, req: &ReadRequest) -> Result<ReadResult, E
         palette: with_palette.then(|| doc.palette.colors().iter().map(|&c| hex_rgba(c)).collect()),
         transparent_index: if with_palette { transparent_index(doc) } else { None },
         pixels,
+        lint: wants(ReadInclude::Lint).then(|| crate::lint::lint(doc)),
         history: None,
     })
 }

@@ -4,7 +4,7 @@
 //
 // Storage:
 //   meta(key, value)       key_id, sprite_id, name, created_at, last_used_at (ms), revision, cursor,
-//                          index_listed, index_touched_at (ms)
+//                          index_listed, index_touched_at (ms), index_counts
 //   doc_chunks(seq, data)  the engine's save() bytes, split into 1 MB rows
 //   history(seq, ...)      one row per undo step: label, undo and redo records, revisions
 //   record_chunks(...)     records over 512 KiB, in 1 MB rows like the document
@@ -26,8 +26,14 @@ export const CHUNK_BYTES = 1024 * 1024;
  * A quarter of the 2 MB row limit, so a row stays under it even if both records were inline at once.
  */
 export const INLINE_RECORD_BYTES = 512 * 1024;
-/** Reads refresh the sprite's key index entry at most this often; edits always do. */
+/** Reads refresh the sprite's key index entry at most this often. */
 export const INDEX_TOUCH_MS = 60 * 60 * 1000;
+/** Edits refresh the key index entry at most this often, unless they change what the list shows (size, frames, layers). */
+export const INDEX_EDIT_TOUCH_MS = 60 * 1000;
+/** The retention alarm is pushed back at most this often. It reschedules itself from `last_used_at` when it fires early, so it never needs to be exact. */
+export const ALARM_REFRESH_MS = 24 * 60 * 60 * 1000;
+/** Largest saved sprite `projectBytes` returns, kept under the Workers RPC message limit. */
+export const MAX_PROJECT_COPY_BYTES = 24 * 1024 * 1024;
 /** Undo steps kept per sprite; the oldest are dropped first. */
 export const HISTORY_LIMIT = 100;
 /** A sprite is deleted this long after its last use. */
@@ -48,6 +54,8 @@ export type PreviewOptions = JsonObject;
 export type ReadRequest = JsonObject;
 /** `ExportOptions` from the engine schema. */
 export type ExportOptions = { format: string } & JsonObject;
+/** `PasteSpec` from the engine schema: where a pasted layer goes. */
+export type PasteSpec = { name?: string; frame?: number; x?: number; y?: number };
 /** Palette file formats `applyPaletteFile` accepts. */
 export type PaletteFileFormat = 'gpl' | 'pal' | 'hex';
 
@@ -78,6 +86,10 @@ export interface SpriteSummary {
   layers: LayerSummary[];
   tags: TagSummary[];
   palette_size: number;
+  /** Palette colors by index, as hex. */
+  palette: string[];
+  /** Whether drawing is snapped to the palette. */
+  palette_lock: boolean;
   transparent_index?: number;
   cel_bytes: number;
   selection?: { x: number; y: number; width: number; height: number; pixels: number };
@@ -94,11 +106,51 @@ export interface CreatedRef {
   count?: number;
 }
 
+/** `CelChange` from the engine schema: one cel a batch changed. */
+export interface CelChange {
+  layer: number;
+  layer_name: string;
+  frame: number;
+  pixels_changed: number;
+  /** `[x, y, w, h]` of the changed pixels. */
+  bounds?: [number, number, number, number];
+}
+
+/** `EditReport` from the engine schema: what a batch did to the pixels. */
+export interface EditReport {
+  changes: CelChange[];
+  more_changes?: number;
+  colors: number;
+  off_palette?: string[];
+  off_palette_count?: number;
+  snapped_pixels?: number;
+  notes?: string[];
+}
+
+/** `LintReport` from the engine schema: checks of the sprite as it renders. */
+export interface LintReport {
+  frames_checked: number;
+  colors: number;
+  off_palette: string[];
+  off_palette_count: number;
+  near_duplicate_colors: [string, string][];
+  isolated_pixels: { frame: number; x: number; y: number }[];
+  isolated_pixel_count: number;
+  partial_alpha_pixels: number;
+  edge_bumps?: { frame: number; x: number; y: number }[];
+  edge_bump_count?: number;
+  banding?: { frame: number; x: number; y: number }[];
+  banding_count?: number;
+  notes: string[];
+}
+
 /** `ApplyResult` from the engine schema. */
 export interface ApplyResult {
   applied: number;
   summary: SpriteSummary;
   created: CreatedRef[];
+  report: EditReport;
+  palette_changed: boolean;
 }
 
 /** The wire form of an `EngineError` (`EngineError.toJSON()`). */
@@ -123,6 +175,8 @@ export interface ReadResult {
     hex_rows?: string[][];
     legend?: Record<string, string>;
   } | null;
+  /** With `include: ["lint"]`: the engine's `LintReport`. */
+  lint?: LintReport | null;
   /** With `include: ["history"]`: the stored undo steps. */
   history?: HistoryListing | null;
 }
@@ -134,6 +188,13 @@ export interface ApplyOutcome {
   preview?: RenderedPreview;
   /** Why the preview failed. The edit itself was applied and saved. */
   preview_error?: EngineErrorJson;
+  /** After a paste: data from the source file that could not be kept. */
+  warnings?: string[];
+}
+
+/** Result of `render`: the preview and the sprite's summary, so callers need no second call. */
+export interface RenderOutcome extends RenderedPreview {
+  summary: SpriteSummary;
 }
 
 /** Result of `undo` and `redo`. `undone` is true when a step was undone (or redone). */
@@ -216,6 +277,32 @@ export class SpriteSession extends DurableObject<Env> {
     return this.finishEdit(session, 'import palette', out.result_json, out.undo_record, preview);
   }
 
+  /**
+   * Pastes another sprite into this one as a new top layer, as one undo step. `bytes` is a file to import with `spec`, or with `spec` null a saved project (from `projectBytes`).
+   */
+  async paste(bytes: Uint8Array, spec: ImportSpec | null, place: PasteSpec, preview?: PreviewOptions): Promise<ApplyOutcome> {
+    const session = this.loadSession();
+    const out = this.engine(() => session.paste(bytes, spec ? JSON.stringify(spec) : undefined, JSON.stringify(place)));
+    const outcome = await this.finishEdit(session, 'paste layer', out.result_json, out.undo_record, preview);
+    outcome.warnings = JSON.parse(out.warnings_json) as string[];
+    return outcome;
+  }
+
+  /** The sprite's saved project, for pasting into another sprite. Fails with `limit_exceeded` over `MAX_PROJECT_COPY_BYTES`. */
+  async projectBytes(): Promise<Uint8Array> {
+    this.requireSprite();
+    const size = this.sql.exec<{ n: number }>('SELECT COALESCE(SUM(LENGTH(data)), 0) AS n FROM doc_chunks').one().n;
+    if (size > MAX_PROJECT_COPY_BYTES) {
+      throw new EngineError('limit_exceeded', `The source sprite is ${size} bytes saved, over the ${MAX_PROJECT_COPY_BYTES} byte limit for copying between sprites. Export it as "aseprite" and import that file with sprite_id instead.`, undefined, {
+        what: 'sprite copy size',
+        limit: MAX_PROJECT_COPY_BYTES,
+        requested: size,
+      });
+    }
+    const bytes = this.readBlobRows(this.sql.exec<{ data: ArrayBuffer }>('SELECT data FROM doc_chunks ORDER BY seq'));
+    return this.afterRead(bytes);
+  }
+
   /** Undoes the newest step that has not been undone. */
   async undo(): Promise<UndoOutcome> {
     const session = this.loadSession();
@@ -275,10 +362,11 @@ export class SpriteSession extends DurableObject<Env> {
     return this.afterRead(this.historyListing());
   }
 
-  /** Renders a PNG preview (`PreviewOptions`). */
-  async render(opts: PreviewOptions = {}): Promise<RenderedPreview> {
+  /** Renders a PNG preview (`PreviewOptions`), with the sprite's summary. */
+  async render(opts: PreviewOptions = {}): Promise<RenderOutcome> {
     const session = this.loadSession();
-    return this.afterRead(this.engine(() => renderPreview(session, opts)));
+    const preview = this.engine(() => renderPreview(session, opts));
+    return this.afterRead({ ...preview, summary: this.summaryOf(session) });
   }
 
   /** Reads structure, palette, pixels, or undo history (`ReadRequest`). The engine reads the sprite; the history comes from storage. */
@@ -415,8 +503,18 @@ export class SpriteSession extends DurableObject<Env> {
   }
 
   private async afterCreate(summary: SpriteSummary): Promise<void> {
-    await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
+    await this.refreshAlarm(true);
     await this.syncIndex(summary, true);
+  }
+
+  /** Pushes the retention alarm back when it is missing or more than `ALARM_REFRESH_MS` behind (or `force` is set). An alarm that fires early reschedules itself from `last_used_at`, so leaving it a day behind loses nothing and saves a storage write on every call. */
+  private async refreshAlarm(force = false): Promise<void> {
+    const due = Date.now() + RETENTION_MS;
+    if (!force) {
+      const current = await this.ctx.storage.getAlarm();
+      if (current !== null && due - current < ALARM_REFRESH_MS) return;
+    }
+    await this.ctx.storage.setAlarm(due);
   }
 
   /** Stores an applied edit as a new undo step and optionally renders a preview. */
@@ -475,15 +573,20 @@ export class SpriteSession extends DurableObject<Env> {
   /** After a read: stamps the last use, pushes the retention alarm back, and refreshes the index hourly. */
   private async afterRead<T>(value: T): Promise<T> {
     this.setMeta('last_used_at', Date.now());
-    await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
+    await this.refreshAlarm();
     await this.syncIndex(null, false);
     return value;
   }
 
-  /** After an edit (already stamped in its transaction): retention alarm and key index. */
+  /**
+   * After an edit (already stamped in its transaction): retention alarm and key index. The index is updated at once when the edit changed what the list shows (size, frames, layers), else at most once per `INDEX_EDIT_TOUCH_MS`, so a run of drawing batches does not pay a second Durable Object call each.
+   */
   private async afterEdit(summary: IndexSummary): Promise<void> {
-    await this.ctx.storage.setAlarm(Date.now() + RETENTION_MS);
-    await this.syncIndex(summary, true);
+    await this.refreshAlarm();
+    const counts = indexCounts(summary);
+    const changed = this.meta('index_counts') !== counts;
+    const stale = Date.now() - Number(this.meta('index_touched_at') ?? 0) >= INDEX_EDIT_TOUCH_MS;
+    await this.syncIndex(summary, changed || stale);
   }
 
   /**
@@ -512,6 +615,7 @@ export class SpriteSession extends DurableObject<Env> {
       }
       this.setMeta('index_listed', 1);
       this.setMeta('index_touched_at', now);
+      this.setMeta('index_counts', indexCounts(counts));
     } catch (e) {
       console.error(JSON.stringify({ event: 'key_index_sync_failed', sprite_id: spriteId, message: String(e) }));
     }
@@ -744,6 +848,11 @@ export class SpriteSession extends DurableObject<Env> {
   private readBlobRows(cursor: SqlStorageCursor<{ data: ArrayBuffer }>): Uint8Array {
     return joinBytes(cursor.toArray().map((row) => new Uint8Array(row.data)));
   }
+}
+
+/** What the key index shows of a sprite, as one comparable string. */
+function indexCounts(s: IndexSummary): string {
+  return `${s.width}x${s.height}:${s.frames}:${s.layers.length}`;
 }
 
 /** Concatenates byte arrays. */

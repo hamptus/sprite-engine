@@ -19,7 +19,7 @@ use crate::read::ReadRequest;
 use crate::record::UndoRecord;
 use crate::render::PreviewOptions;
 use crate::schema::{parse_input, parse_ops};
-use crate::session::{ApplyResult, CreateSpec, ImportSpec, PaletteFileFormat, Session};
+use crate::session::{ApplyResult, CreateSpec, ImportSpec, PasteSpec, PaletteFileFormat, Session};
 use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -218,6 +218,28 @@ impl WasmSession {
         let ops = parse_ops(ops_json).map_err(throw)?;
         let (result, record) = self.inner.apply(&ops, label.as_deref()).map_err(throw)?;
         apply_output(&result, &record)
+    }
+
+    /// Pastes another sprite into this one as a new top layer, as one undo step. The source is a
+    /// project saved with `save` when `spec_json` is `undefined`, or else a file to import with
+    /// that `ImportSpec`. `paste_json` is a `PasteSpec`. Returns
+    /// `{ result_json, undo_record, warnings_json }`.
+    #[wasm_bindgen(unchecked_return_type = "WasmApplyResult & { warnings_json: string }")]
+    pub fn paste(&mut self, bytes: &[u8], spec_json: Option<String>, paste_json: &str) -> Result<JsValue, JsValue> {
+        let paste: PasteSpec = parse_input(paste_json).map_err(throw)?;
+        let (source, warnings) = match spec_json {
+            Some(spec_json) => {
+                let spec: ImportSpec = parse_input(&spec_json).map_err(throw)?;
+                Session::import(bytes, &spec).map_err(throw)?
+            }
+            None => (Session::load(bytes).map_err(throw)?, Vec::new()),
+        };
+        let (result, record) = self.inner.paste(source.document(), &paste).map_err(throw)?;
+        object(&[
+            ("result_json", JsValue::from_str(&to_json(&result)?)),
+            ("undo_record", Uint8Array::from(record.to_bytes().as_slice()).into()),
+            ("warnings_json", JsValue::from_str(&to_json(&warnings)?)),
+        ])
     }
 
     /// Replaces the palette with a palette file (`format` is `"gpl"`, `"pal"`, or `"hex"`) as

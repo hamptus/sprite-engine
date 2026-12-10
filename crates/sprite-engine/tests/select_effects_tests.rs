@@ -210,17 +210,18 @@ fn move_selection_moves_pixels_and_clears_source() {
 
 #[test]
 fn rotate_90_exact() {
-    // Whole cel, square canvas: (x, y) goes to (h - 1 - y, x) for a clockwise quarter turn.
+    // Nothing selected: the drawn area (3x3 at the origin here) turns about its own center, so
+    // (x, y) goes to (2 - y, x) for a clockwise quarter turn.
     let mut s = session(4, 4);
     paint_pattern(&mut s);
     let before = pixels_of(&s, "Layer 1", 0);
     apply(&mut s, json!([{ "op": "rotate", "target": t(), "degrees": 90 }])).unwrap();
-    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((3 - y, x), c)).collect();
+    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((2 - y, x), c)).collect();
     assert_eq!(pixels_of(&s, "Layer 1", 0), expected);
     apply(&mut s, json!([{ "op": "rotate", "target": t(), "degrees": -90, "algorithm": "nearest" }])).unwrap();
     assert_eq!(pixels_of(&s, "Layer 1", 0), before, "-90 undoes 90 exactly");
     apply(&mut s, json!([{ "op": "rotate", "target": t(), "degrees": 180 }])).unwrap();
-    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((3 - x, 3 - y), c)).collect();
+    let expected: BTreeMap<_, _> = before.iter().map(|(&(x, y), &c)| ((2 - x, 2 - y), c)).collect();
     assert_eq!(pixels_of(&s, "Layer 1", 0), expected);
 
     // A 3x1 selection turns into 1x3 around the same center.
@@ -610,8 +611,15 @@ fn gradient_respects_selection_without_selection_only() {
     assert_eq!(err.op_index, Some(1));
     assert!(s.document().selection().is_some(), "the failed batch kept the selection");
     apply(&mut s, json!([{ "op": "deselect" }])).unwrap();
-    apply(&mut s, json!([{ "op": "gradient", "target": t(), "from": [0, 0], "to": [5, 0], "colors": ["#000000", "#ffffff"] }]))
-        .unwrap();
+    // With no selection a gradient fills the cel, so it refuses to cover existing pixels unasked.
+    let err = apply(&mut s, json!([{ "op": "gradient", "target": t(), "from": [0, 0], "to": [5, 0], "colors": ["#000000", "#ffffff"] }]))
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    apply(
+        &mut s,
+        json!([{ "op": "gradient", "target": t(), "from": [0, 0], "to": [5, 0], "colors": ["#000000", "#ffffff"], "overwrite": true }]),
+    )
+    .unwrap();
     assert_eq!(painted(&s).len(), 36, "with no selection a gradient fills the cel");
 }
 
@@ -687,8 +695,9 @@ fn copy_to_scale_and_clear() {
 fn palette_operations() {
     let mut s = session_with(json!({ "width": 4, "height": 1, "palette": ["#000000", "#ff0000", "#00ff00"] }));
     let created = apply(&mut s, json!([{ "op": "add_ramp", "from": "#000000", "to": "#ffffff", "steps": 3 }])).unwrap();
-    assert_eq!(created, vec![CreatedRef::PaletteEntries { first: 3, count: 3 }]);
-    assert_eq!(s.document().palette.get(4).unwrap(), Rgba::new(128, 128, 128, 255));
+    // Black is already in the palette, so the ramp adds only its other two colors.
+    assert_eq!(created, vec![CreatedRef::PaletteEntries { first: 3, count: 2 }]);
+    assert_eq!(s.document().palette.get(3).unwrap(), Rgba::new(128, 128, 128, 255));
     apply(&mut s, json!([{ "op": "set_palette_color", "index": 1, "color": "#0000ff" }])).unwrap();
     assert_eq!(s.document().palette.get(1).unwrap(), BLUE);
     apply(&mut s, json!([{ "op": "sort_palette", "by": "luminance" }])).unwrap();

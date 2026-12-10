@@ -415,6 +415,7 @@ fn edit_user_data(doc: &mut Document, object: &ObjectRef, edit: impl FnOnce(&mut
                 &Target {
                     layer: layer.clone(),
                     frame: *frame,
+                    frames: None,
                 },
             )?;
             let cel = doc

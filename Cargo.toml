@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/sprite-core",
     "crates/sprite-engine",
+    "crates/sprite-mcp",
 ]
 
 [workspace.package]

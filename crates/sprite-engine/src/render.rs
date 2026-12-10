@@ -21,6 +21,8 @@ use std::{borrow::Cow, collections::HashSet};
 pub const MAX_PREVIEW_DIM: u32 = 2048;
 /// The default scale is the largest one that keeps the longest side within this many pixels.
 pub const DEFAULT_PREVIEW_DIM: u32 = 512;
+/// The default scale of a `"clean"` preview keeps the longest side within this many pixels.
+pub const CLEAN_PREVIEW_DIM: u32 = 256;
 /// Largest scale factor.
 pub const MAX_PREVIEW_SCALE: u8 = 16;
 /// Most onion skin frames on each side.
@@ -57,6 +59,19 @@ pub enum PreviewLayout {
     Grid,
 }
 
+/// What a preview is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewStyle {
+    /// For editing: large, with a pixel grid, coordinate rulers, and a checkerboard behind
+    /// transparent pixels.
+    #[default]
+    Inspect,
+    /// For judging the art the way a viewer sees it: no grid, no rulers, a flat background, and a
+    /// default scale that keeps the image within 256 px per side.
+    Clean,
+}
+
 /// Onion skin: neighboring frames drawn faintly behind each rendered frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -88,8 +103,24 @@ pub struct PreviewOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1, max = 16))]
     pub scale: Option<u8>,
+    /// `"inspect"` (the default) or `"clean"`. `"clean"` shows the sprite as a viewer sees it: no
+    /// grid, no rulers, a flat `background` (mid gray unless given), and a default scale that
+    /// keeps the image within 256 px per side. Use it to judge shapes, shading, and readability; use `"inspect"` to find
+    /// coordinates.
+    #[serde(default)]
+    pub style: PreviewStyle,
+    /// A flat `#rrggbb` color behind transparent pixels in place of the checkerboard, to see the
+    /// sprite on the background it will be used on. Defaults to none (`"clean"`: `#808080`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<String>,
+    /// Draw coordinate rulers along the top and left of each frame: ticks labeled with the
+    /// sprite x and y they sit on, so positions can be read off the image. They add a dark
+    /// margin to the image. Defaults to on in the `"inspect"` style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rulers: Option<bool>,
     /// Draw a 1 px pixel grid (mid gray, 40% alpha) on each sprite pixel's top and left edge,
-    /// inside the frame. Defaults to on when the scale is 4 or more; never drawn at scale 1.
+    /// inside the frame. Defaults to on when the scale is 4 or more in the `"inspect"` style;
+    /// never drawn at scale 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<bool>,
     /// Draw a gray checkerboard behind transparent pixels. Defaults to true. When false,
@@ -121,6 +152,9 @@ impl Default for PreviewOptions {
             frames: default_frames(),
             layout: None,
             scale: None,
+            style: PreviewStyle::Inspect,
+            background: None,
+            rulers: None,
             grid: None,
             checkerboard: true,
             onion: None,
@@ -154,6 +188,9 @@ pub struct RenderedImage {
     pub scale: u8,
     /// The frames shown, in the order they appear.
     pub frames: Vec<usize>,
+    /// Whether coordinate rulers were drawn.
+    #[serde(default)]
+    pub rulers: bool,
 }
 
 /// Cell arrangement of a preview at one scale.
@@ -166,11 +203,21 @@ struct Layout {
     label_scale: u32,
     /// Separator width between cells (0 or 1).
     sep: u32,
+    /// Width of the ruler left of each frame (0 without rulers).
+    ruler_w: u32,
+    /// Height of the ruler above each frame (0 without rulers).
+    ruler_h: u32,
+    /// Sprite pixels between ruler labels.
+    ruler_step: u32,
     width: u64,
     height: u64,
 }
 
-fn layout(doc: &Document, frames: usize, kind: PreviewLayout, scale: u32, labels: bool) -> Layout {
+fn digits(n: u32) -> u32 {
+    n.max(1).ilog10() + 1
+}
+
+fn layout(doc: &Document, frames: usize, kind: PreviewLayout, scale: u32, labels: bool, rulers: bool) -> Layout {
     let n = frames as u64;
     let (cols, rows) = match kind {
         PreviewLayout::Single => (1, 1),
@@ -189,8 +236,17 @@ fn layout(doc: &Document, frames: usize, kind: PreviewLayout, scale: u32, labels
     let label_scale = (cell_w / 32).clamp(1, 3);
     let band = if labeled { 7 * label_scale } else { 0 };
     let sep = u32::from(labeled);
-    let width = cols * cell_w as u64 + (cols - 1) * sep as u64;
-    let height = rows * (band + cell_h) as u64 + (rows - 1) * sep as u64;
+    // Left ruler: 1 px margin, the widest y label, 1 px gap, 2 px tick. Top ruler: 1 px margin,
+    // a 5 px label, 1 px gap, 2 px tick.
+    let (ruler_w, ruler_h) = if rulers { (digits(doc.height() - 1) * 4 + 3, 9) } else { (0, 0) };
+    // Labels sit a power of two apart, far enough that neighbors never touch.
+    let room = (digits(doc.width() - 1) * 4 + 1).max(7);
+    let mut ruler_step = 1;
+    while ruler_step * scale < room {
+        ruler_step *= 2;
+    }
+    let width = cols * (ruler_w + cell_w) as u64 + (cols - 1) * sep as u64;
+    let height = rows * (band + ruler_h + cell_h) as u64 + (rows - 1) * sep as u64;
     Layout {
         // `cols` only exceeds u32 when `width` is already far past the cap, which is checked first.
         cols: cols.min(u32::MAX as u64) as u32,
@@ -199,6 +255,9 @@ fn layout(doc: &Document, frames: usize, kind: PreviewLayout, scale: u32, labels
         band,
         label_scale,
         sep,
+        ruler_w,
+        ruler_h,
+        ruler_step,
         width,
         height,
     }
@@ -295,12 +354,26 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
         )));
     }
 
+    let clean = opts.style == PreviewStyle::Clean;
+    let background = match &opts.background {
+        Some(hex) => {
+            let c = Rgba::from_hex(hex).map_err(|_| EngineError::invalid(format!("background must be a \"#rrggbb\" color, got {hex:?}")))?;
+            Some(Rgba::new(c.r, c.g, c.b, 255))
+        }
+        None if clean => Some(Rgba::new(0x80, 0x80, 0x80, 255)),
+        None => None,
+    };
+    let rulers = opts.rulers.unwrap_or(!clean);
+    let rulers_at = |_: u8| rulers;
+    let lay_at = |s: u8| layout(doc, frames.len(), kind, s as u32, opts.frame_labels, rulers_at(s));
+    let default_dim = if clean { CLEAN_PREVIEW_DIM } else { DEFAULT_PREVIEW_DIM };
+
     let (scale, lay) = match opts.scale {
         Some(s) if s == 0 || s > MAX_PREVIEW_SCALE => {
             return Err(EngineError::invalid(format!("scale must be 1..={MAX_PREVIEW_SCALE}, got {s}")))
         }
         Some(s) => {
-            let lay = layout(doc, frames.len(), kind, s as u32, opts.frame_labels);
+            let lay = lay_at(s);
             if lay.width > MAX_PREVIEW_DIM as u64 || lay.height > MAX_PREVIEW_DIM as u64 {
                 return Err(too_large(lay.width, lay.height, "use a smaller scale, fewer frames, or omit scale"));
             }
@@ -310,8 +383,16 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
             let fits = |l: &Layout, max: u32| l.width <= max as u64 && l.height <= max as u64;
             let chosen = (1..=MAX_PREVIEW_SCALE)
                 .rev()
-                .map(|s| (s, layout(doc, frames.len(), kind, s as u32, opts.frame_labels)))
-                .find(|(s, l)| *s == 1 || fits(l, DEFAULT_PREVIEW_DIM));
+                .map(|s| (s, lay_at(s)))
+                .find(|(s, l)| {
+                    // A clean preview is for judging the art, so each frame gets the room.
+                    let roomy = if clean {
+                        l.cell_w <= default_dim && l.cell_h <= default_dim && fits(l, 2 * DEFAULT_PREVIEW_DIM)
+                    } else {
+                        fits(l, default_dim)
+                    };
+                    *s == 1 || roomy
+                });
             let (s, lay) = chosen.ok_or_else(|| EngineError::internal("no preview scale considered"))?;
             if !fits(&lay, MAX_PREVIEW_DIM) {
                 return Err(too_large(lay.width, lay.height, "render fewer frames or use the grid layout"));
@@ -319,14 +400,15 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
             (s, lay)
         }
     };
-    let grid = scale >= 2 && opts.grid.unwrap_or(scale >= 4);
+    let grid = scale >= 2 && opts.grid.unwrap_or(!clean && scale >= 4);
 
     let vdoc = visibility_doc(doc, opts)?;
     let vdoc: &Document = &vdoc;
     let mut out = CanvasBuffer::new(lay.width as u32, lay.height as u32)?;
     let s = scale as u32;
-    let pitch_x = lay.cell_w + lay.sep;
-    let pitch_y = lay.band + lay.cell_h + lay.sep;
+    let outer_w = lay.ruler_w + lay.cell_w;
+    let pitch_x = outer_w + lay.sep;
+    let pitch_y = lay.band + lay.ruler_h + lay.cell_h + lay.sep;
 
     if lay.sep > 0 {
         for col in 1..lay.cols {
@@ -346,14 +428,20 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
 
     for (i, &frame) in frames.iter().enumerate() {
         let i = i as u32;
-        let ox = (i % lay.cols) * pitch_x;
+        let cell_x = (i % lay.cols) * pitch_x;
         let oy = (i / lay.cols) * pitch_y;
         if lay.band > 0 {
-            fill_rect(&mut out, ox, oy, lay.cell_w, lay.band, LABEL_BACKGROUND);
-            draw_number(&mut out, frame, ox, oy, lay.cell_w, lay.label_scale);
+            fill_rect(&mut out, cell_x, oy, outer_w, lay.band, LABEL_BACKGROUND);
+            draw_number(&mut out, frame, cell_x, oy, outer_w, lay.label_scale);
         }
-        let iy = oy + lay.band;
-        if opts.checkerboard {
+        let ox = cell_x + lay.ruler_w;
+        let iy = oy + lay.band + lay.ruler_h;
+        if rulers {
+            draw_rulers(&mut out, doc, &lay, cell_x, oy + lay.band, s);
+        }
+        if let Some(color) = background {
+            fill_rect(&mut out, ox, iy, lay.cell_w, lay.cell_h, color);
+        } else if opts.checkerboard {
             draw_checkerboard(&mut out, ox, iy, lay.cell_w, lay.cell_h, s);
         }
         // Farthest ghosts first so nearer ones land on top, then the frame itself. Each composite
@@ -386,6 +474,7 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
         height: out.height(),
         scale,
         frames,
+        rulers,
     })
 }
 
@@ -461,6 +550,42 @@ const DIGITS: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b101, 0b111],
     [0b111, 0b101, 0b111, 0b001, 0b111],
 ];
+
+/// Rulers for the frame whose ruler corner is at `(x0, y0)`: a dark margin above and left of the
+/// frame, with a tick at the center of every `ruler_step`th sprite pixel and its coordinate.
+fn draw_rulers(out: &mut CanvasBuffer, doc: &Document, lay: &Layout, x0: u32, y0: u32, scale: u32) {
+    fill_rect(out, x0, y0, lay.ruler_w + lay.cell_w, lay.ruler_h, LABEL_BACKGROUND);
+    fill_rect(out, x0, y0 + lay.ruler_h, lay.ruler_w, lay.cell_h, LABEL_BACKGROUND);
+    let (ix, iy) = ((x0 + lay.ruler_w) as i32, (y0 + lay.ruler_h) as i32);
+    for n in (0..doc.width()).step_by(lay.ruler_step as usize) {
+        let cx = ix + (n * scale + scale / 2) as i32;
+        out.set_pixel(cx, iy - 1, LABEL_COLOR);
+        out.set_pixel(cx, iy - 2, LABEL_COLOR);
+        let w = (digits(n) * 4 - 1) as i32;
+        draw_digits(out, n, (cx - w / 2).max(x0 as i32 + 1), y0 as i32 + 1);
+    }
+    for n in (0..doc.height()).step_by(lay.ruler_step as usize) {
+        let cy = iy + (n * scale + scale / 2) as i32;
+        out.set_pixel(ix - 1, cy, LABEL_COLOR);
+        out.set_pixel(ix - 2, cy, LABEL_COLOR);
+        let w = (digits(n) * 4 - 1) as i32;
+        draw_digits(out, n, ix - 3 - w, (cy - 2).max(y0 as i32 + 1));
+    }
+}
+
+/// Writes `number` with its top-left corner at `(x, y)`, one output pixel per glyph pixel.
+fn draw_digits(out: &mut CanvasBuffer, number: u32, x: i32, y: i32) {
+    for (i, ch) in number.to_string().bytes().enumerate() {
+        let glyph = &DIGITS[(ch - b'0') as usize];
+        for (row, bits) in glyph.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (0b100 >> col) != 0 {
+                    out.set_pixel(x + i as i32 * 4 + col, y + row as i32, LABEL_COLOR);
+                }
+            }
+        }
+    }
+}
 
 /// Writes `number` in the band at `(x0, y0)`, `label_scale` px per glyph pixel, inset by one
 /// glyph pixel and clipped to the cell width.

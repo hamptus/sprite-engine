@@ -679,7 +679,33 @@ fn collect_layers_dfs<'a>(
     }
 }
 
-/// Encodes `Document` into a genuine Aseprite v1.3 `.ase` / `.aseprite` binary file (32-bit RGBA depth).
+/// The pixels of an image or tile in the file's color depth: RGBA as it is, grayscale as value
+/// and alpha, indexed as palette indexes (the nearest entry for a color the palette lacks).
+fn pack_pixels<'a>(doc: &Document, rgba: &'a [u8], index_of: &std::collections::HashMap<[u8; 4], u8>) -> std::borrow::Cow<'a, [u8]> {
+    match doc.color_mode {
+        ColorMode::Rgba => std::borrow::Cow::Borrowed(rgba),
+        ColorMode::Grayscale => std::borrow::Cow::Owned(
+            rgba.chunks_exact(4)
+                .flat_map(|px| [((299 * px[0] as u32 + 587 * px[1] as u32 + 114 * px[2] as u32 + 500) / 1000) as u8, px[3]])
+                .collect(),
+        ),
+        ColorMode::Indexed { transparent_index } => std::borrow::Cow::Owned(
+            rgba.chunks_exact(4)
+                .map(|px| {
+                    if px[3] == 0 {
+                        return transparent_index;
+                    }
+                    index_of.get(px).copied().unwrap_or_else(|| {
+                        doc.palette.nearest_color_index(Rgba::new(px[0], px[1], px[2], 255), Some(transparent_index as usize)).min(255) as u8
+                    })
+                })
+                .collect(),
+        ),
+    }
+}
+
+/// Encodes `Document` into a genuine Aseprite v1.3 `.ase` / `.aseprite` binary file, in the
+/// sprite's own color depth: 32-bit RGBA, 16-bit grayscale, or 8-bit indexed.
 ///
 /// Chunk order follows what Aseprite writes: in the first frame the color profile, external files,
 /// palette, sprite user data, tilesets (each followed by its user data and its tiles' user data),
@@ -689,6 +715,16 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     let width = doc.width().min(u16::MAX as u32) as u16;
     let height = doc.height().min(u16::MAX as u32) as u16;
     let frame_count = doc.frame_count().min(u16::MAX as usize) as u16;
+    // Palette index by color, for indexed files. The first entry with a color wins, and the
+    // transparent index is never used for a visible pixel.
+    let mut index_of: std::collections::HashMap<[u8; 4], u8> = std::collections::HashMap::new();
+    if let ColorMode::Indexed { transparent_index } = doc.color_mode {
+        for (i, c) in doc.palette.colors().iter().enumerate().take(256) {
+            if i != transparent_index as usize {
+                index_of.entry([c.r, c.g, c.b, c.a]).or_insert(i as u8);
+            }
+        }
+    }
 
     let mut ordered_layers: Vec<(&Layer, u16)> = Vec::new();
     let mut visited = std::collections::HashSet::with_capacity(doc.layers().len());
@@ -777,7 +813,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     .ok_or_else(|| ase_err("Tileset byte size overflow"))?;
                 let mut raw_tiles = Vec::with_capacity(cap);
                 for tile_buf in &ts.tiles {
-                    raw_tiles.extend_from_slice(tile_buf.raw_rgba());
+                    raw_tiles.extend_from_slice(&pack_pixels(doc, tile_buf.raw_rgba(), &index_of));
                 }
                 let compressed = zlib_compress(&raw_tiles)?;
                 let mut flags = (ts.flags & !(TILESET_FLAG_EXTERNAL | TILESET_FLAG_TILES_INSIDE))
@@ -989,7 +1025,7 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
                     if buf.is_empty() && !has_meta && !linked_to {
                         continue;
                     }
-                    let compressed = zlib_compress(buf.raw_rgba())?;
+                    let compressed = zlib_compress(&pack_pixels(doc, buf.raw_rgba(), &index_of))?;
                     let mut cw = BinWriter::with_capacity(24 + compressed.len());
                     cw.u16(layer_seq_idx as u16);
                     cw.i16(cel.x as i16);
@@ -1078,7 +1114,11 @@ pub fn encode_aseprite(doc: &Document) -> Result<Vec<u8>, SpriteError> {
     header.u16(frame_count);
     header.u16(width);
     header.u16(height);
-    header.u16(32); // RGBA color depth
+    header.u16(match doc.color_mode {
+        ColorMode::Rgba => 32,
+        ColorMode::Grayscale => 16,
+        ColorMode::Indexed { .. } => 8,
+    });
     header.u32(header_flags);
     header.u16(doc.frames().first().map(|f| f.duration_ms).unwrap_or(100));
     header.u32(0);

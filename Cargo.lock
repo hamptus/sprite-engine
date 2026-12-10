@@ -619,6 +619,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sprite-mcp"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sprite-core",
+ "sprite-engine",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

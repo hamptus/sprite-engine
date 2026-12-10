@@ -25,6 +25,19 @@ const MAX_QUANTIZE_SAMPLES: u64 = 65_536;
 const ORDERED_SPREAD: f32 = 64.0;
 
 pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Result<(), EngineError> {
+    apply_op(doc, op, created)?;
+    // A locked sprite stays on its palette, so a new palette recolors the art that is there.
+    let replaces = matches!(op, Op::SetPalette { .. } | Op::SetPaletteColor { .. } | Op::QuantizePalette { .. });
+    if replaces && doc.palette_lock && doc.color_mode == ColorMode::Rgba {
+        if let Ok(palette) = opaque_palette(doc) {
+            let mut snap = snapper(&palette);
+            map_images(doc, |buf| map_pixels(buf, &mut snap));
+        }
+    }
+    Ok(())
+}
+
+fn apply_op(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Result<(), EngineError> {
     match op {
         Op::SetPalette { colors, preset } => {
             let mut palette = match (colors, preset) {
@@ -87,20 +100,32 @@ pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) 
                 return Err(EngineError::invalid(format!("steps must be 2..={MAX_PALETTE}, got {steps}")));
             }
             let first = doc.palette.len();
-            if first + steps > MAX_PALETTE {
+            let (a, b) = (resolve_color(doc, from)?, resolve_color(doc, to)?);
+            // A ramp between colors the palette already has would add them a second time.
+            let mut fresh: Vec<Rgba> = Vec::new();
+            for i in 0..steps {
+                let color = a.lerp(b, i as f32 / (steps - 1) as f32);
+                if !doc.palette.colors().contains(&color) && !fresh.contains(&color) {
+                    fresh.push(color);
+                }
+            }
+            if first + fresh.len() > MAX_PALETTE {
                 return Err(EngineError::new(
                     ErrorCode::LimitExceeded,
                     format!(
-                        "The palette has {first} colors; adding {steps} would pass the limit of {MAX_PALETTE}"
+                        "The palette has {first} colors; adding {} would pass the limit of {MAX_PALETTE}",
+                        fresh.len()
                     ),
                 )
-                .with_details(serde_json::json!({ "what": "palette colors", "limit": MAX_PALETTE, "requested": first + steps })));
+                .with_details(serde_json::json!({ "what": "palette colors", "limit": MAX_PALETTE, "requested": first + fresh.len() })));
             }
-            let (a, b) = (resolve_color(doc, from)?, resolve_color(doc, to)?);
-            for i in 0..steps {
-                doc.palette.push(a.lerp(b, i as f32 / (steps - 1) as f32));
+            let count = fresh.len();
+            for color in fresh {
+                doc.palette.push(color);
             }
-            created.push(CreatedRef::PaletteEntries { first, count: steps });
+            if count > 0 {
+                created.push(CreatedRef::PaletteEntries { first, count });
+            }
             Ok(())
         }
         Op::QuantizePalette { max_colors } => {
@@ -165,8 +190,212 @@ pub(super) fn apply(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) 
                 }
             }
         }
+        Op::SetPaletteLock { locked } => {
+            doc.palette_lock = *locked;
+            Ok(())
+        }
+        Op::SnapToPalette { target } => {
+            let palette = opaque_palette(doc)?;
+            let mut snap = snapper(&palette);
+            match target {
+                None => map_images(doc, |buf| map_pixels(buf, &mut snap)),
+                Some(target) => {
+                    let (layer, frame) = super::draw::drawable(doc, target)?;
+                    let new = match doc.cel_image_buffer(layer, frame)? {
+                        Some(buf) => map_pixels(buf, &mut snap),
+                        None => None,
+                    };
+                    if let Some(new) = new {
+                        *doc.ensure_editable_cel_buffer(layer, frame)? = new;
+                    }
+                }
+            }
+            Ok(())
+        }
         other => Err(EngineError::internal(format!("'{}' is not a palette operation", other.name()))),
     }
+}
+
+/// The palette's fully opaque colors, which pixels snap to.
+fn opaque_palette(doc: &Document) -> Result<Palette, EngineError> {
+    let colors: Vec<Rgba> = doc.palette.colors().iter().copied().filter(|c| c.a == 255).collect();
+    if colors.is_empty() {
+        return Err(EngineError::invalid("The palette has no opaque colors to snap to; set_palette first"));
+    }
+    Ok(Palette::from_colors("Opaque", colors))
+}
+
+/// A function that maps a pixel to the nearest color of `palette`, keeping its alpha. Results
+/// are remembered per color.
+fn snapper(palette: &Palette) -> impl FnMut(Rgba) -> Rgba + '_ {
+    let mut cache: HashMap<[u8; 3], [u8; 3]> = HashMap::new();
+    move |p: Rgba| {
+        let c = *cache.entry([p.r, p.g, p.b]).or_insert_with(|| {
+            let c = palette.get(palette.nearest_color_index(Rgba::new(p.r, p.g, p.b, 255), None)).unwrap_or(p);
+            [c.r, c.g, c.b]
+        });
+        Rgba::new(c[0], c[1], c[2], p.a)
+    }
+}
+
+/// What the palette lock did to a batch.
+#[derive(Debug, Default)]
+pub(crate) struct LockOutcome {
+    /// Pixels recolored.
+    pub pixels: u64,
+    /// The first few recolorings, as `(from, to)` hex colors.
+    pub examples: Vec<(String, String)>,
+    /// True when indexed mode did the recoloring, not the palette lock.
+    pub indexed: bool,
+}
+
+/// Indexed mode: every pixel is a palette entry. Pixels the batch left partly transparent or in
+/// a color the palette lacks (a color with alpha, a blur, an effect) become fully transparent
+/// (alpha under 128) or the nearest opaque palette color.
+pub(crate) fn enforce_indexed(before: &Document, after: &mut Document) -> LockOutcome {
+    let mut outcome = LockOutcome { indexed: true, ..LockOutcome::default() };
+    if !matches!(after.color_mode, ColorMode::Indexed { .. }) {
+        return outcome;
+    }
+    let Ok(palette) = opaque_palette(after) else {
+        return outcome;
+    };
+    let mut snap = snapper(&palette);
+    let old: std::collections::HashSet<*const CanvasBuffer> = before
+        .layers()
+        .iter()
+        .flat_map(|l| l.cels.iter())
+        .filter_map(|c| match &c.data {
+            CelData::Image(a) => Some(Arc::as_ptr(a)),
+            _ => None,
+        })
+        .collect();
+    let mut examples: std::collections::BTreeMap<[u8; 4], Rgba> = std::collections::BTreeMap::new();
+    let mut pixels = 0u64;
+    map_images(after, |buf| {
+        if old.contains(&(buf as *const CanvasBuffer)) {
+            return None;
+        }
+        map_pixels(buf, |p| {
+            let q = if p.a < 128 {
+                Rgba::TRANSPARENT
+            } else {
+                let c = snap(Rgba::new(p.r, p.g, p.b, 255));
+                Rgba::new(c.r, c.g, c.b, 255)
+            };
+            if q != p {
+                pixels += 1;
+                if examples.len() < 4 {
+                    examples.entry([p.r, p.g, p.b, p.a]).or_insert(q);
+                }
+            }
+            q
+        })
+    });
+    outcome.pixels = pixels;
+    let hex = |c: Rgba| if c.a == 0 { "transparent".to_owned() } else { c.to_hex(c.a != 255).to_lowercase() };
+    outcome.examples = examples.iter().map(|(from, to)| (hex(Rgba::new(from[0], from[1], from[2], from[3])), hex(*to))).collect();
+    outcome
+}
+
+/// The palette lock: in RGBA sprites whose lock is on, recolors to the nearest palette color
+/// every pixel whose color the batch brought into the sprite. A color the sprite already held
+/// (art drawn before the lock was turned on) is left alone wherever the batch moved it.
+pub(crate) fn enforce_palette_lock(before: &Document, after: &mut Document) -> LockOutcome {
+    let mut outcome = LockOutcome::default();
+    if !after.palette_lock || after.color_mode != ColorMode::Rgba {
+        return outcome;
+    }
+    let Ok(palette) = opaque_palette(after) else {
+        return outcome;
+    };
+    let mut snap = snapper(&palette);
+    let images = |doc: &Document| -> Vec<Arc<CanvasBuffer>> {
+        doc.layers()
+            .iter()
+            .flat_map(|l| l.cels.iter())
+            .filter_map(|c| match &c.data {
+                CelData::Image(a) => Some(a.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    let old_images = images(before);
+    let old: std::collections::HashSet<*const CanvasBuffer> = old_images.iter().map(Arc::as_ptr).collect();
+
+    // Off-palette colors in the cels the batch changed, with what each snaps to.
+    let mut fresh: HashMap<[u8; 4], Rgba> = HashMap::new();
+    for buf in images(after).iter().filter(|b| !old.contains(&Arc::as_ptr(b))) {
+        for px in buf.raw_rgba().chunks_exact(4) {
+            if px[3] == 0 || fresh.contains_key(px) {
+                continue;
+            }
+            let p = Rgba::new(px[0], px[1], px[2], px[3]);
+            let q = snap(p);
+            if q != p {
+                fresh.insert([px[0], px[1], px[2], px[3]], q);
+            }
+        }
+    }
+    if fresh.is_empty() {
+        return outcome;
+    }
+    // Colors the sprite held before the batch are not new, so they stay.
+    let mut seen: std::collections::HashSet<*const CanvasBuffer> = std::collections::HashSet::new();
+    'scan: for buf in old_images.iter().filter(|b| seen.insert(Arc::as_ptr(b))) {
+        for px in buf.raw_rgba().chunks_exact(4) {
+            if px[3] != 0 && fresh.remove(px).is_some() && fresh.is_empty() {
+                break 'scan;
+            }
+        }
+    }
+    if fresh.is_empty() {
+        return outcome;
+    }
+    let mut examples: Vec<(&[u8; 4], &Rgba)> = fresh.iter().collect();
+    examples.sort_by_key(|(from, _)| **from);
+    outcome.examples = examples
+        .iter()
+        .take(4)
+        .map(|(from, to)| (Rgba::new(from[0], from[1], from[2], from[3]).to_hex(from[3] != 255).to_lowercase(), to.to_hex(to.a != 255).to_lowercase()))
+        .collect();
+
+    let mut done: HashMap<*const CanvasBuffer, Option<Arc<CanvasBuffer>>> = HashMap::new();
+    // Replaced buffers stay alive until the end so their addresses cannot be reused as keys.
+    let mut kept: Vec<Arc<CanvasBuffer>> = Vec::new();
+    let layers: Vec<LayerId> = after.layers().iter().map(|l| l.id).collect();
+    for id in layers {
+        let Some(layer) = after.layer_mut(id) else { continue };
+        for cel in layer.cels.iter_mut() {
+            let CelData::Image(buf) = &mut cel.data else { continue };
+            let key = Arc::as_ptr(buf);
+            if old.contains(&key) {
+                continue;
+            }
+            if let Some(result) = done.get(&key) {
+                if let Some(new) = result {
+                    *buf = new.clone();
+                }
+                continue;
+            }
+            let mut out: Option<CanvasBuffer> = None;
+            for (i, px) in buf.raw_rgba().chunks_exact(4).enumerate() {
+                if px[3] == 0 {
+                    continue;
+                }
+                if let Some(q) = fresh.get(px) {
+                    outcome.pixels += 1;
+                    out.get_or_insert_with(|| (**buf).clone()).raw_rgba_mut()[i * 4..i * 4 + 4].copy_from_slice(&q.to_array());
+                }
+            }
+            let new = out.map(Arc::new);
+            done.insert(key, new.clone());
+            if let Some(new) = new {
+                kept.push(std::mem::replace(buf, new));
+            }
+        }
+    }
+    outcome
 }
 
 /// In indexed mode the transparent index must hold a transparent color: when index 0 is opaque,

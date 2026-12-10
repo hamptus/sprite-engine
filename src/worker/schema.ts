@@ -10,6 +10,9 @@ export const MAX_OPS = 1000;
 /** Longest undo label. */
 export const MAX_LABEL_CHARS = 256;
 
+/** A sprite id. */
+export const SpriteIdSchema = z.string().regex(SPRITE_ID_PATTERN, 'must be a sprite id like "spr_" followed by 22 characters, as returned by create or import');
+
 const any = z.unknown().optional();
 
 /** `CreateSpec`. */
@@ -20,6 +23,15 @@ export const CreateSpecSchema = z.strictObject({
   color_mode: any,
   palette: any,
   background: any,
+  palette_lock: z.boolean().optional(),
+});
+
+/** `PasteSpec`: where an imported or copied layer goes in an existing sprite. Checked by the engine. */
+export const PasteSpecSchema = z.strictObject({
+  name: z.string().max(256).nullable().optional(),
+  frame: any,
+  x: any,
+  y: any,
 });
 
 /**
@@ -35,6 +47,9 @@ export const PreviewOptionsSchema = z.strictObject({
   frames: any,
   layout: any,
   scale: any,
+  style: any,
+  background: any,
+  rulers: any,
   checkerboard: any,
   grid: any,
   frame_labels: any,
@@ -59,9 +74,6 @@ export const ExportOptionsSchema = z.strictObject({
   sheet: any,
 });
 
-/** A sprite id. */
-export const SpriteIdSchema = z.string().regex(SPRITE_ID_PATTERN, 'must be a sprite id like "spr_" followed by 22 characters, as returned by create or import');
-
 /** Input of `applyOps`. `preview: true` renders with default options. */
 export const ApplyOpsInputSchema = z.strictObject({
   ops: z
@@ -72,16 +84,18 @@ export const ApplyOpsInputSchema = z.strictObject({
   preview: z.union([z.boolean(), PreviewOptionsSchema]).nullable().optional(),
 });
 
-/** Input of `importSprite`: exactly one of `upload_id` and `data_base64`. */
+/** Input of `importSprite`: exactly one source out of `upload_id`, `data_base64`, and `from_sprite_id`. */
 export const ImportInputSchema = z
   .strictObject({
     upload_id: z.string().max(64).optional(),
     data_base64: z.string().optional(),
+    from_sprite_id: SpriteIdSchema.optional(),
     spec: ImportSpecSchema.optional(),
     sprite_id: SpriteIdSchema.optional(),
+    as_layer: PasteSpecSchema.optional(),
   })
-  .refine((v) => (v.upload_id === undefined) !== (v.data_base64 === undefined), {
-    message: 'give exactly one of upload_id (from POST /v1/uploads) and data_base64',
+  .refine((v) => [v.upload_id, v.data_base64, v.from_sprite_id].filter((s) => s !== undefined).length === 1, {
+    message: 'give exactly one source: data_base64, upload_id (from POST /v1/uploads), or from_sprite_id (another sprite of yours)',
   });
 
 export type ApplyOpsInput = z.infer<typeof ApplyOpsInputSchema>;

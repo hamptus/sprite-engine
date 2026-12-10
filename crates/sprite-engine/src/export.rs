@@ -193,7 +193,18 @@ fn base_name(requested: Option<&str>, doc: &Document) -> String {
 
 /// Fails when a frame scaled by `scale` is wider or taller than the export buffer cap.
 fn check_scaled(doc: &Document, scale: u32) -> Result<(), EngineError> {
-    validate_buffer_dimensions(doc.width() * scale, doc.height() * scale).map_err(EngineError::from)
+    validate_buffer_dimensions(doc.width() * scale, doc.height() * scale).map_err(|e| {
+        let mut err = EngineError::from(e);
+        err.message = format!(
+            "{}. A {}x{} frame at scale {scale} is {}x{} px; use a smaller scale",
+            err.message.trim_end_matches('.'),
+            doc.width(),
+            doc.height(),
+            doc.width() * scale,
+            doc.height() * scale
+        );
+        err
+    })
 }
 
 /// The `limit_exceeded` error for an export whose files would pass `MAX_EXPORT_BYTES`.
@@ -456,7 +467,16 @@ pub fn start(doc: &Document, opts: &ExportOptions) -> Result<ExportJob, EngineEr
             };
             let artifact = export_spritesheet(doc, &core).map_err(|e| match e {
                 SpriteError::InvalidArgument { message } => EngineError::new(ErrorCode::InvalidInput, message),
-                other => EngineError::from(other),
+                other => {
+                    let mut err = EngineError::from(other);
+                    if err.code == ErrorCode::LimitExceeded {
+                        err.message = format!(
+                            "{}. The sheet is too wide or tall as one row or column; wrap it with sheet.layout {{\"rows\": {{\"columns\": n}}}} or \"packed\", or use a smaller scale or fewer frames",
+                            err.message.trim_end_matches('.')
+                        );
+                    }
+                    err
+                }
             })?;
             check_budget(artifact.png_bytes.len() as u64 + artifact.metadata_json.len() as u64)?;
             Ok(ExportJob::ready(vec![

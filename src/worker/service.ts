@@ -2,7 +2,7 @@
 //
 // Isolation: Durable Object names are `${keyId}:${spriteId}` and R2 paths start with the key id. Both are built here only from the authenticated key id, never from caller input.
 
-import { EngineError, parseEngineError, requestTooLarge, type RenderedPreview } from './engine';
+import { EngineError, parseEngineError, requestTooLarge } from './engine';
 import { base64ToBytes, randomId } from './encoding';
 import { publicError } from './errors';
 import { deleteUpload, signExport, takeUpload, type ExportedFile, type StoredExportFile } from './files';
@@ -19,13 +19,16 @@ import {
 } from './schema';
 import type {
   ApplyOutcome,
+  ApplyResult,
   CreateSpec,
   EngineErrorJson,
   ExportOptions,
   ImportSpec,
   Op,
   PaletteFileFormat,
+  PasteSpec,
   PreviewOptions,
+  RenderOutcome,
   ReadRequest,
   ReadResult,
   SpriteSummary,
@@ -54,6 +57,8 @@ export interface ImportResult {
   warnings: string[];
   /** True when a palette file replaced an existing sprite's palette (no sprite was created). */
   palette_replaced?: true;
+  /** Set when the source was added to an existing sprite as a new layer (no sprite was created): the edit's result. */
+  pasted?: ApplyResult;
 }
 
 type Services = Pick<Env, 'SPRITE_SESSION' | 'KEY_INDEX' | 'FILES' | 'FILE_URL_SECRET'>;
@@ -67,7 +72,7 @@ export async function createSprite(env: Services, keyId: string, spec: unknown):
 }
 
 /**
- * Imports a file given as `upload_id` (from `POST /v1/uploads`) or `data_base64` (at most `MAX_INLINE_BYTES` decoded). Creates a new sprite, except with a palette format (`spec.format` of `palette_gpl`, `palette_pal`, or `palette_hex`) and a `sprite_id`, which replaces that sprite's palette as one undo step.
+ * Imports a file given as `upload_id` (from `POST /v1/uploads`) or `data_base64` (at most `MAX_INLINE_BYTES` decoded). Without `sprite_id` it creates a new sprite. With `sprite_id` it changes that sprite as one undo step: a palette format (`spec.format` of `palette_gpl`, `palette_pal`, or `palette_hex`) replaces its palette, and any other file is added as a new top layer placed by `as_layer`. `from_sprite_id` in place of a file adds another sprite of the same key as a layer.
  */
 export async function importSprite(env: Services, keyId: string, input: unknown): Promise<ImportResult> {
   const valid = validate(ImportInputSchema, input, 'import request');
@@ -76,17 +81,33 @@ export async function importSprite(env: Services, keyId: string, input: unknown)
   if (paletteFormat && !valid.sprite_id) {
     throw new EngineError('invalid_input', `Format "${String(spec.format)}" replaces the palette of an existing sprite; give its sprite_id.`);
   }
-  if (!paletteFormat && valid.sprite_id) {
-    throw new EngineError('invalid_input', 'sprite_id is only used with a palette format (palette_gpl, palette_pal, palette_hex); other imports create a new sprite, so leave sprite_id out.');
+  if (valid.as_layer && !valid.sprite_id) {
+    throw new EngineError('invalid_input', 'as_layer places the source as a new layer of an existing sprite; give that sprite as sprite_id, or leave as_layer out to create a new sprite.');
+  }
+  if (valid.from_sprite_id !== undefined) {
+    if (!valid.sprite_id) throw new EngineError('invalid_input', 'from_sprite_id copies another sprite in as a new layer; give the sprite that receives it as sprite_id.');
+    if (valid.from_sprite_id === valid.sprite_id) throw new EngineError('invalid_input', 'from_sprite_id and sprite_id are the same sprite; to copy within one sprite use duplicate_layer or copy_to in apply_ops.');
+    if (valid.spec) throw new EngineError('invalid_input', 'spec describes a file; leave it out with from_sprite_id.');
+    const source = valid.from_sprite_id;
+    const project = (await call(() => sprite(env, keyId, source).projectBytes())) as Uint8Array;
+    const place = (valid.as_layer ?? {}) as PasteSpec;
+    const outcome = (await call(() => sprite(env, keyId, valid.sprite_id!).paste(project, null, place))) as ApplyOutcome;
+    return { sprite_id: valid.sprite_id, summary: outcome.result.summary, warnings: outcome.warnings ?? [], pasted: outcome.result };
   }
 
   const bytes = valid.upload_id !== undefined ? await takeUpload(env, keyId, valid.upload_id) : decodeInline(valid.data_base64!);
 
   let result: ImportResult;
   if (paletteFormat) {
+    if (valid.as_layer) throw new EngineError('invalid_input', 'as_layer cannot be used with a palette format; a palette file only replaces the palette.');
     const spriteId = valid.sprite_id!;
     const outcome = (await call(() => sprite(env, keyId, spriteId).applyPaletteFile(bytes, paletteFormat))) as ApplyOutcome;
     result = { sprite_id: spriteId, summary: outcome.result.summary, warnings: [], palette_replaced: true };
+  } else if (valid.sprite_id) {
+    const spriteId = valid.sprite_id;
+    const place = (valid.as_layer ?? {}) as PasteSpec;
+    const outcome = (await call(() => sprite(env, keyId, spriteId).paste(bytes, spec, place))) as ApplyOutcome;
+    result = { sprite_id: spriteId, summary: outcome.result.summary, warnings: outcome.warnings ?? [], pasted: outcome.result };
   } else {
     const spriteId = newSpriteId();
     const out = (await call(() => stub(env, keyId, spriteId).importFile(keyId, spriteId, bytes, spec))) as { summary: SpriteSummary; warnings: string[] };
@@ -117,9 +138,9 @@ export async function redo(env: Services, keyId: string, spriteId: string): Prom
 }
 
 /** Renders a PNG preview from `PreviewOptions`. Previews are returned, never stored. */
-export async function preview(env: Services, keyId: string, spriteId: string, opts: unknown = {}): Promise<RenderedPreview> {
+export async function preview(env: Services, keyId: string, spriteId: string, opts: unknown = {}): Promise<RenderOutcome> {
   const valid = validate(PreviewOptionsSchema, opts ?? {}, 'preview options') as PreviewOptions;
-  return (await call(() => sprite(env, keyId, spriteId).render(valid))) as RenderedPreview;
+  return (await call(() => sprite(env, keyId, spriteId).render(valid))) as RenderOutcome;
 }
 
 /** Reads structure, palette, or pixels from a `ReadRequest`. */

@@ -143,6 +143,8 @@ pub fn encode_gif_frames(
                 .map_err(|e| gif_err(format!("GIF repeat error: {e}")))?;
         }
 
+        // Sprites repeat few colors, so each one is matched to the palette once for the whole file.
+        let mut matched: std::collections::HashMap<[u8; 3], u8> = std::collections::HashMap::new();
         for &f_idx in seq {
             let base = doc.composite_frame(f_idx, false);
             let base_indexed: Vec<u8> = base
@@ -152,8 +154,10 @@ pub fn encode_gif_frames(
                     if chunk[3] < 128 {
                         0u8
                     } else {
-                        let idx = pal.nearest_color_index(Rgba::new(chunk[0], chunk[1], chunk[2], 255), None);
-                        (idx + 1).min(255) as u8
+                        *matched.entry([chunk[0], chunk[1], chunk[2]]).or_insert_with(|| {
+                            let idx = pal.nearest_color_index(Rgba::new(chunk[0], chunk[1], chunk[2], 255), None);
+                            (idx + 1).min(255) as u8
+                        })
                     }
                 })
                 .collect();
