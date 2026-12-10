@@ -96,4 +96,3 @@ They find Aseprite at `$ASEPRITE`, then `/Users/aaron/.local/bin/aseprite`, then
 - `crates/sprite-mcp`: the stdio MCP server, its tool definitions, and the on-disk sprite store.
 - `schema/engine.schema.json`: JSON Schema for every request and result, generated from the Rust types.
 - `scripts/bench-vs-aseprite.ts`: the speed benchmark against the Aseprite CLI.
-- `docs/superpowers`: design notes.
