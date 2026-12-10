@@ -545,13 +545,13 @@ fn import_refuses_projects_and_json() {
     assert!(project.starts_with(b"SPST\x01"));
     let uncompressed = br#"{"name":"x"}"#.to_vec();
     for bytes in [project.clone(), uncompressed] {
-        let err = import(&bytes, json!({ "format": "auto" })).err().expect("refused");
+        let err = import(&bytes, json!({ "format": "auto" })).expect_err("refused");
         assert_eq!(err.code, ErrorCode::InvalidInput, "{err:?}");
         assert!(err.message.contains("Supported formats"), "{}", err.message);
         assert_eq!(err.details.as_ref().unwrap()["supported"][0], "aseprite");
         // Explicit formats never load a project: their decoders reject it.
         for format in ["aseprite", "png", "gif"] {
-            let err = import(&bytes, json!({ "format": format })).err().expect("refused");
+            let err = import(&bytes, json!({ "format": format })).expect_err("refused");
             assert_eq!(err.code, ErrorCode::DecodeFailed, "{format}: {err:?}");
         }
     }

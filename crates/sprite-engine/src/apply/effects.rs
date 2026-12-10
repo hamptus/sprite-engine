@@ -237,6 +237,9 @@ impl Tones {
     }
 }
 
+/// Pixels to write to one cel: `(x, y, color)`.
+type PixelEdits = Vec<(i32, i32, Rgba)>;
+
 fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, frames: Option<&FrameSel>) -> Result<(), EngineError> {
     // The light as a 3D direction: x right, y down, z toward the viewer.
     let (lx, ly) = match light {
@@ -258,7 +261,7 @@ fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, fra
     let selection = doc.selection();
     let mut tones = Tones { cache: HashMap::new(), palette: doc.palette.colors().to_vec(), added: Vec::new() };
     let mut done = BTreeSet::new();
-    let mut edits: Vec<(usize, Vec<(i32, i32, Rgba)>)> = Vec::new();
+    let mut edits: Vec<(usize, PixelEdits)> = Vec::new();
     for f in frames {
         let source = doc.resolve_cel_source_frame(layer, f)?;
         if !done.insert(source) {

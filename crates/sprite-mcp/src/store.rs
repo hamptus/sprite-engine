@@ -102,7 +102,7 @@ struct LiveSprite {
     cursor: usize,
 }
 
-/// Public sprite list entry (matches the hosted `list_sprites` shape plus `path`).
+/// Public sprite list entry (`list_sprites` entry with the file `path`).
 #[derive(Debug, Clone, Serialize)]
 pub struct SpriteListEntry {
     pub sprite_id: String,

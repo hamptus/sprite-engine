@@ -2,7 +2,7 @@
 //!
 //! `schema/engine.schema.json` at the repository root is generated from [`engine_schema_json`]
 //! by `cargo run -p sprite-engine --bin gen_schema > schema/engine.schema.json`, and a test fails
-//! when the committed file is stale. The Worker validates inputs against it and builds its tool
+//! when the committed file is stale. `sprite-mcp` builds its tool input schemas and op
 //! descriptions from it.
 //!
 //! [`parse_ops`] and [`parse_input`] turn JSON text into engine inputs. Their errors are
