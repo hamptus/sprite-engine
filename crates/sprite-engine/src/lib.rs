@@ -16,8 +16,6 @@ pub mod refs;
 pub mod render;
 pub mod schema;
 pub mod session;
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;
 
 pub use error::{EngineError, ErrorCode};
 pub use ops::Op;

@@ -4,10 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "Headless sprite engine compiled to WebAssembly for the sprite-engine Worker"
-
-[lib]
-crate-type = ["cdylib", "rlib"]
+description = "Headless sprite engine: operation schema, sessions, previews, reads and exports"
 
 [dependencies]
 sprite-core = { path = "../sprite-core" }
@@ -17,14 +14,6 @@ schemars = "0.8"
 flate2 = "1.0"
 serde_path_to_error = "0.1.20"
 
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "0.2"
-# No `unsafe-eval`: Workers forbid `eval` and `new Function`.
-js-sys = { version = "0.3", default-features = false, features = ["std"] }
-
 [dev-dependencies]
 boon = "0.6.1"
 
-[package.metadata.wasm-pack.profile.release.wasm-bindgen]
-# The Worker passes the compiled module to `initSync`, so the glue needs no default URL.
-omit-default-module-path = true

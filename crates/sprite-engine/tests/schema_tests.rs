@@ -201,7 +201,7 @@ impl Validator {
     }
 }
 
-/// Every example validates against the schema (what the Worker checks) and parses with the
+/// Every example validates against the schema (what MCP clients see) and parses with the
 /// engine's parse functions (what the engine runs). Applying them is covered by
 /// `ops_deserialize_from_documented_json`.
 #[test]
@@ -251,7 +251,7 @@ fn every_example_validates_and_deserializes() {
     }
 }
 
-/// The schema rejects what serde rejects, so the Worker cannot pass input the engine refuses.
+/// The schema rejects what serde rejects, so a client that checks the schema cannot send input the engine refuses.
 #[test]
 fn schema_rejects_malformed_input() {
     let mut v = Validator::new();
