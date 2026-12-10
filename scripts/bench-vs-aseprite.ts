@@ -11,7 +11,7 @@ import walkCycle from '../crates/sprite-engine/tests/examples/walk_cycle_ops.jso
 
 const ROOT = resolve(import.meta.dirname, '..');
 const MCP_BIN = process.env.SPRITE_MCP_BIN ?? join(ROOT, 'target/release/sprite-mcp');
-const ASEPRITE_BIN = process.env.ASEPRITE ?? '/Users/aaron/.local/bin/aseprite';
+const ASEPRITE_BIN = process.env.ASEPRITE ?? 'aseprite';
 
 const ITERATIONS = Number(process.env.BENCH_ITERS ?? 5);
 
@@ -163,11 +163,11 @@ async function main() {
   if (!existsSync(MCP_BIN)) {
     throw new Error(`sprite-mcp binary not found at ${MCP_BIN}. Run: cargo build --release -p sprite-mcp`);
   }
-  if (!existsSync(ASEPRITE_BIN)) {
-    throw new Error(`aseprite binary not found at ${ASEPRITE_BIN}`);
+  const aseVerRes = spawnSync(ASEPRITE_BIN, ['--version'], { encoding: 'utf8' });
+  if (aseVerRes.error || aseVerRes.status !== 0) {
+    throw new Error(`aseprite not found at ${ASEPRITE_BIN}. Put it on the PATH or set ASEPRITE.`);
   }
-
-  const aseVer = spawnSync(ASEPRITE_BIN, ['--version'], { encoding: 'utf8' }).stdout.trim();
+  const aseVer = aseVerRes.stdout.trim();
   const mcpVer = spawnSync(MCP_BIN, ['--version'], { encoding: 'utf8' }).stdout.trim();
   console.log(`Benchmarking ${mcpVer} (${MCP_BIN}) vs ${aseVer} (${ASEPRITE_BIN})`);
   console.log(`Iterations per test: ${ITERATIONS} (+ 1 warmup)\n`);

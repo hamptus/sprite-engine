@@ -14,20 +14,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-const DEFAULT_ASEPRITE: &str = "/Users/aaron/.local/bin/aseprite";
-const DEFAULT_CORPUS: &str = "/Users/aaron/code/janelda/assets/aseprite";
-
-/// Locates the Aseprite binary: `$ASEPRITE`, then the default local install, then `which aseprite`.
+/// Locates the Aseprite binary: `$ASEPRITE`, then `which aseprite`.
 pub fn aseprite_bin() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("ASEPRITE") {
         let p = PathBuf::from(p);
         if p.is_file() {
             return Some(p);
         }
-    }
-    let default = PathBuf::from(DEFAULT_ASEPRITE);
-    if default.is_file() {
-        return Some(default);
     }
     let out = Command::new("which").arg("aseprite").output().ok()?;
     if !out.status.success() {
@@ -236,13 +229,13 @@ pub fn fixtures() -> Vec<PathBuf> {
     aseprite_files_in(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/aseprite"))
 }
 
-/// Real-world files read in place from `$SPRITE_COMPAT_CORPUS` (default: the janelda assets).
-/// Empty when the directory is missing.
+/// Real-world files read in place from `$SPRITE_COMPAT_CORPUS`. Empty when the variable is unset
+/// or the directory is missing.
 pub fn corpus() -> Vec<PathBuf> {
-    let dir = std::env::var_os("SPRITE_COMPAT_CORPUS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_CORPUS));
-    aseprite_files_in(&dir)
+    match std::env::var_os("SPRITE_COMPAT_CORPUS") {
+        Some(dir) => aseprite_files_in(&PathBuf::from(dir)),
+        None => Vec::new(),
+    }
 }
 
 /// Opens `src` in Aseprite and saves it as `dst` (`aseprite -b <src> --save-as <dst>`). Returns
