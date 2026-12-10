@@ -81,7 +81,7 @@ Three suites compare our output against a locally installed Aseprite 1.3.x, whic
 cargo test -p sprite-core --test compat_read --test compat_write --test compat_sheet
 ```
 
-They find Aseprite at `$ASEPRITE`, then `/Users/aaron/.local/bin/aseprite`, then `aseprite` on the `PATH`, and skip (pass) when it is missing. Each Aseprite call is stopped after 60 seconds (`ASEPRITE_TIMEOUT_SECS` changes this) and the test fails naming the command. The fixtures in `crates/sprite-core/tests/fixtures` are committed. The suites also read a local corpus of real files in place (not committed) from `$SPRITE_COMPAT_CORPUS`, by default `/Users/aaron/code/janelda/assets/aseprite`, and skip it when the directory is missing.
+They find Aseprite at `$ASEPRITE`, then `aseprite` on the `PATH`, and skip (pass) when it is missing. Each Aseprite call is stopped after 60 seconds (`ASEPRITE_TIMEOUT_SECS` changes this) and the test fails naming the command. The fixtures in `crates/sprite-core/tests/fixtures` are committed. The suites also read a local corpus of real files in place (not committed) from `$SPRITE_COMPAT_CORPUS` when it is set, and skip it when it is unset or the directory is missing.
 
 ## Known deviations from Aseprite
 
@@ -96,3 +96,7 @@ They find Aseprite at `$ASEPRITE`, then `/Users/aaron/.local/bin/aseprite`, then
 - `crates/sprite-mcp`: the stdio MCP server, its tool definitions, and the on-disk sprite store.
 - `schema/engine.schema.json`: JSON Schema for every request and result, generated from the Rust types.
 - `scripts/bench-vs-aseprite.ts`: the speed benchmark against the Aseprite CLI.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
