@@ -1436,3 +1436,304 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let y = if m <= 2 { y + 1 } else { y };
     (y, m as u32, d as u32)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use sprite_engine::error::{EngineError, ErrorCode};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sprite-mcp-store-unit-{label}-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn read_req() -> ReadRequest {
+        ReadRequest { include: vec![ReadInclude::Structure], pixels: None }
+    }
+
+    fn open_store(dir: &Path) -> LocalStore {
+        LocalStore::open(StoreConfig::new(dir.to_path_buf(), None)).unwrap()
+    }
+
+    fn create(store: &mut LocalStore, name: &str) -> String {
+        let spec: CreateSpec =
+            serde_json::from_value(json!({"width": 4, "height": 4, "name": name})).unwrap();
+        store.create_sprite(&spec).unwrap().sprite_id
+    }
+
+    #[test]
+    fn store_error_constructors_json_and_engine_conversions() {
+        let err = StoreError::new("code", "msg");
+        assert_eq!(err.to_json(), json!({"code": "code", "message": "msg"}));
+        assert_eq!(StoreError::sprite_not_found("gone").code, "sprite_not_found");
+        assert_eq!(StoreError::invalid_input("bad").code, "invalid_input");
+        assert_eq!(StoreError::internal("oops").code, "internal");
+        let limited = StoreError::limit_exceeded("too big", json!({"max": 3}));
+        let value = limited.to_json();
+        assert_eq!(value["details"]["max"], 3);
+        let mut tagged = StoreError::new("code", "msg");
+        tagged.op_index = Some(2);
+        assert_eq!(tagged.to_json()["op_index"], 2);
+
+        for (code, expected) in [
+            (ErrorCode::InvalidInput, "invalid_input"),
+            (ErrorCode::LayerNotFound, "layer_not_found"),
+            (ErrorCode::LayerAmbiguous, "layer_ambiguous"),
+            (ErrorCode::FrameOutOfRange, "frame_out_of_range"),
+            (ErrorCode::TagNotFound, "tag_not_found"),
+            (ErrorCode::LimitExceeded, "limit_exceeded"),
+            (ErrorCode::IncompatibleLayer, "incompatible_layer"),
+            (ErrorCode::NoSelection, "no_selection"),
+            (ErrorCode::DecodeFailed, "decode_failed"),
+            (ErrorCode::HistoryEmpty, "history_empty"),
+            (ErrorCode::Internal, "internal"),
+        ] {
+            let mut source = EngineError::new(code, "failed");
+            source.op_index = Some(1);
+            source.details = Some(json!({"k": "v"}));
+            let converted = StoreError::from(source);
+            assert_eq!(converted.code, expected);
+            assert_eq!(converted.message, "failed");
+            assert_eq!(converted.op_index, Some(1));
+            assert_eq!(converted.details, Some(json!({"k": "v"})));
+        }
+    }
+
+    #[test]
+    fn atomic_write_and_path_helpers() {
+        let dir = temp_dir("write");
+        let target = dir.join("a/b/file.bin");
+        write_atomic(&target, b"hello").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+
+        let err = write_atomic(Path::new("/"), b"x").err().unwrap();
+        assert!(err.message.contains("without a parent"));
+
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let err = write_atomic(&blocker.join("child").join("f"), b"x").err().unwrap();
+        assert!(err.message.contains("Could not create directory"));
+
+        let sub = dir.join("subdir");
+        fs::create_dir_all(&sub).unwrap();
+        let err = write_atomic(&sub, b"x").err().unwrap();
+        assert!(err.message.contains("Could not rename"), "{}", err.message);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".subdir.tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+
+        let missing = file_fingerprint(&dir.join("nope")).err().unwrap();
+        assert!(missing.message.contains("Could not stat"));
+        let fp = file_fingerprint(&target).unwrap();
+        assert_eq!(fp.len, 5);
+        assert!(fp.mtime_nanos > 0);
+
+        assert_eq!(absolutize(Path::new("/abs/path")).unwrap(), PathBuf::from("/abs/path"));
+        let rel = absolutize(Path::new("rel")).unwrap();
+        assert!(rel.is_absolute() && rel.ends_with("rel"));
+
+        let entry = entry_json(&PersistedEntry {
+            sprite_id: "spr_1".into(), name: "n".into(), aseprite_path: dir.join("n.aseprite"),
+            owned_file: true, width: 1, height: 1, frames: 1, layers: 1,
+            created_at_ms: 1, last_used_at_ms: 2, last_fingerprint: None,
+        });
+        assert_eq!(entry["sprite_id"], "spr_1");
+        assert!(sans_last_used(&entry).get("last_used_at_ms").is_none());
+        assert_eq!(sans_last_used(&json!("scalar")), json!("scalar"));
+    }
+
+    #[test]
+    fn sanitizers_base64_ids_and_dates() {
+        assert_eq!(sanitize_stem("Hello World!"), "Hello_World");
+        assert_eq!(sanitize_stem("!!!"), "sprite");
+        assert_eq!(sanitize_stem(&"a".repeat(100)).len(), 64);
+        assert_eq!(sanitize_filename("a/b/c.txt"), "c.txt");
+        assert_eq!(sanitize_filename("win\\path\\file.png"), "file.png");
+        assert_eq!(sanitize_filename(".."), "export.bin");
+        assert_eq!(sanitize_filename(""), "export.bin");
+        assert_eq!(sanitize_filename("bad\u{0007}name"), "badname");
+        assert_eq!(sanitize_filename(&"n".repeat(300)).len(), 180);
+
+        assert_eq!(decode_inline_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(decode_inline_base64(" aGVs bG8 ").unwrap(), b"hello");
+        assert_eq!(decode_inline_base64("__4").unwrap(), vec![255, 254]);
+        assert!(decode_inline_base64("A").err().unwrap().message.contains("not valid base64"));
+        assert!(decode_inline_base64("!!!!").err().unwrap().message.contains("not valid base64"));
+        let huge = "A".repeat((MAX_INLINE_BYTES / 3 + 1) * 4 + 1025);
+        let err = decode_inline_base64(&huge).err().unwrap();
+        assert_eq!(err.code, "limit_exceeded");
+        let too_many_bytes = "A".repeat((MAX_INLINE_BYTES / 3) * 4 + 4);
+        let err = decode_inline_base64(&too_many_bytes).err().unwrap();
+        assert_eq!(err.code, "limit_exceeded");
+
+        let a = new_sprite_id();
+        let b = new_sprite_id();
+        assert!(a.starts_with("spr_") && a.len() == 26, "{a}");
+        assert_ne!(a, b);
+
+        assert_eq!(format_iso_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(format_iso_ms(1_700_000_000_000), "2023-11-14T22:13:20.000Z");
+        assert_eq!(format_iso_ms(951_782_400_999), "2000-02-29T00:00:00.999Z");
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert!(now_ms() > 0);
+    }
+
+    #[test]
+    fn store_public_validation_and_empty_history() {
+        let dir = temp_dir("public");
+        let mut store = open_store(&dir);
+        assert_eq!(store.dir(), dir.as_path());
+        assert_eq!(store.exports_dir(), dir.join("exports"));
+        assert!(store.list_sprites().is_empty());
+
+        let a = create(&mut store, "Same");
+        let b = create(&mut store, "");
+        assert_ne!(a, b);
+        assert_eq!(store.list_sprites().len(), 2);
+        // Duplicate names get distinct files.
+        let c = create(&mut store, "Same");
+        assert_ne!(c, a);
+        let entries = store.list_sprites();
+        let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"Same"));
+        assert!(names.contains(&"Sprite"));
+
+        let empty = store.undo(&a).unwrap();
+        assert!(!empty.changed);
+        assert_eq!(empty.reason.as_deref(), Some("history_empty"));
+        let redo = store.redo(&a).unwrap();
+        assert!(!redo.changed);
+        assert_eq!(redo.reason.as_deref(), Some("nothing_to_redo"));
+        assert!(store.undo("spr_missing").err().unwrap().code == "sprite_not_found");
+
+        assert_eq!(store.delete_sprite("spr_missing").err().unwrap().code, "sprite_not_found");
+        let removed = store.delete_sprite(&a).unwrap();
+        assert!(removed.is_some());
+        assert!(store.delete_sprite(&a).is_err());
+
+        let outcome = store
+            .apply_ops(&b, &[], None, None)
+            .err().unwrap();
+        assert!(outcome.message.contains("at least one operation"));
+        let op: Op = serde_json::from_value(json!({"op": "add_layer", "name": "L2"})).unwrap();
+        let many = vec![op.clone(); MAX_OPS + 1];
+        let err = store.apply_ops(&b, &many, None, None).err().unwrap();
+        assert!(err.message.contains("at most"));
+        let err = store.apply_ops(&b, &[op], Some(&"x".repeat(MAX_LABEL_CHARS + 1)), None).err().unwrap();
+        assert!(err.message.contains("label"));
+    }
+
+    #[test]
+    fn import_request_validation() {
+        let dir = temp_dir("imports");
+        let mut store = open_store(&dir);
+        let empty = || ImportRequest {
+            path: None, data_base64: None, from_sprite_id: None, spec: None,
+            palette_format: None, sprite_id: None, as_layer: None,
+        };
+        assert!(store.import_file(empty()).err().unwrap().message.contains("exactly one source"));
+        let two = ImportRequest { path: Some("a"), data_base64: Some("YQ=="), ..empty() };
+        assert!(store.import_file(two).err().unwrap().message.contains("exactly one source"));
+        let layer_without_sprite = ImportRequest {
+            path: Some("a"), as_layer: Some(PasteSpec::default()), ..empty()
+        };
+        assert!(store.import_file(layer_without_sprite).err().unwrap().message.contains("as_layer"));
+
+        let sprite = create(&mut store, "Target");
+        let layer_palette = ImportRequest {
+            path: Some("a"), palette_format: Some(PaletteFileFormat::Gpl),
+            sprite_id: Some(&sprite), as_layer: Some(PasteSpec::default()), ..empty()
+        };
+        assert!(store.import_file(layer_palette).err().unwrap().message.contains("palette format"));
+        let copy_no_target = ImportRequest { from_sprite_id: Some(&sprite), ..empty() };
+        assert!(store.import_file(copy_no_target).err().unwrap().message.contains("from_sprite_id"));
+        let copy_self = ImportRequest { from_sprite_id: Some(&sprite), sprite_id: Some(&sprite), ..empty() };
+        assert!(store.import_file(copy_self).err().unwrap().message.contains("same sprite"));
+        let copy_spec = ImportRequest {
+            from_sprite_id: Some(&sprite), sprite_id: Some("other"),
+            spec: Some(ImportSpec::default()), ..empty()
+        };
+        assert!(store.import_file(copy_spec).err().unwrap().message.contains("spec"));
+
+        let missing = ImportRequest { path: Some("does/not/exist.png"), ..empty() };
+        assert!(store.import_file(missing).err().unwrap().message.contains("Could not read file"));
+        let dir_string = dir.to_string_lossy().to_string();
+        let is_dir = ImportRequest { path: Some(&dir_string), ..empty() };
+        assert!(store.import_file(is_dir).err().unwrap().message.contains("not a regular file"));
+
+        let big = dir.join("big.bin");
+        let file = File::create(&big).unwrap();
+        file.set_len(MAX_FILE_IMPORT_BYTES as u64 + 1).unwrap();
+        let big_str = big.to_string_lossy().to_string();
+        let oversize = ImportRequest { path: Some(&big_str), ..empty() };
+        let err = store.import_file(oversize).err().unwrap();
+        assert_eq!(err.code, "limit_exceeded");
+
+        let palette_no_id = ImportRequest {
+            data_base64: Some("R0lNUIFBbGV0dGUKTmFtZTogcAoyNTUgMCAwCnJlZAo="),
+            palette_format: Some(PaletteFileFormat::Gpl), ..empty()
+        };
+        assert!(store.import_file(palette_no_id).err().unwrap().message.contains("require sprite_id"));
+
+        // A palette import replaces the sprite's palette.
+        let gpl = b"GIMP Palette\nName: p\n255 0 0 red\n0 255 0 green\n";
+        let b64 = STANDARD.encode(gpl);
+        let palette_ok = ImportRequest {
+            data_base64: Some(&b64), palette_format: Some(PaletteFileFormat::Gpl),
+            sprite_id: Some(&sprite), ..empty()
+        };
+        let imported = store.import_file(palette_ok).unwrap();
+        assert!(imported.palette_replaced);
+        assert_eq!(imported.summary.palette.len(), 2);
+    }
+
+    #[test]
+    fn external_delete_recovery_and_folder_error() {
+        let dir = temp_dir("recovery");
+        let mut store = open_store(&dir);
+        let sprite = create(&mut store, "Recoverable");
+        let path = store.sprites[&sprite].meta.aseprite_path.clone();
+        fs::remove_file(&path).unwrap();
+        // Owned file with a snapshot is written again on the next call.
+        let (_, summary_arr) = store.read_sprite(&sprite, &read_req()).unwrap();
+        assert_eq!(summary_arr, false);
+        assert!(path.exists());
+
+        // Removing the snapshot too makes the sprite unrecoverable.
+        let sprite2 = create(&mut store, "Lost");
+        let path2 = store.sprites[&sprite2].meta.aseprite_path.clone();
+        fs::remove_file(&path2).unwrap();
+        fs::remove_file(store.snapshot_path(&sprite2)).unwrap();
+        store.sprites.get_mut(&sprite2).unwrap().session = None;
+        let err = store.read_sprite(&sprite2, &read_req()).err().unwrap();
+        assert_eq!(err.code, "sprite_not_found");
+        assert!(err.message.contains("missing"));
+
+        // A folder where the file should be is reported clearly.
+        let sprite3 = create(&mut store, "Folder");
+        let path3 = store.sprites[&sprite3].meta.aseprite_path.clone();
+        fs::remove_file(&path3).unwrap();
+        fs::create_dir(&path3).unwrap();
+        let err = store.read_sprite(&sprite3, &read_req()).err().unwrap();
+        assert!(err.message.contains("is a folder"), "{}", err.message);
+
+        // Cold load from the .aseprite file when the in-memory session was dropped.
+        store.load_index().unwrap();
+        let mut reopened = open_store(&dir);
+        let (list, _) = reopened.read_sprite(&sprite, &read_req()).unwrap();
+        assert!(list.summary.is_some());
+    }
+}
