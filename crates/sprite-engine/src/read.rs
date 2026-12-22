@@ -44,8 +44,9 @@ pub enum ReadInclude {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PixelsRequest {
-    /// The layer and frame to read. With `composite: true` only the frame is used.
-    pub target: CelRef,
+    /// The layer and frame to read. Optional when `composite: true` (defaults to frame 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CelRef>,
     /// Region in canvas pixels, at most 64x64 and inside the canvas. Defaults to the whole sprite
     /// when it is at most 64x64; larger sprites need a region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,12 +103,30 @@ pub struct PixelGrid {
     pub legend: BTreeMap<char, String>,
 }
 
+/// Opaque bounding box of a visible image layer (or `"composite"`) on frame 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LayerBounds {
+    /// Layer name (or `"composite"` for the flattened visible frame).
+    pub layer: String,
+    /// Left edge in canvas pixels.
+    pub x: i32,
+    /// Top edge in canvas pixels.
+    pub y: i32,
+    /// Bounding box width in pixels.
+    pub w: u32,
+    /// Bounding box height in pixels.
+    pub h: u32,
+}
+
 /// The parts of the sprite that were asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReadResult {
     /// Sprite summary, when `"structure"` was included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<SpriteSummary>,
+    /// Non-empty visible image layer bounding boxes on frame 0 (plus `"composite"`), when `"structure"` is included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_bounds: Option<Vec<LayerBounds>>,
     /// Palette colors as `#rrggbb` (`#rrggbbaa` when not opaque), by index, when `"palette"` was included.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub palette: Option<Vec<String>>,
@@ -156,6 +175,54 @@ pub(crate) fn transparent_index(doc: &Document) -> Option<u8> {
     }
 }
 
+fn opaque_layer_bounds(name: String, buf: &sprite_core::canvas::CanvasBuffer, ox: i32, oy: i32) -> Option<LayerBounds> {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for y in 0..h {
+        for x in 0..w {
+            if buf.get_pixel(x, y).a != 0 {
+                let cx = x + ox;
+                let cy = y + oy;
+                if cx < min_x { min_x = cx; }
+                if cy < min_y { min_y = cy; }
+                if cx > max_x { max_x = cx; }
+                if cy > max_y { max_y = cy; }
+            }
+        }
+    }
+    (min_x <= max_x).then(|| LayerBounds {
+        layer: name,
+        x: min_x,
+        y: min_y,
+        w: (max_x - min_x + 1) as u32,
+        h: (max_y - min_y + 1) as u32,
+    })
+}
+
+fn compute_layer_bounds_frame0(doc: &Document) -> Vec<LayerBounds> {
+    let mut out = Vec::new();
+    for layer in doc.layers() {
+        if !layer.visible || layer.kind != LayerKind::Image {
+            continue;
+        }
+        let Ok(Some(buf)) = doc.cel_image_buffer(layer.id, 0) else {
+            continue;
+        };
+        let (ox, oy) = doc.cel(layer.id, 0).map_or((0, 0), |c| (c.x, c.y));
+        if let Some(bb) = opaque_layer_bounds(layer.name.clone(), buf, ox, oy) {
+            out.push(bb);
+        }
+    }
+    let comp = doc.composite_frame(0, false);
+    if let Some(bb) = opaque_layer_bounds("composite".to_owned(), &comp, 0, 0) {
+        out.push(bb);
+    }
+    out
+}
+
 pub(crate) fn read(session: &Session, req: &ReadRequest) -> Result<ReadResult, EngineError> {
     let doc = session.document();
     let wants = |part: ReadInclude| req.include.contains(&part);
@@ -169,8 +236,10 @@ pub(crate) fn read(session: &Session, req: &ReadRequest) -> Result<ReadResult, E
         (None, false) => None,
     };
     let with_palette = wants(ReadInclude::Palette);
+    let with_structure = wants(ReadInclude::Structure);
     Ok(ReadResult {
-        summary: wants(ReadInclude::Structure).then(|| session.summary()),
+        summary: with_structure.then(|| session.summary()),
+        layer_bounds: with_structure.then(|| compute_layer_bounds_frame0(doc)),
         palette: with_palette.then(|| doc.palette.colors().iter().map(|&c| hex_rgba(c)).collect()),
         transparent_index: if with_palette { transparent_index(doc) } else { None },
         pixels,
@@ -180,7 +249,8 @@ pub(crate) fn read(session: &Session, req: &ReadRequest) -> Result<ReadResult, E
 }
 
 fn read_pixels(doc: &Document, spec: &PixelsRequest) -> Result<PixelGrid, EngineError> {
-    let frame = resolve_frame(doc, spec.target.frame)?;
+    let frame_idx = spec.target.as_ref().map(|t| t.frame).unwrap_or(0);
+    let frame = resolve_frame(doc, frame_idx)?;
     let (width, height) = (doc.width(), doc.height());
     let region = match spec.region {
         Some(r) => r,
@@ -223,7 +293,11 @@ fn read_pixels(doc: &Document, spec: &PixelsRequest) -> Result<PixelGrid, Engine
         let canvas = doc.composite_frame(frame, false);
         collect(region, |x, y| canvas.get_pixel(x, y))
     } else {
-        let id = resolve_layer(doc, &spec.target.layer)?;
+        let target = spec
+            .target
+            .as_ref()
+            .ok_or_else(|| EngineError::invalid("pixels.target is required unless composite is true"))?;
+        let id = resolve_layer(doc, &target.layer)?;
         let layer = doc.layer(id).ok_or_else(|| EngineError::internal("resolved layer vanished"))?;
         if layer.kind != LayerKind::Image {
             return Err(EngineError::new(

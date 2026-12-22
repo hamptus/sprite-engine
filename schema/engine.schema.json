@@ -1250,6 +1250,13 @@
           "enum": [
             "replace"
           ]
+        },
+        {
+          "description": "Clears the target cel (or active selection) first, then draws the grid's non-blank cells.",
+          "type": "string",
+          "enum": [
+            "replace_cel"
+          ]
         }
       ]
     },
@@ -1450,6 +1457,41 @@
           "additionalProperties": false
         }
       ]
+    },
+    "LayerBounds": {
+      "description": "Opaque bounding box of a visible image layer (or `\"composite\"`) on frame 0.",
+      "type": "object",
+      "required": [
+        "h",
+        "layer",
+        "w",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "h": {
+          "description": "Bounding box height in pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "layer": {
+          "description": "Layer name (or `\"composite\"` for the flattened visible frame).",
+          "type": "string"
+        },
+        "w": {
+          "description": "Bounding box width in pixels.",
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "x": {
+          "description": "Left edge in canvas pixels.",
+          "type": "integer"
+        },
+        "y": {
+          "description": "Top edge in canvas pixels.",
+          "type": "integer"
+        }
+      }
     },
     "LayerKindName": {
       "description": "Kind of a layer, as reported in summaries.",
@@ -1740,6 +1782,19 @@
           "description": "Pixels that are partly transparent. Pixel art usually has none; they come from blurs, smooth rotation, or imported images.",
           "type": "integer",
           "minimum": 0.0
+        },
+        "pinhole_count": {
+          "description": "How many such interior transparent pinholes there are.",
+          "default": 0,
+          "type": "integer",
+          "minimum": 0.0
+        },
+        "pinholes": {
+          "description": "Transparent pixels completely surrounded on all four cardinal sides by opaque pixels (at most 16 listed): often unintentional pinholes between shapes or layers.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FramePixel"
+          }
         }
       }
     },
@@ -2564,14 +2619,13 @@
           "additionalProperties": false
         },
         {
-          "description": "Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0 of each row is at `x`. Every character other than `.` and space must be a key of `legend`. By default `.` and space leave the pixel below unchanged; with `mode: \"replace\"` they erase it, so the grid replaces its whole rectangle.",
+          "description": "Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0 of each row is at `x` (or horizontally centered at `center_x` when given). Every character other than `.` and space must be a key of `legend`. By default `.` and space leave the pixel below unchanged; with `mode: \"replace\"` they erase it, and with `mode: \"replace_cel\"` the cel (or active selection) is cleared first.",
           "type": "object",
           "required": [
             "legend",
             "op",
             "rows",
             "target",
-            "x",
             "y"
           ],
           "properties": {
@@ -2585,6 +2639,18 @@
                   "type": "null"
                 }
               ]
+            },
+            "center_x": {
+              "description": "Optional horizontal center coordinate in canvas pixels; when set, overrides `x` by placing the grid so its horizontal midpoint lands at `center_x` (rounded to the nearest integer).",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "flip_x": {
+              "description": "Mirror rows horizontally within the grid width. Defaults to false.",
+              "default": false,
+              "type": "boolean"
             },
             "ink": {
               "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
@@ -2605,7 +2671,7 @@
               }
             },
             "mode": {
-              "description": "`\"overlay\"` (default: `.` and space leave pixels unchanged) or `\"replace\"` (`.` and space erase, so the grid replaces its whole rectangle; use it to redraw a region read with `read_sprite`).",
+              "description": "`\"overlay\"` (default: `.` and space leave pixels unchanged), `\"replace\"` (`.` and space erase, so the grid replaces its whole rectangle), or `\"replace_cel\"` (clears the cel or selection first, then draws non-blank cells).",
               "default": "overlay",
               "$ref": "#/definitions/GridMode"
             },
@@ -2649,7 +2715,8 @@
               ]
             },
             "x": {
-              "description": "Canvas x of the first character of each row.",
+              "description": "Canvas x of the first character of each row. Ignored when `center_x` is set (defaults to 0).",
+              "default": 0,
               "type": "integer"
             },
             "y": {
@@ -3131,6 +3198,78 @@
           "additionalProperties": false
         },
         {
+          "description": "Draws a smooth tapered stroke through `[x, y, radius]` control nodes (each segment tapers linearly from one node's radius to the next, filling rounded caps with no gaps). Useful for curved, tapered, or pointed pixel shapes.",
+          "type": "object",
+          "required": [
+            "color",
+            "nodes",
+            "op",
+            "target"
+          ],
+          "properties": {
+            "color": {
+              "description": "Color to draw.",
+              "$ref": "#/definitions/ColorRef"
+            },
+            "ink": {
+              "description": "`\"simple\"` (default), `\"lock_alpha\"`, or `{ \"shading\": { \"ramp\", \"direction\" } }`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/InkSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "nodes": {
+              "description": "At least two nodes `[x, y, radius]` (`radius` 0.0..=32.0, measured in pixels; 0.5 draws a 1 px line).",
+              "type": "array",
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "maxItems": 3,
+                "minItems": 3
+              }
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "ribbon"
+              ]
+            },
+            "symmetry": {
+              "description": "Mirror the drawing. Omit for none.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/SymmetrySpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "target": {
+              "description": "The image cel to draw on.",
+              "$ref": "#/definitions/Target"
+            },
+            "tiled": {
+              "description": "Wrap across canvas edges: `\"none\"` (default), `\"x\"`, `\"y\"`, or `\"both\"`.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/TiledSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        {
           "description": "Flood fills from a pixel, like the paint bucket.",
           "type": "object",
           "required": [
@@ -3517,6 +3656,17 @@
                 "move"
               ]
             },
+            "region": {
+              "description": "Optional sub-rectangle in canvas pixels to move instead of the whole cel (intersected with any active selection; leaves the active selection unchanged).",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Bounds"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "target": {
               "description": "The image cel to edit.",
               "$ref": "#/definitions/Target"
@@ -3670,20 +3820,25 @@
           "additionalProperties": false
         },
         {
-          "description": "Draws an outline around the opaque shapes of a cel.",
+          "description": "Draws an outline around the opaque shapes of a cel (or every visible, unlocked image layer when `target` is omitted). With `style: \"solid\"` (default), `color` is required; with `style: \"color\"` (selective tinted outline per neighbor) or `style: \"dark\"` (darkest palette color), `color` is optional.",
           "type": "object",
           "required": [
-            "color",
-            "op",
-            "target"
+            "op"
           ],
           "properties": {
             "color": {
-              "description": "Outline color.",
-              "$ref": "#/definitions/ColorRef"
+              "description": "Outline color (required when `style` is `\"solid\"`).",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/ColorRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "frames": {
-              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame.",
+              "description": "Frames to apply to: an index, a list, `{ \"from\", \"to\" }`, `{ \"tag\" }`, or `\"all\"`. Defaults to the target frame (or `\"all\"` when both `target` and `targets` are omitted).",
               "anyOf": [
                 {
                   "$ref": "#/definitions/FrameSel"
@@ -3709,9 +3864,36 @@
               "default": "outside",
               "$ref": "#/definitions/OutlinePlace"
             },
+            "skip_existing": {
+              "description": "When true with `place: \"outside\"`, ignore neighbor pixels that are already the outline color (solid/dark) or dark outline tones (color, Oklab L <= 0.30) so re-running `outline` stays 1 px instead of thickening existing outlines. Defaults to false.",
+              "default": false,
+              "type": "boolean"
+            },
+            "style": {
+              "description": "`\"solid\"` (default), `\"color\"` (selective shade of neighboring pixels), or `\"dark\"` (darkest palette color).",
+              "default": "solid",
+              "$ref": "#/definitions/OutlineStyleSpec"
+            },
             "target": {
-              "description": "The image cel to edit.",
-              "$ref": "#/definitions/Target"
+              "description": "The image cel to edit. Omit (along with `targets`) to outline every visible, unlocked image layer.",
+              "anyOf": [
+                {
+                  "$ref": "#/definitions/Target"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "targets": {
+              "description": "Multiple image cels to outline in one op. Mutually exclusive with `target`.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/definitions/Target"
+              }
             }
           },
           "additionalProperties": false
@@ -3934,7 +4116,7 @@
           "additionalProperties": false
         },
         {
-          "description": "Shades flat colors into rounded forms: across each form the side facing the light gets lighter, warmer tones and the far side darker, cooler ones (two steps each way on forms 6 px or wider). Tones come from the palette when it has a close match and are added to it otherwise. Draw each part as one flat base color, shade, then outline. Near-black pixels (outlines) are left alone.",
+          "description": "Shades flat colors into rounded forms: across each form the side facing the light gets lighter tones and the far side darker ones (up to two steps each way on forms 6 px or wider). When `ramps` is given, pixels belonging to a ramp step strictly within that ramp (dark to light); otherwise tones come from the palette when close or are hue-shifted in OKLab. Near-black pixels are left alone unless matched by an explicit ramp.",
           "type": "object",
           "required": [
             "op",
@@ -3967,6 +4149,19 @@
               "enum": [
                 "shade"
               ]
+            },
+            "ramps": {
+              "description": "Optional explicit color ramps, each ordered dark to light (at least 2 colors per ramp).",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/definitions/ColorRef"
+                }
+              }
             },
             "target": {
               "description": "The image cel to edit.",
@@ -4453,6 +4648,32 @@
         }
       ]
     },
+    "OutlineStyleSpec": {
+      "description": "How an outline chooses its pixel colors.",
+      "oneOf": [
+        {
+          "description": "Use the explicit `color` everywhere (the default).",
+          "type": "string",
+          "enum": [
+            "solid"
+          ]
+        },
+        {
+          "description": "Choose a deep, hue-shifted shade of each neighboring opaque pixel (falls back to the darkest palette color).",
+          "type": "string",
+          "enum": [
+            "color"
+          ]
+        },
+        {
+          "description": "Use the darkest opaque color in the palette.",
+          "type": "string",
+          "enum": [
+            "dark"
+          ]
+        }
+      ]
+    },
     "PaletteFileFormat": {
       "description": "Palette file format.",
       "oneOf": [
@@ -4617,9 +4838,6 @@
     "PixelsRequest": {
       "description": "Which pixels to read.",
       "type": "object",
-      "required": [
-        "target"
-      ],
       "properties": {
         "composite": {
           "description": "Read the flattened frame (visible layers, as exported) instead of one layer's cel. Defaults to false.",
@@ -4638,8 +4856,15 @@
           ]
         },
         "target": {
-          "description": "The layer and frame to read. With `composite: true` only the frame is used.",
-          "$ref": "#/definitions/CelRef"
+          "description": "The layer and frame to read. Optional when `composite: true` (defaults to frame 0).",
+          "anyOf": [
+            {
+              "$ref": "#/definitions/CelRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false
@@ -4865,6 +5090,16 @@
               "type": "null"
             }
           ]
+        },
+        "layer_bounds": {
+          "description": "Non-empty visible image layer bounding boxes on frame 0 (plus `\"composite\"`), when `\"structure\"` is included.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/definitions/LayerBounds"
+          }
         },
         "lint": {
           "description": "Checks of the sprite, when `\"lint\"` was included.",

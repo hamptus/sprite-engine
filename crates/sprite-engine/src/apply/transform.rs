@@ -19,7 +19,7 @@ use sprite_core::{
     color::Rgba,
     document::{CelData, Document, LayerId, LayerKind},
     error::MAX_BUFFER_DIM,
-    selection::SelectionMask,
+    selection::{SelectionMask, SelectionMode},
     transform::{FloatingSelection, RotationAlgorithm},
 };
 use std::sync::Arc;
@@ -29,13 +29,46 @@ const SHIFT_LIMIT: i32 = 8192;
 
 pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
     match op {
-        Op::Move { target, dx, dy } => {
+        Op::Move { target, dx, dy, region } => {
             let (dx, dy) = (clamp_shift(*dx), clamp_shift(*dy));
-            in_place(doc, target, false, |b, _| {
-                b.x = b.x.saturating_add(dx);
-                b.y = b.y.saturating_add(dy);
-                Ok(())
-            })
+            match region {
+                None => in_place(doc, target, false, |b, _| {
+                    b.x = b.x.saturating_add(dx);
+                    b.y = b.y.saturating_add(dy);
+                    Ok(())
+                }),
+                Some(bounds) => {
+                    if bounds.w == 0 || bounds.h == 0 {
+                        return Err(EngineError::invalid("move region w and h must be at least 1"));
+                    }
+                    let (layer, frame) = drawable(doc, target)?;
+                    let (dw, dh) = (doc.width(), doc.height());
+                    let mut mask = SelectionMask::new(dw, dh);
+                    mask.select_rect(bounds.x, bounds.y, bounds.w as i32, bounds.h as i32, SelectionMode::Replace);
+                    if let Some(active) = doc.selection() {
+                        for y in 0..dh as i32 {
+                            for x in 0..dw as i32 {
+                                if mask.contains(x, y) && !active.contains(x, y) {
+                                    mask.set(x, y, false);
+                                }
+                            }
+                        }
+                    }
+                    if mask.is_empty() {
+                        return Ok(());
+                    }
+                    let Some(mut block) = lift(doc, layer, frame, Some(&mask), false)? else {
+                        return Ok(());
+                    };
+                    block.x = block.x.saturating_add(dx);
+                    block.y = block.y.saturating_add(dy);
+                    if let Some(foot) = footprint(doc, &block) {
+                        rebase_if_needed(doc, layer, frame, foot)?;
+                    }
+                    clear_selected(doc, layer, frame, &mask)?;
+                    stamp(doc, layer, frame, &block)
+                }
+            }
         }
         Op::Flip { target, axis } => in_place(doc, target, false, |b, _| {
             match axis {

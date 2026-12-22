@@ -99,6 +99,7 @@ fn handshake_and_tools_list() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[test]
 fn full_workflow_draw_preview_undo_redo_export_and_restart() {
     let dir = temp_dir("workflow");
@@ -197,6 +198,7 @@ fn full_workflow_draw_preview_undo_redo_export_and_restart() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[test]
 fn import_existing_aseprite_in_place_and_detect_external_edit() {
@@ -297,6 +299,7 @@ fn stdio_framing_and_error_reporting() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 fn text_of(tool_result: &Value) -> String {
     assert_ne!(tool_result["isError"], json!(true), "tool failed: {tool_result}");
     tool_result["content"]
@@ -351,7 +354,7 @@ fn apply_ops_description_lists_every_op_with_its_form() {
     assert!(init["result"]["instructions"].as_str().unwrap().contains("This is a drawing tool, not a style"));
     // Some clients never show the instructions, so the method must also ride in the tool descriptions.
     assert!(description("apply_ops").contains("This is a drawing tool, not a style"));
-    assert!(description("apply_ops").contains("By hand:"));
+    assert!(description("apply_ops").contains("pixels_grid"));
     assert!(description("create_sprite").contains("finish"));
     let ops_desc = description("apply_ops");
     let ex = ops_desc.lines().find(|l| l.starts_with("Example of the quick way, a 24x24 mushroom")).expect("apply_ops example");
@@ -363,6 +366,7 @@ fn apply_ops_description_lists_every_op_with_its_form() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[test]
 fn results_carry_the_palette_and_feedback_a_model_needs() {
@@ -425,6 +429,7 @@ fn results_carry_the_palette_and_feedback_a_model_needs() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[test]
 fn import_adds_a_file_or_another_sprite_as_a_layer() {
@@ -494,6 +499,7 @@ fn import_adds_a_file_or_another_sprite_as_a_layer() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[test]
 fn two_servers_on_one_folder_keep_each_others_sprites() {
     let dir = temp_dir("shared");
@@ -536,6 +542,7 @@ fn two_servers_on_one_folder_keep_each_others_sprites() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[test]
 fn a_deleted_file_is_written_again_and_a_failed_write_changes_nothing() {
     let dir = temp_dir("recover");
@@ -570,6 +577,7 @@ fn a_deleted_file_is_written_again_and_a_failed_write_changes_nothing() {
     assert!(summary.contains("2 frames") || summary.contains("frames: 2"), "{summary}");
     let _ = fs::remove_dir_all(&dir);
 }
+
 
 #[test]
 fn opening_the_same_file_twice_gives_the_same_sprite() {
@@ -611,6 +619,7 @@ fn an_unreadable_index_is_set_aside() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+
 #[test]
 fn common_slips_in_arguments_are_taken_as_meant() {
     let dir = temp_dir("slips");
@@ -621,5 +630,849 @@ fn common_slips_in_arguments_are_taken_as_meant() {
     assert!(png_size(&drawn).0 > 0);
     let exported = call_tool(&mut store, 3, "export", json!({ "sprite_id": id, "format": "png", "frames": "\"all\"" }));
     assert_ne!(exported["isError"], json!(true), "{exported}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn shared_legend_ops_path_adaptive_outline_and_both_previews() {
+    let dir = temp_dir("ergonomics");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let id = extract_sprite_id(&call_tool(&mut store, 1, "create_sprite", json!({ "width": 16, "height": 16, "name": "erg" })));
+
+    // Shared legend inherited by pixels_grid + per-op override + preview: "both" + adaptive outline
+    let applied = call_tool(
+        &mut store,
+        2,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "legend": { "a": "#4d5388", "b": "#e5c166" },
+            "preview": "both",
+            "ops": [
+                { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 4, "y": 4, "rows": ["aa", "ab"] },
+                { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 7, "y": 4, "rows": ["c"], "legend": { "c": "#ff0000" } },
+                { "op": "outline", "target": { "layer": "Layer 1" }, "style": "color" }
+            ]
+        }),
+    );
+    assert_ne!(applied["isError"], json!(true), "{applied}");
+    let img_count = applied["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .count();
+    assert_eq!(img_count, 2, "preview: \"both\" should return inspect and clean images");
+    let applied_text = text_of(&applied);
+    assert!(applied_text.contains("Lint:"), "expected compact Lint line: {applied_text}");
+
+    // Side-by-side reference_path preview (never touches the sprite)
+    let ref_png = dir.join("ref.png");
+    let ref_canvas = {
+        let mut c = sprite_core::canvas::CanvasBuffer::new(16, 16).unwrap();
+        c.set_pixel(4, 4, Rgba::new(255, 0, 0, 255));
+        sprite_core::codecs::png_atlas::encode_png_compact(&c).unwrap()
+    };
+    fs::write(&ref_png, ref_canvas).unwrap();
+    let sbs = call_tool(
+        &mut store,
+        8,
+        "render_preview",
+        json!({ "sprite_id": id, "scale": 2, "style": "clean", "reference_path": ref_png.to_str().unwrap() }),
+    );
+    assert_ne!(sbs["isError"], json!(true), "{sbs}");
+    assert!(text_of(&sbs).contains("side-by-side with reference"), "{sbs}");
+    let (sbs_w, _sbs_h) = png_size(&sbs);
+    assert!(sbs_w > 32, "side-by-side PNG should be wider than solo 32px preview, got {sbs_w}");
+
+    // ops_path with {legend, ops}
+    let ops_file = dir.join("batch.json");
+    fs::write(
+        &ops_file,
+        serde_json::to_string(&json!({
+            "legend": { "x": "#72e6f5" },
+            "ops": [
+                { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 2, "y": 2, "rows": ["xx"] }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let from_file = call_tool(
+        &mut store,
+        3,
+        "apply_ops",
+        json!({ "sprite_id": id, "ops_path": ops_file.to_str().unwrap() }),
+    );
+    assert_ne!(from_file["isError"], json!(true), "{from_file}");
+
+    // Mutually exclusive ops and ops_path rejected
+    let both = call_tool(
+        &mut store,
+        4,
+        "apply_ops",
+        json!({ "sprite_id": id, "ops": [], "ops_path": ops_file.to_str().unwrap() }),
+    );
+    assert_eq!(both["isError"], json!(true));
+
+    // Multiple missing legend chars reported together
+    let bad_grid = call_tool(
+        &mut store,
+        5,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "legend": { "a": "#4d5388" },
+            "ops": [
+                { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 0, "y": 0, "rows": ["aq", "ayz"] }
+            ]
+        }),
+    );
+    assert_eq!(bad_grid["isError"], json!(true));
+    let msg = bad_grid["content"][0]["text"].as_str().unwrap();
+    assert!(msg.contains("'q'") && msg.contains("'y'") && msg.contains("'z'"), "{msg}");
+    assert!(msg.contains("uneven row widths"), "{msg}");
+
+    // Solid outline requires color
+    let bad_outline = call_tool(
+        &mut store,
+        6,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{ "op": "outline", "target": { "layer": "Layer 1" }, "style": "solid" }]
+        }),
+    );
+    assert_eq!(bad_outline["isError"], json!(true));
+
+    // Ribbon + shade with explicit ramps + outline across all visible unlocked layers
+    let v2 = call_tool(
+        &mut store,
+        7,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [
+                { "op": "add_layer", "name": "ribbon_layer" },
+                { "op": "ribbon", "target": { "layer": "ribbon_layer" }, "nodes": [[2, 12, 2.0], [12, 12, 0.5]], "color": "#4d5388" },
+                { "op": "shade", "target": { "layer": "ribbon_layer" }, "ramps": [["#27284a", "#383d6a", "#4d5388", "#6c70a8"]] },
+                { "op": "outline", "style": "color" }
+            ]
+        }),
+    );
+    assert_ne!(v2["isError"], json!(true), "{v2}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn jsonc_ops_path_replace_cel_create_with_ops_and_compact_tools() {
+    let dir = temp_dir("jsonc_create");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+
+    // 1. tools/list stays compact enough to avoid CLI truncation.
+    let listed = call(&mut store, 1, "tools/list", json!({}));
+    let compact = serde_json::to_string(&listed["result"]).unwrap();
+    let pretty = serde_json::to_string_pretty(&listed["result"]).unwrap();
+    assert!(
+        compact.len() < 20_500 && pretty.len() < 26_500,
+        "tools/list should stay compact (got compact={}B, pretty={}B)",
+        compact.len(),
+        pretty.len()
+    );
+
+    // 2. Reference PNG for inline triptych preview on create_sprite.
+    let ref_png = dir.join("ref.png");
+    let ref_canvas = {
+        let mut c = sprite_core::canvas::CanvasBuffer::new(16, 16).unwrap();
+        c.set_pixel(3, 3, Rgba::new(0, 255, 0, 255));
+        sprite_core::codecs::png_atlas::encode_png_compact(&c).unwrap()
+    };
+    fs::write(&ref_png, ref_canvas).unwrap();
+
+    // 3. create_sprite with inline ops, legend, center_x, uneven-row warning, and triptych preview
+    let created = call_tool(
+        &mut store,
+        2,
+        "create_sprite",
+        json!({
+            "width": 16,
+            "height": 16,
+            "name": "oneshot",
+            "legend": { "K": "#201d2e", "B": "#4b5685" },
+            "ops": [
+                { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "center_x": 8, "y": 2, "rows": ["KBB", "BK"] }
+            ],
+            "preview": { "both": true, "reference_path": ref_png.to_str().unwrap() }
+        }),
+    );
+    assert_ne!(created["isError"], json!(true), "{created}");
+    let id = extract_sprite_id(&created);
+    let images: Vec<&Value> = created["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .collect();
+    assert_eq!(images.len(), 1, "expected 1 aligned triptych image");
+    let text = text_of(&created);
+    assert!(text.contains("Triptych [inspect | clean | reference (16x16)]"), "expected Triptych line: {text}");
+    assert!(text.contains("Layer bounds (frame 0):"), "expected Layer bounds: {text}");
+    assert!(text.contains("cx=8.0"), "expected centered cx=8.0 (rows width 3 => x=7..9): {text}");
+    assert!(text.contains("uneven row widths"), "expected uneven row width note: {text}");
+    assert!(text.contains("Lint:"), "expected Lint summary: {text}");
+    let img_bytes = base64::Engine::decode(
+        &base64::engine::general_purpose::STANDARD,
+        images[0]["data"].as_str().unwrap(),
+    )
+    .unwrap();
+    let img_buf = sprite_core::codecs::png_atlas::decode_png_canvas(&img_bytes).unwrap();
+    assert!(img_buf.width() > 2 * img_buf.height(), "triptych width {} should exceed 2*height {}", img_buf.width(), img_buf.height());
+
+    // export strips matching trailing extension so "hero.png" does not become "hero.png.png"
+    let exp = call_tool(
+        &mut store,
+        7,
+        "export",
+        json!({ "sprite_id": id, "format": "png", "filename": "hero.png", "scale": 2 }),
+    );
+    assert_ne!(exp["isError"], json!(true), "{exp}");
+    let exp_text = text_of(&exp);
+    assert!(exp_text.contains("hero.png") && !exp_text.contains("hero.png.png"), "{exp_text}");
+
+    // inspect_reference returns neutral dimensions, bbox/aspect, normalized ratios, ramps, and swatches
+    let ref_info = call_tool(
+        &mut store,
+        8,
+        "inspect_reference",
+        json!({ "path": ref_png.to_str().unwrap(), "sample_points": [[3, 3]], "grid_overlay": true }),
+    );
+    assert_ne!(ref_info["isError"], json!(true), "{ref_info}");
+    let ref_text = text_of(&ref_info);
+    assert!(
+        ref_text.contains("16x16")
+            && ref_text.contains("#00ff00")
+            && ref_text.contains("content bbox")
+            && ref_text.contains("nx=")
+            && ref_text.contains("Color ramps (dark->light):")
+            && ref_text.contains("Samples: (3,3)="),
+        "{ref_text}"
+    );
+    let ref_imgs = ref_info["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "image")
+        .count();
+    assert_eq!(ref_imgs, 1, "grid_overlay: true should return 1 PNG");
+
+    // inspect_reference detects ~4x pixel stride on a 4x-upscaled synthetic pixel-art PNG
+    let up4_png = dir.join("up4.png");
+    let up4_buf = {
+        let mut c = sprite_core::canvas::CanvasBuffer::new(48, 48).unwrap();
+        let bg = Rgba::new(235, 235, 240, 255);
+        for y in 0..48 {
+            for x in 0..48 {
+                c.set_pixel(x, y, bg);
+            }
+        }
+        let colors = [
+            Rgba::new(40, 50, 90, 255),
+            Rgba::new(90, 120, 180, 255),
+            Rgba::new(210, 160, 70, 255),
+            Rgba::new(50, 160, 175, 255),
+        ];
+        for gy in 2..10 {
+            for gx in 2..10 {
+                let col = colors[((gx + gy * 3) as usize) % colors.len()];
+                for dy in 0..4 {
+                    for dx in 0..4 {
+                        c.set_pixel(gx * 4 + dx, gy * 4 + dy, col);
+                    }
+                }
+            }
+        }
+        sprite_core::codecs::png_atlas::encode_png_compact(&c).unwrap()
+    };
+    fs::write(&up4_png, up4_buf).unwrap();
+    let stride_info = call_tool(
+        &mut store,
+        9,
+        "inspect_reference",
+        json!({ "path": up4_png.to_str().unwrap(), "sample_points": [[10, 10]] }),
+    );
+    assert_ne!(stride_info["isError"], json!(true), "{stride_info}");
+    let st_text = text_of(&stride_info);
+    assert!(st_text.contains("Estimated pixel grid: ~4."), "expected ~4x stride: {st_text}");
+    assert!(st_text.contains("@("), "expected normalized @(nx,ny) centroids on color ramps: {st_text}");
+
+    // sample_points accepts > 32 points (up to 128)
+    let many_pts: Vec<[i32; 2]> = (0..40).map(|i| [i % 16, i / 16]).collect();
+    let many_info = call_tool(
+        &mut store,
+        90,
+        "inspect_reference",
+        json!({ "path": up4_png.to_str().unwrap(), "sample_points": many_pts }),
+    );
+    assert_ne!(many_info["isError"], json!(true), "{many_info}");
+
+    // Pinholes appear in the 1-line Lint summary with exact coordinates
+    let pinhole_res = call_tool(
+        &mut store,
+        91,
+        "create_sprite",
+        json!({
+            "width": 8,
+            "height": 8,
+            "name": "pinhole_check",
+            "preview": true,
+            "ops": [{
+                "op": "pixels_grid",
+                "target": { "layer": "Layer 1" },
+                "x": 1,
+                "y": 1,
+                "rows": ["www", "w.w", "www"],
+                "legend": { "w": "#ffffff" }
+            }]
+        }),
+    );
+    assert_ne!(pinhole_res["isError"], json!(true), "{pinhole_res}");
+    let ph_text = text_of(&pinhole_res);
+    assert!(ph_text.contains("1 pinhole [(2,2)]"), "expected pinhole in Lint summary: {ph_text}");
+
+    // apply_ops supports optional atomic export post-step; invalid export fails without mutating sprite
+    let before_hist = call_tool(&mut store, 910, "read_sprite", json!({ "sprite_id": id, "include": ["history"] }));
+    let bad_exp = call_tool(
+        &mut store,
+        92,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{ "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[0, 0]], "color": "#ff0000" }],
+            "export": { "format": "not_a_format" }
+        }),
+    );
+    assert_eq!(bad_exp["isError"], json!(true), "expected invalid export error: {bad_exp}");
+    let after_hist = call_tool(&mut store, 920, "read_sprite", json!({ "sprite_id": id, "include": ["history"] }));
+    assert_eq!(text_of(&before_hist), text_of(&after_hist), "invalid export must not mutate sprite history");
+    let combo_exp = call_tool(
+        &mut store,
+        93,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{ "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[0, 0]], "color": "#ff0000" }],
+            "export": { "format": "png", "filename": "combo_out.png", "scale": 2 }
+        }),
+    );
+    assert_ne!(combo_exp["isError"], json!(true), "{combo_exp}");
+    let combo_text = text_of(&combo_exp);
+    assert!(combo_text.contains("combo_out.png"), "expected combo export summary: {combo_text}");
+    let rlink = combo_exp["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["type"] == "resource_link" && c["name"] == "combo_out.png")
+        .unwrap_or_else(|| panic!("expected resource_link for combo_out.png: {combo_exp}"));
+    let uri = rlink["uri"].as_str().unwrap().strip_prefix("file://").unwrap();
+    assert!(std::path::Path::new(uri).exists(), "exported file missing at {uri}");
+
+    // create_sprite and apply_ops support inline ops_jsonc (comments + trailing commas + hex preserved)
+    let before_jsonc = store.list_sprites().len();
+    let bad_jsonc = call_tool(
+        &mut store,
+        10,
+        "create_sprite",
+        json!({
+            "width": 8,
+            "height": 8,
+            "name": "bad_jsonc",
+            "ops_jsonc": r##"{"ops": [{"op": "pixels_grid", "target": {"layer": "Layer 1"}, "y": 0, "rows": ["X"], "legend": {}}]}"##
+        }),
+    );
+    assert_eq!(bad_jsonc["isError"], json!(true));
+    assert_eq!(store.list_sprites().len(), before_jsonc, "failed create_sprite with ops_jsonc must roll back");
+
+    let ok_jsonc = call_tool(
+        &mut store,
+        11,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops_jsonc": r##"{
+                // inline comment
+                "legend": { "C": "#72e6f5", # trailing comment
+                },
+                "ops": [
+                    { "op": "pixels_grid", "target": { "layer": "Layer 1" }, "center_x": 8, "y": 0, "rows": ["CC",], },
+                ],
+            }"##
+        }),
+    );
+    assert_ne!(ok_jsonc["isError"], json!(true), "{ok_jsonc}");
+
+    // ops and ops_jsonc are mutually exclusive
+    let both_err = call_tool(
+        &mut store,
+        12,
+        "apply_ops",
+        json!({ "sprite_id": id, "ops": [], "ops_jsonc": "[]" }),
+    );
+    assert_eq!(both_err["isError"], json!(true));
+
+    // Full-request JSONC envelope for create_sprite (ops_path only) + rollback on op error
+    let env_create_bad = dir.join("create_env_bad.jsonc");
+    fs::write(
+        &env_create_bad,
+        r##"{
+            // Full create request inside JSONC
+            "width": 12,
+            "height": 12,
+            "name": "env_bad",
+            "ops": [{ "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 0, "y": 0, "rows": ["?"], "legend": {} }],
+        }"##,
+    ).unwrap();
+    let before_env = store.list_sprites().len();
+    let env_bad_res = call_tool(&mut store, 94, "create_sprite", json!({ "ops_path": env_create_bad.to_str().unwrap() }));
+    assert_eq!(env_bad_res["isError"], json!(true), "{env_bad_res}");
+    assert_eq!(store.list_sprites().len(), before_env, "failed envelope create_sprite must roll back");
+
+    let env_create_ok = dir.join("create_env_ok.jsonc");
+    fs::write(
+        &env_create_ok,
+        r##"{
+            "width": 12,
+            "height": 12,
+            "name": "env_ok",
+            "legend": { "G": "#d4a84e" },
+            "ops": [{ "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 2, "y": 2, "rows": ["GG",], }],
+            "preview": true,
+        }"##,
+    ).unwrap();
+    let env_ok_res = call_tool(&mut store, 95, "create_sprite", json!({ "ops_path": env_create_ok.to_str().unwrap() }));
+    assert_ne!(env_ok_res["isError"], json!(true), "{env_ok_res}");
+    let env_id = extract_sprite_id(&env_ok_res);
+
+    // Full-request JSONC envelope for apply_ops (ops_path only) including sprite_id, label, legend, preview, export
+    let env_apply_ok = dir.join("apply_env_ok.jsonc");
+    fs::write(
+        &env_apply_ok,
+        format!(
+            r##"{{
+                "sprite_id": "{env_id}",
+                "label": "env_polish",
+                "legend": {{ "C": "#55d8f0" }},
+                "ops": [{{ "op": "pixels_grid", "target": {{ "layer": "Layer 1" }}, "x": 4, "y": 4, "rows": ["CC"] }}],
+                "preview": true,
+                "export": {{ "format": "png", "filename": "env_export.png", "scale": 2 }},
+            }}"##
+        ),
+    ).unwrap();
+    let env_apply_res = call_tool(&mut store, 96, "apply_ops", json!({ "ops_path": env_apply_ok.to_str().unwrap() }));
+    assert_ne!(env_apply_res["isError"], json!(true), "{env_apply_res}");
+    assert!(text_of(&env_apply_res).contains("env_export.png"), "{env_apply_res}");
+
+    // Unknown field inside apply_ops JSONC envelope is rejected
+    let env_apply_unknown = dir.join("apply_env_unknown.jsonc");
+    fs::write(
+        &env_apply_unknown,
+        format!(r#"{{"sprite_id": "{env_id}", "bogus_key": 1, "ops": []}}"#),
+    ).unwrap();
+    let env_unknown_res = call_tool(&mut store, 97, "apply_ops", json!({ "ops_path": env_apply_unknown.to_str().unwrap() }));
+    assert_eq!(env_unknown_res["isError"], json!(true), "{env_unknown_res}");
+
+    // Hue-balanced inspect_reference preserves small-area accent hues (yellow + cyan) inside dominant blue
+    let accent_png = dir.join("accent_ref.png");
+    let accent_buf = {
+        let mut c = sprite_core::canvas::CanvasBuffer::new(32, 32).unwrap();
+        for y in 0..32 {
+            for x in 0..32 {
+                c.set_pixel(x, y, Rgba::new(255, 255, 255, 255));
+            }
+        }
+        // Large blue mass (20x20 = 400 px) with many shades
+        for y in 4..24 {
+            for x in 4..24 {
+                let shade = ((x - 4) / 2) as u8 * 8;
+                c.set_pixel(x, y, Rgba::new(40 + shade / 2, 50 + shade / 2, 120 + shade, 255));
+            }
+        }
+        // Small 3x3 gold accent (9 px) and 3x3 bright cyan accent (9 px)
+        for y in 6..9 {
+            for x in 6..9 {
+                c.set_pixel(x, y, Rgba::new(235, 195, 70, 255));
+            }
+            for x in 18..21 {
+                c.set_pixel(x, y, Rgba::new(80, 225, 245, 255));
+            }
+        }
+        sprite_core::codecs::png_atlas::encode_png_compact(&c).unwrap()
+    };
+    fs::write(&accent_png, accent_buf).unwrap();
+    let accent_info = call_tool(&mut store, 98, "inspect_reference", json!({ "path": accent_png.to_str().unwrap() }));
+    assert_ne!(accent_info["isError"], json!(true), "{accent_info}");
+    let ac_text = text_of(&accent_info);
+    assert!(ac_text.contains("yellow/gold:"), "expected yellow/gold accent ramp preserved: {ac_text}");
+    assert!(ac_text.contains("cyan/teal:"), "expected cyan/teal accent ramp preserved: {ac_text}");
+
+    // 4. create_sprite rolls back if initial ops fails.
+    let before_count = store.list_sprites().len();
+    let failed = call_tool(
+        &mut store,
+        3,
+        "create_sprite",
+        json!({
+            "width": 8,
+            "height": 8,
+            "name": "should_rollback",
+            "ops": [{ "op": "pixels_grid", "target": { "layer": "Layer 1" }, "x": 0, "y": 0, "rows": ["Z"], "legend": {} }]
+        }),
+    );
+    assert_eq!(failed["isError"], json!(true), "{failed}");
+    assert_eq!(store.list_sprites().len(), before_count, "failed create_sprite with ops must roll back");
+
+    // 5. ops_path JSONC (//, #, /* */, trailing commas, hex inside strings preserved) + replace_cel
+    let jsonc_path = dir.join("draw.jsonc");
+    fs::write(
+        &jsonc_path,
+        r##"{
+            // Line comment with trailing comma below
+            "legend": {
+                "K": "#201d2e", # hex color inside string must survive
+                "G": "#c29648",
+            },
+            /* Block comment
+               across multiple lines */
+            "ops": [
+                {
+                    "op": "pixels_grid",
+                    "target": { "layer": "Layer 1" },
+                    "mode": "replace_cel",
+                    "x": 10,
+                    "y": 10,
+                    "rows": [
+                        "KG", // inline comment
+                        "GK",
+                    ],
+                },
+            ],
+        }"##,
+    )
+    .unwrap();
+    let jsonc_res = call_tool(
+        &mut store,
+        4,
+        "apply_ops",
+        json!({ "sprite_id": id, "ops_path": jsonc_path.to_str().unwrap() }),
+    );
+    assert_ne!(jsonc_res["isError"], json!(true), "{jsonc_res}");
+    assert!(
+        !text_of(&jsonc_res).contains("existing pixels were drawn over"),
+        "replace_cel must not emit overwrite warning: {}",
+        text_of(&jsonc_res)
+    );
+    // Unquoted JS/JSON5 object keys in ops_jsonc are accepted cleanly.
+    let unquoted_res = call_tool(
+        &mut store,
+        44,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops_jsonc": r##"{ ops: [ { op: "pixels", target: { layer: "Layer 1" }, points: [[0, 0]], color: "#ffffff" }, ], }"##
+        }),
+    );
+    assert_ne!(unquoted_res["isError"], json!(true), "{unquoted_res}");
+
+    // read_sprite pixels with composite: true omits target.layer cleanly
+    let comp_read = call_tool(
+        &mut store,
+        45,
+        "read_sprite",
+        json!({ "sprite_id": id, "include": ["pixels"], "pixels": { "composite": true } }),
+    );
+    assert_ne!(comp_read["isError"], json!(true), "{comp_read}");
+
+    // Lint annotates isolated pixels with @layer owner
+    let iso_res = call_tool(
+        &mut store,
+        46,
+        "create_sprite",
+        json!({
+            "width": 8,
+            "height": 8,
+            "name": "iso_layer_check",
+            "preview": true,
+            "ops": [{ "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[4, 4]], "color": "#ffffff" }]
+        }),
+    );
+    assert_ne!(iso_res["isError"], json!(true), "{iso_res}");
+    assert!(
+        text_of(&iso_res).contains("(4,4)@Layer 1"),
+        "expected @Layer 1 owner in Lint summary: {}",
+        text_of(&iso_res)
+    );
+
+    // Highest-chroma accent survives inside a muted same-hue square
+    let chroma_png = dir.join("chroma_ref.png");
+    let chroma_buf = {
+        let mut c = sprite_core::canvas::CanvasBuffer::new(32, 32).unwrap();
+        for y in 0..32 {
+            for x in 0..32 {
+                c.set_pixel(x, y, Rgba::new(255, 255, 255, 255));
+            }
+        }
+        // Muted warm brown square (16x16 = 256 px) sharing red/orange hue group
+        for y in 8..24 {
+            for x in 8..24 {
+                let d = ((x - 8) / 4) as u8 * 10;
+                c.set_pixel(x, y, Rgba::new(110 + d, 75 + d / 2, 55 + d / 2, 255));
+            }
+        }
+        // Small 3x3 vivid crimson accent (9 px)
+        for y in 10..13 {
+            for x in 18..21 {
+                c.set_pixel(x, y, Rgba::new(230, 38, 48, 255));
+            }
+        }
+        sprite_core::codecs::png_atlas::encode_png_compact(&c).unwrap()
+    };
+    fs::write(&chroma_png, chroma_buf).unwrap();
+    let ch_res = call_tool(&mut store, 47, "inspect_reference", json!({ "path": chroma_png.to_str().unwrap() }));
+    assert_ne!(ch_res["isError"], json!(true), "{ch_res}");
+    let ch_txt = text_of(&ch_res);
+    assert!(ch_txt.contains("red/crimson:") && ch_txt.contains("#e62630"), "expected vivid crimson accent preserved in red/crimson ramp: {ch_txt}");
+
+    // Double-quoted legend keys normalize cleanly, flip_x mirrors rows horizontally, and legend persists per sprite
+    let persist_res = call_tool(
+        &mut store,
+        48,
+        "create_sprite",
+        json!({
+            "width": 8,
+            "height": 8,
+            "name": "legend_flip_check",
+            "legend": { "\".\"": "transparent", "\"0\"": "#ff0000" },
+            "ops": [{
+                "op": "pixels_grid",
+                "target": { "layer": "Layer 1" },
+                "x": 1,
+                "y": 1,
+                "flip_x": true,
+                "rows": ["0.."]
+            }]
+        }),
+    );
+    assert_ne!(persist_res["isError"], json!(true), "{persist_res}");
+    let pid = extract_sprite_id(&persist_res);
+    let p_read = call_tool(
+        &mut store,
+        49,
+        "read_sprite",
+        json!({
+            "sprite_id": pid,
+            "include": ["pixels"],
+            "pixels": { "composite": true, "region": { "x": 1, "y": 1, "w": 3, "h": 1 } }
+        }),
+    );
+    let p_json: Value = serde_json::from_str(&text_of(&p_read)).unwrap();
+    assert_eq!(p_json["pixels"]["rows"], json!(["..a"]), "flip_x should mirror row horizontally: {p_json}");
+
+    let follow_res = call_tool(
+        &mut store,
+        50,
+        "apply_ops",
+        json!({
+            "sprite_id": pid,
+            "ops": [{
+                "op": "pixels_grid",
+                "target": { "layer": "Layer 1" },
+                "x": 1,
+                "y": 2,
+                "rows": ["0"]
+            }]
+        }),
+    );
+    assert_ne!(follow_res["isError"], json!(true), "follow-up apply_ops should reuse cached sprite legend: {follow_res}");
+    // Verify old pixels at (2, 2) were cleared by replace_cel and new pixels exist at (10, 10) with exact hex color.
+    let read_old = call_tool(
+        &mut store,
+        5,
+        "read_sprite",
+        json!({
+            "sprite_id": id,
+            "include": ["pixels"],
+            "pixels": { "target": { "layer": "Layer 1", "frame": 0 }, "region": { "x": 2, "y": 2, "w": 2, "h": 2 } }
+        }),
+    );
+    let old_json: Value = serde_json::from_str(&text_of(&read_old)).unwrap();
+    assert_eq!(old_json["pixels"]["rows"], json!(["..", ".."]), "replace_cel must clear old cel pixels");
+    let read_new = call_tool(
+        &mut store,
+        6,
+        "read_sprite",
+        json!({
+            "sprite_id": id,
+            "include": ["pixels"],
+            "pixels": { "target": { "layer": "Layer 1", "frame": 0 }, "region": { "x": 10, "y": 10, "w": 2, "h": 2 } }
+        }),
+    );
+    let new_json: Value = serde_json::from_str(&text_of(&read_new)).unwrap();
+    let legend_vals: Vec<&str> = new_json["pixels"]["legend"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(legend_vals.contains(&"#201d2e"), "hex color must be preserved in JSONC: {new_json}");
+    assert!(legend_vals.contains(&"#c29648"), "hex color must be preserved in JSONC: {new_json}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn nice_to_haves_outline_skip_existing_targets_move_region_and_read_bounds() {
+    let dir = temp_dir("nice_to_haves");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+
+    // Create 16x16 sprite with 3 layers: a (filled 2x2 at 4..5,4..5), b (2x2 at 10..11,10..11), c (1px at 14,2)
+    let created = call_tool(
+        &mut store,
+        1,
+        "create_sprite",
+        json!({
+            "width": 16,
+            "height": 16,
+            "name": "nth",
+            "ops": [
+                { "op": "rename_layer", "layer": "Layer 1", "name": "a" },
+                { "op": "add_layer", "name": "b" },
+                { "op": "add_layer", "name": "c" },
+                { "op": "rect", "target": { "layer": "a" }, "from": [4, 4], "to": [5, 5], "color": "#4488cc", "filled": true },
+                { "op": "rect", "target": { "layer": "b" }, "from": [10, 10], "to": [11, 11], "color": "#cc8844", "filled": true },
+                { "op": "pixels", "target": { "layer": "c" }, "points": [[14, 2]], "color": "#44cc88" }
+            ]
+        }),
+    );
+    assert_ne!(created["isError"], json!(true), "{created}");
+    let id = extract_sprite_id(&created);
+
+    // 1. outline rejects target + targets together and empty targets
+    let both_err = call_tool(
+        &mut store,
+        2,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{
+                "op": "outline",
+                "target": { "layer": "a" },
+                "targets": [{ "layer": "b" }],
+                "color": "#111122"
+            }]
+        }),
+    );
+    assert_eq!(both_err["isError"], json!(true), "{both_err}");
+    let empty_err = call_tool(
+        &mut store,
+        3,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{ "op": "outline", "targets": [], "color": "#111122" }]
+        }),
+    );
+    assert_eq!(empty_err["isError"], json!(true), "{empty_err}");
+
+    // 2. outline targets: [a, b] with skip_existing: true outlines a & b (leaving c untouched)
+    let out1 = call_tool(
+        &mut store,
+        4,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{
+                "op": "outline",
+                "targets": [{ "layer": "a" }, { "layer": "b" }],
+                "style": "solid",
+                "color": "#111122",
+                "skip_existing": true
+            }]
+        }),
+    );
+    assert_ne!(out1["isError"], json!(true), "{out1}");
+    // Re-running with skip_existing: true must NOT thicken a's outline beyond 3..6, 3..6
+    let out2 = call_tool(
+        &mut store,
+        5,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{
+                "op": "outline",
+                "target": { "layer": "a" },
+                "style": "solid",
+                "color": "#111122",
+                "skip_existing": true
+            }]
+        }),
+    );
+    assert_ne!(out2["isError"], json!(true), "{out2}");
+
+    // Verify read_sprite returns exact layer_bounds (a: 3,3,4,4; b: 9,9,4,4; c untouched: 14,2,1,1)
+    let read1 = call_tool(&mut store, 6, "read_sprite", json!({ "sprite_id": id }));
+    let r1: Value = serde_json::from_str(&text_of(&read1)).unwrap();
+    let lb = r1["layer_bounds"].as_array().expect("expected layer_bounds in read_sprite structure");
+    let find_bb = |name: &str| lb.iter().find(|e| e["layer"] == name).unwrap();
+    assert_eq!(find_bb("a"), &json!({ "layer": "a", "x": 3, "y": 3, "w": 4, "h": 4 }));
+    assert_eq!(find_bb("b"), &json!({ "layer": "b", "x": 9, "y": 9, "w": 4, "h": 4 }));
+    assert_eq!(find_bb("c"), &json!({ "layer": "c", "x": 14, "y": 2, "w": 1, "h": 1 }));
+    assert_eq!(find_bb("composite"), &json!({ "layer": "composite", "x": 3, "y": 2, "w": 12, "h": 11 }));
+
+    // Adding a new fill pixel next to existing outline still gets outlined when skip_existing: true
+    let add_and_out = call_tool(
+        &mut store,
+        7,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [
+                { "op": "pixels", "target": { "layer": "a" }, "points": [[4, 2]], "color": "#4488cc" },
+                { "op": "outline", "target": { "layer": "a" }, "style": "solid", "color": "#111122", "skip_existing": true }
+            ]
+        }),
+    );
+    assert_ne!(add_and_out["isError"], json!(true), "{add_and_out}");
+    let read2 = call_tool(&mut store, 8, "read_sprite", json!({ "sprite_id": id }));
+    let r2: Value = serde_json::from_str(&text_of(&read2)).unwrap();
+    let a2 = r2["layer_bounds"].as_array().unwrap().iter().find(|e| e["layer"] == "a").unwrap();
+    assert_eq!(a2, &json!({ "layer": "a", "x": 3, "y": 1, "w": 4, "h": 6 }));
+
+    // 3. move with region shifts only pixels inside region and leaves active selection unchanged
+    let mv = call_tool(
+        &mut store,
+        9,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [
+                { "op": "select", "shape": { "rect": { "x": 0, "y": 0, "w": 16, "h": 16 } } },
+                { "op": "move", "target": { "layer": "c" }, "dx": -2, "dy": 1, "region": { "x": 13, "y": 1, "w": 3, "h": 3 } },
+                // Moving a region that misses layer c leaves c untouched
+                { "op": "move", "target": { "layer": "c" }, "dx": -5, "dy": 0, "region": { "x": 0, "y": 0, "w": 4, "h": 4 } }
+            ]
+        }),
+    );
+    assert_ne!(mv["isError"], json!(true), "{mv}");
+    let read3 = call_tool(&mut store, 10, "read_sprite", json!({ "sprite_id": id }));
+    let r3: Value = serde_json::from_str(&text_of(&read3)).unwrap();
+    let c3 = r3["layer_bounds"].as_array().unwrap().iter().find(|e| e["layer"] == "c").unwrap();
+    assert_eq!(c3, &json!({ "layer": "c", "x": 12, "y": 3, "w": 1, "h": 1 }));
+    // Active selection stayed intact (still covers whole 16x16 canvas)
+    assert!(r3["summary"]["selection"].is_object(), "expected selection intact: {}", r3["summary"]);
+    assert_eq!(r3["summary"]["selection"], json!({ "x": 0, "y": 0, "width": 16, "height": 16, "pixels": 256 }));
+
     let _ = fs::remove_dir_all(&dir);
 }
