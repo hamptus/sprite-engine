@@ -518,6 +518,19 @@ pub enum OutlinePlace {
     Inside,
 }
 
+/// How an outline chooses its pixel colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutlineStyleSpec {
+    /// Use the explicit `color` everywhere (the default).
+    #[default]
+    Solid,
+    /// Choose a deep, hue-shifted shade of each neighboring opaque pixel (falls back to the darkest palette color).
+    Color,
+    /// Use the darkest opaque color in the palette.
+    Dark,
+}
+
 /// Where the light comes from, for `shade`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -634,6 +647,8 @@ pub enum GridMode {
     Overlay,
     /// `.` and space erase the pixel, so the grid replaces its whole rectangle.
     Replace,
+    /// Clears the target cel (or active selection) first, then draws the grid's non-blank cells.
+    ReplaceCel,
 }
 
 /// A built-in pixel font.
@@ -865,25 +880,34 @@ pub enum Op {
         tiled: Option<TiledSpec>,
     },
     /// Draws a block of pixels from text rows, like a tiny image: row 0 is at `y`, character 0
-    /// of each row is at `x`. Every character other than `.` and space must be a key of `legend`.
-    /// By default `.` and space leave the pixel below unchanged; with `mode: "replace"` they
-    /// erase it, so the grid replaces its whole rectangle.
+    /// of each row is at `x` (or horizontally centered at `center_x` when given). Every character
+    /// other than `.` and space must be a key of `legend`. By default `.` and space leave the
+    /// pixel below unchanged; with `mode: "replace"` they erase it, and with `mode: "replace_cel"`
+    /// the cel (or active selection) is cleared first.
     PixelsGrid {
         /// The image cel to draw on.
         target: Target,
-        /// Canvas x of the first character of each row.
+        /// Canvas x of the first character of each row. Ignored when `center_x` is set (defaults to 0).
+        #[serde(default)]
         x: i32,
         /// Canvas y of the first row.
         y: i32,
+        /// Optional horizontal center coordinate in canvas pixels; when set, overrides `x` by
+        /// placing the grid so its horizontal midpoint lands at `center_x` (rounded to the nearest integer).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        center_x: Option<f32>,
         /// Rows of characters, top to bottom. At most 2048 rows of 2048 characters.
         rows: Vec<String>,
         /// Color of each character, such as `{ "#": "#000000", "s": { "index": 3 } }`.
         legend: BTreeMap<char, ColorRef>,
-        /// `"overlay"` (default: `.` and space leave pixels unchanged) or `"replace"` (`.` and
-        /// space erase, so the grid replaces its whole rectangle; use it to redraw a region read
-        /// with `read_sprite`).
+        /// `"overlay"` (default: `.` and space leave pixels unchanged), `"replace"` (`.` and
+        /// space erase, so the grid replaces its whole rectangle), or `"replace_cel"` (clears the
+        /// cel or selection first, then draws non-blank cells).
         #[serde(default)]
         mode: GridMode,
+        /// Mirror rows horizontally within the grid width. Defaults to false.
+        #[serde(default)]
+        flip_x: bool,
         /// Brush tip. Defaults to a 1 px square.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brush: Option<BrushSpec>,
@@ -1012,6 +1036,26 @@ pub enum Op {
         /// Brush tip. Defaults to a 1 px square.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         brush: Option<BrushSpec>,
+        /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ink: Option<InkSpec>,
+        /// Mirror the drawing. Omit for none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        symmetry: Option<SymmetrySpec>,
+        /// Wrap across canvas edges: `"none"` (default), `"x"`, `"y"`, or `"both"`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tiled: Option<TiledSpec>,
+    },
+    /// Draws a smooth tapered stroke through `[x, y, radius]` control nodes (each segment tapers
+    /// linearly from one node's radius to the next, filling rounded caps with no gaps). Useful for
+    /// curved, tapered, or pointed pixel shapes.
+    Ribbon {
+        /// The image cel to draw on.
+        target: Target,
+        /// At least two nodes `[x, y, radius]` (`radius` 0.0..=32.0, measured in pixels; 0.5 draws a 1 px line).
+        nodes: Vec<[f32; 3]>,
+        /// Color to draw.
+        color: ColorRef,
         /// `"simple"` (default), `"lock_alpha"`, or `{ "shading": { "ramp", "direction" } }`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         ink: Option<InkSpec>,
@@ -1151,6 +1195,10 @@ pub enum Op {
         dx: i32,
         /// Pixels to move down (negative is up).
         dy: i32,
+        /// Optional sub-rectangle in canvas pixels to move instead of the whole cel (intersected
+        /// with any active selection; leaves the active selection unchanged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        region: Option<Bounds>,
     },
     /// Copies the selected pixels (or the whole cel) of `target` onto the cel `to`, shifted by
     /// `dx`, `dy`, drawn over what is there. The source and the selection stay.
@@ -1202,20 +1250,36 @@ pub enum Op {
         /// The image cel to edit.
         target: Target,
     },
-    /// Draws an outline around the opaque shapes of a cel.
+    /// Draws an outline around the opaque shapes of a cel (or every visible, unlocked image layer
+    /// when `target` is omitted). With `style: "solid"` (default), `color` is required; with
+    /// `style: "color"` (selective tinted outline per neighbor) or `style: "dark"` (darkest
+    /// palette color), `color` is optional.
     Outline {
-        /// The image cel to edit.
-        target: Target,
-        /// Outline color.
-        color: ColorRef,
+        /// The image cel to edit. Omit (along with `targets`) to outline every visible, unlocked image layer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<Target>,
+        /// Multiple image cels to outline in one op. Mutually exclusive with `target`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        targets: Option<Vec<Target>>,
+        /// Outline color (required when `style` is `"solid"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        color: Option<ColorRef>,
+        /// `"solid"` (default), `"color"` (selective shade of neighboring pixels), or `"dark"` (darkest palette color).
+        #[serde(default)]
+        style: OutlineStyleSpec,
         /// `"cross"` (default, 4 side neighbors) or `"square"` (8 neighbors).
         #[serde(default)]
         matrix: OutlineMatrixSpec,
         /// `"outside"` (default) or `"inside"`.
         #[serde(default)]
         place: OutlinePlace,
+        /// When true with `place: "outside"`, ignore neighbor pixels that are already the outline
+        /// color (solid/dark) or dark outline tones (color, Oklab L <= 0.30) so re-running
+        /// `outline` stays 1 px instead of thickening existing outlines. Defaults to false.
+        #[serde(default)]
+        skip_existing: bool,
         /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
-        /// Defaults to the target frame.
+        /// Defaults to the target frame (or `"all"` when both `target` and `targets` are omitted).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         frames: Option<FrameSel>,
     },
@@ -1295,10 +1359,10 @@ pub enum Op {
         frames: Option<FrameSel>,
     },
     /// Shades flat colors into rounded forms: across each form the side facing the light gets
-    /// lighter, warmer tones and the far side darker, cooler ones (two steps each way on forms 6
-    /// px or wider). Tones come from the palette when it has a close match and are added to it
-    /// otherwise. Draw each part as one flat base color, shade, then outline. Near-black pixels
-    /// (outlines) are left alone.
+    /// lighter tones and the far side darker ones (up to two steps each way on forms 6 px or wider).
+    /// When `ramps` is given, pixels belonging to a ramp step strictly within that ramp (dark to
+    /// light); otherwise tones come from the palette when close or are hue-shifted in OKLab.
+    /// Near-black pixels are left alone unless matched by an explicit ramp.
     Shade {
         /// The image cel to edit.
         target: Target,
@@ -1308,6 +1372,9 @@ pub enum Op {
         /// `"parts"` (default, each flat color area) or `"whole"` (the layer's silhouette).
         #[serde(default)]
         by: ShadeBy,
+        /// Optional explicit color ramps, each ordered dark to light (at least 2 colors per ramp).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ramps: Option<Vec<Vec<ColorRef>>>,
         /// Frames to apply to: an index, a list, `{ "from", "to" }`, `{ "tag" }`, or `"all"`.
         /// Defaults to the target frame.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1490,6 +1557,7 @@ impl Op {
             Op::Ellipse { .. } => "ellipse",
             Op::Polygon { .. } => "polygon",
             Op::Curve { .. } => "curve",
+            Op::Ribbon { .. } => "ribbon",
             Op::Fill { .. } => "fill",
             Op::Gradient { .. } => "gradient",
             Op::Erase { .. } => "erase",
@@ -1542,6 +1610,7 @@ impl Op {
             | Op::Ellipse { target, .. }
             | Op::Polygon { target, .. }
             | Op::Curve { target, .. }
+            | Op::Ribbon { target, .. }
             | Op::Fill { target, .. }
             | Op::Gradient { target, .. }
             | Op::Erase { target, .. }
@@ -1552,7 +1621,6 @@ impl Op {
             | Op::Rotate { target, .. }
             | Op::Scale { target, .. }
             | Op::Clear { target }
-            | Op::Outline { target, .. }
             | Op::BrightnessContrast { target, .. }
             | Op::Hsv { target, .. }
             | Op::Invert { target, .. }
@@ -1560,7 +1628,7 @@ impl Op {
             | Op::Convolve { target, .. }
             | Op::Despeckle { target, .. }
             | Op::Shade { target, .. } => Some(target),
-            Op::SnapToPalette { target } => target.as_ref(),
+            Op::Outline { target, .. } | Op::SnapToPalette { target } => target.as_ref(),
             _ => None,
         }
     }
@@ -1584,6 +1652,7 @@ impl Op {
             | Op::Ellipse { target, .. }
             | Op::Polygon { target, .. }
             | Op::Curve { target, .. }
+            | Op::Ribbon { target, .. }
             | Op::Fill { target, .. }
             | Op::Gradient { target, .. }
             | Op::Erase { target, .. }
@@ -1593,7 +1662,6 @@ impl Op {
             | Op::Rotate { target, .. }
             | Op::Scale { target, .. }
             | Op::Clear { target }
-            | Op::Outline { target, .. }
             | Op::BrightnessContrast { target, .. }
             | Op::Hsv { target, .. }
             | Op::Invert { target, .. }
@@ -1601,6 +1669,7 @@ impl Op {
             | Op::Convolve { target, .. }
             | Op::Despeckle { target, .. }
             | Op::Shade { target, .. } => aim(target),
+            Op::Outline { target: Some(target), .. } => aim(target),
             Op::CopyTo { target, to, .. } => {
                 aim(target);
                 to.frame = frame;

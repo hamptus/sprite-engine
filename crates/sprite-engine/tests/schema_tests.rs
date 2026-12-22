@@ -75,7 +75,7 @@ fn schema_has_the_documented_definitions() {
 fn every_op_variant_has_description() {
     let schema = schema_value();
     let variants = schema["definitions"]["Op"]["oneOf"].as_array().unwrap();
-    assert_eq!(variants.len(), 61);
+    assert_eq!(variants.len(), 62);
     for v in variants {
         let name = &v["properties"]["op"]["enum"][0];
         let desc = v["description"].as_str().unwrap_or_default();

@@ -70,6 +70,7 @@ fn apply_one(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Resu
         | Op::Ellipse { .. }
         | Op::Polygon { .. }
         | Op::Curve { .. }
+        | Op::Ribbon { .. }
         | Op::Fill { .. }
         | Op::Gradient { .. }
         | Op::Text { .. }

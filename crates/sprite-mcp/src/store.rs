@@ -163,6 +163,28 @@ pub struct ApplyOutcome {
     pub reloaded_from_disk: bool,
 }
 
+/// Result of `apply_ops` with `dry_run: true` (nothing persisted or pushed to undo history).
+pub struct DryRunOutcome {
+    pub result: ApplyResult,
+    pub path: PathBuf,
+    pub preview: Option<RenderedImage>,
+    pub clean_preview: Option<RenderedImage>,
+    pub preview_error: Option<EngineError>,
+    pub bounds: Vec<(String, [i32; 4])>,
+    pub lint: Option<sprite_engine::lint::LintReport>,
+    pub reloaded_from_disk: bool,
+}
+
+/// Result of `undo` or `redo` (one or more steps).
+pub struct MultiUndoOutcome {
+    pub labels: Vec<String>,
+    pub reason: Option<&'static str>,
+    pub summary: SpriteSummary,
+    pub undo_depth: usize,
+    pub redo_depth: usize,
+    pub reloaded_from_disk: bool,
+}
+
 /// Result of `undo` or `redo`.
 pub struct UndoOutcome {
     pub changed: bool,
@@ -273,6 +295,9 @@ pub struct LocalStore {
     /// Each sprite's index entry as this process last read or wrote it, to tell its own changes
     /// from those of another server on the same folder.
     synced: RefCell<HashMap<String, serde_json::Value>>,
+    /// Per-sprite cached `pixels_grid` legend entries (session-scoped) so iterative batches can
+    /// omit repeating unchanged character-to-color mappings.
+    legends: HashMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 impl LocalStore {
@@ -289,6 +314,7 @@ impl LocalStore {
             sprites: HashMap::new(),
             deleted: HashSet::new(),
             synced: RefCell::new(HashMap::new()),
+            legends: HashMap::new(),
         };
         if let Err(err) = store.load_index() {
             // An index that cannot be read is set aside, so the server still starts. The
@@ -747,6 +773,148 @@ impl LocalStore {
         })
     }
 
+    /// Returns opaque bounding boxes `[min_x, min_y, max_x, max_y]` on frame 0 for every non-empty
+    /// visible image layer (bottom to top), followed by `"composite"` if any opaque pixel exists.
+    pub fn layer_bounds_frame0(&mut self, sprite_id: &str) -> Result<Vec<(String, [i32; 4])>, StoreError> {
+        let (entry, _) = self.load_and_sync_entry(sprite_id)?;
+        let session = entry.session.as_ref().expect("loaded");
+        let doc = session.document();
+        let mut out = Vec::new();
+        for layer in doc.layers() {
+            if !layer.visible || layer.kind != sprite_core::document::LayerKind::Image {
+                continue;
+            }
+            let Ok(Some(buf)) = doc.cel_image_buffer(layer.id, 0) else {
+                continue;
+            };
+            let (ox, oy) = doc.cel(layer.id, 0).map_or((0, 0), |c| (c.x, c.y));
+            if let Some(bb) = opaque_bounds(buf, ox, oy) {
+                out.push((layer.name.clone(), bb));
+            }
+        }
+        let comp = doc.composite_frame(0, false);
+        if let Some(bb) = opaque_bounds(&comp, 0, 0) {
+            out.push(("composite".to_owned(), bb));
+        }
+        Ok(out)
+    }
+
+    /// Returns the name of the topmost visible image layer with a non-transparent pixel at `(x, y)` on `frame`.
+    pub fn topmost_layer_at(&mut self, sprite_id: &str, frame: usize, x: i32, y: i32) -> Option<String> {
+        let (entry, _) = self.load_and_sync_entry(sprite_id).ok()?;
+        let session = entry.session.as_ref()?;
+        let doc = session.document();
+        for layer in doc.layers().iter().rev() {
+            if !layer.visible || layer.kind != sprite_core::document::LayerKind::Image {
+                continue;
+            }
+            let Ok(Some(buf)) = doc.cel_image_buffer(layer.id, frame) else {
+                continue;
+            };
+            let (ox, oy) = doc.cel(layer.id, frame).map_or((0, 0), |c| (c.x, c.y));
+            let lx = x - ox;
+            let ly = y - oy;
+            if lx >= 0 && ly >= 0 && lx < buf.width() as i32 && ly < buf.height() as i32 {
+                if buf.get_pixel(lx, ly).a != 0 {
+                    return Some(layer.name.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Returns `(undo_available, redo_available)` for `sprite_id`.
+    pub fn history_depth(&self, sprite_id: &str) -> (usize, usize) {
+        self.sprites
+            .get(sprite_id)
+            .map(|e| (e.cursor, e.history.len().saturating_sub(e.cursor)))
+            .unwrap_or((0, 0))
+    }
+
+    /// Simulates an atomic batch of operations on an in-memory clone without mutating the sprite,
+    /// `.aseprite` file, or undo history.
+    pub fn dry_run_ops(
+        &mut self,
+        sprite_id: &str,
+        ops: &[Op],
+        label: Option<&str>,
+        preview: Option<&PreviewOptions>,
+        clean_preview: Option<&PreviewOptions>,
+    ) -> Result<DryRunOutcome, StoreError> {
+        if ops.is_empty() {
+            return Err(StoreError::invalid_input(
+                "ops must hold at least one operation.",
+            ));
+        }
+        if ops.len() > MAX_OPS {
+            return Err(StoreError::invalid_input(format!(
+                "ops may hold at most {MAX_OPS} operations; split the work into several batches."
+            )));
+        }
+        if let Some(l) = label {
+            if l.chars().count() > MAX_LABEL_CHARS {
+                return Err(StoreError::invalid_input(format!(
+                    "label may be at most {MAX_LABEL_CHARS} characters."
+                )));
+            }
+        }
+
+        let (entry, reloaded) = self.load_and_sync_entry(sprite_id)?;
+        let path = entry.meta.aseprite_path.clone();
+        let snap = entry.session.as_ref().expect("loaded").save()?;
+        let mut clone = Session::load(&snap)?;
+        let (result, _record) = clone.apply(ops, label)?;
+
+        let doc = clone.document();
+        let mut bounds = Vec::new();
+        for layer in doc.layers() {
+            if !layer.visible || layer.kind != sprite_core::document::LayerKind::Image {
+                continue;
+            }
+            let Ok(Some(buf)) = doc.cel_image_buffer(layer.id, 0) else {
+                continue;
+            };
+            let (ox, oy) = doc.cel(layer.id, 0).map_or((0, 0), |c| (c.x, c.y));
+            if let Some(bb) = opaque_bounds(buf, ox, oy) {
+                bounds.push((layer.name.clone(), bb));
+            }
+        }
+        let comp = doc.composite_frame(0, false);
+        if let Some(bb) = opaque_bounds(&comp, 0, 0) {
+            bounds.push(("composite".to_owned(), bb));
+        }
+
+        let (rendered, preview_err) = match preview {
+            Some(opts) => match clone.render(opts) {
+                Ok(img) => (Some(img), None),
+                Err(e) => (None, Some(e)),
+            },
+            None => (None, None),
+        };
+        let clean_rendered = match clean_preview {
+            Some(opts) => clone.render(opts).ok(),
+            None => None,
+        };
+        let lint = clone
+            .read(&ReadRequest {
+                include: vec![ReadInclude::Lint],
+                pixels: None,
+            })
+            .ok()
+            .and_then(|r| r.lint);
+
+        Ok(DryRunOutcome {
+            result,
+            path,
+            preview: rendered,
+            clean_preview: clean_rendered,
+            preview_error: preview_err,
+            bounds,
+            lint,
+            reloaded_from_disk: reloaded,
+        })
+    }
+
     /// Applies an atomic batch of operations as one undo step, syncing the `.aseprite` file and
     /// optionally rendering a preview.
     pub fn apply_ops(
@@ -956,6 +1124,62 @@ impl LocalStore {
         Ok(outcome)
     }
 
+    /// Undoes up to `steps` newest steps in one call (clamped to available history).
+    pub fn undo_steps(&mut self, sprite_id: &str, steps: usize) -> Result<MultiUndoOutcome, StoreError> {
+        let mut labels = Vec::new();
+        let mut reloaded_any = false;
+        let mut last_reason = None;
+        let mut last_summary = None;
+        for _ in 0..steps.max(1) {
+            let out = self.undo(sprite_id)?;
+            reloaded_any |= out.reloaded_from_disk;
+            last_summary = Some(out.summary);
+            if out.changed {
+                labels.push(out.label.unwrap_or_default());
+            } else {
+                last_reason = out.reason;
+                break;
+            }
+        }
+        let (undo_depth, redo_depth) = self.history_depth(sprite_id);
+        Ok(MultiUndoOutcome {
+            labels,
+            reason: last_reason,
+            summary: last_summary.expect("at least one iteration"),
+            undo_depth,
+            redo_depth,
+            reloaded_from_disk: reloaded_any,
+        })
+    }
+
+    /// Redoes up to `steps` most recently undone steps in one call.
+    pub fn redo_steps(&mut self, sprite_id: &str, steps: usize) -> Result<MultiUndoOutcome, StoreError> {
+        let mut labels = Vec::new();
+        let mut reloaded_any = false;
+        let mut last_reason = None;
+        let mut last_summary = None;
+        for _ in 0..steps.max(1) {
+            let out = self.redo(sprite_id)?;
+            reloaded_any |= out.reloaded_from_disk;
+            last_summary = Some(out.summary);
+            if out.changed {
+                labels.push(out.label.unwrap_or_default());
+            } else {
+                last_reason = out.reason;
+                break;
+            }
+        }
+        let (undo_depth, redo_depth) = self.history_depth(sprite_id);
+        Ok(MultiUndoOutcome {
+            labels,
+            reason: last_reason,
+            summary: last_summary.expect("at least one iteration"),
+            undo_depth,
+            redo_depth,
+            reloaded_from_disk: reloaded_any,
+        })
+    }
+
     /// Exports files to `config.exports_dir` and returns their paths and metadata.
     pub fn export_sprite(
         &mut self,
@@ -1023,6 +1247,22 @@ impl LocalStore {
             .collect()
     }
 
+    /// Returns the cached shared `pixels_grid` legend for `sprite_id`, if any.
+    pub fn sprite_legend(&self, sprite_id: &str) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        self.legends.get(sprite_id)
+    }
+
+    /// Merges `entries` into the cached shared `pixels_grid` legend for `sprite_id`.
+    pub fn update_sprite_legend(&mut self, sprite_id: &str, entries: &serde_json::Map<String, serde_json::Value>) {
+        if entries.is_empty() {
+            return;
+        }
+        let target = self.legends.entry(sprite_id.to_owned()).or_default();
+        for (k, v) in entries {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+
     /// Deletes a sprite from the store. Removes its `.aseprite` file only if sprite-mcp created it.
     pub fn delete_sprite(&mut self, sprite_id: &str) -> Result<Option<PathBuf>, StoreError> {
         // The sprite may be one another server on the same folder created.
@@ -1033,6 +1273,7 @@ impl LocalStore {
             ))
         })?;
         self.deleted.insert(sprite_id.to_owned());
+        self.legends.remove(sprite_id);
         let snap = self.snapshot_path(sprite_id);
         let _ = fs::remove_file(snap);
         let removed_file = if entry.meta.owned_file {
@@ -1210,6 +1451,30 @@ fn history_listing(entry: &LiveSprite) -> HistoryListing {
         cursor: entry.cursor,
         can_undo: entry.cursor > 0,
         can_redo: entry.cursor < entry.history.len(),
+    }
+}
+
+fn opaque_bounds(buf: &sprite_core::canvas::CanvasBuffer, ox: i32, oy: i32) -> Option<[i32; 4]> {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for y in 0..h {
+        for x in 0..w {
+            if buf.get_pixel(x, y).a != 0 {
+                let (cx, cy) = (x + ox, y + oy);
+                if cx < min_x { min_x = cx; }
+                if cy < min_y { min_y = cy; }
+                if cx > max_x { max_x = cx; }
+                if cy > max_y { max_y = cy; }
+            }
+        }
+    }
+    if min_x <= max_x {
+        Some([min_x, min_y, max_x, max_y])
+    } else {
+        None
     }
 }
 

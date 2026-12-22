@@ -120,8 +120,32 @@ pub struct LintReport {
     /// How many such stacks of bands there are.
     #[serde(default)]
     pub banding_count: usize,
+    /// Transparent pixels completely surrounded on all four cardinal sides by opaque pixels
+    /// (at most 16 listed): often unintentional pinholes between shapes or layers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinholes: Vec<FramePixel>,
+    /// How many such interior transparent pinholes there are.
+    #[serde(default)]
+    pub pinhole_count: usize,
     /// The findings in plain words, with what to do about each. Empty when nothing was found.
     pub notes: Vec<String>,
+}
+
+/// Transparent pixels surrounded on all four cardinal sides by opaque pixels.
+fn pinholes(buf: &CanvasBuffer, mut each: impl FnMut(i32, i32)) {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    if w < 3 || h < 3 {
+        return;
+    }
+    let raw = buf.raw_rgba();
+    let solid = |x: i32, y: i32| raw[(y as usize * w as usize + x as usize) * 4 + 3] != 0;
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            if !solid(x, y) && solid(x - 1, y) && solid(x + 1, y) && solid(x, y - 1) && solid(x, y + 1) {
+                each(x, y);
+            }
+        }
+    }
 }
 
 /// Single-pixel bumps on, and notches in, straight edges of the silhouette of `buf`. A bump is an
@@ -575,6 +599,12 @@ pub(crate) fn lint(doc: &Document) -> LintReport {
                 report.edge_bumps.push(FramePixel { frame, x, y });
             }
         });
+        pinholes(&canvas, |x, y| {
+            report.pinhole_count += 1;
+            if report.pinholes.len() < 16 {
+                report.pinholes.push(FramePixel { frame, x, y });
+            }
+        });
         // A frame with no transparency (a filled background) has no silhouette, so each layer
         // that is not itself filled is checked on its own.
         if canvas.raw_rgba().chunks_exact(4).all(|px| px[3] != 0) {
@@ -664,6 +694,13 @@ pub(crate) fn lint(doc: &Document) -> LintReport {
             "{} place{} where three or more bands of color line up exactly (banding lists their top-left pixels). Shading that repeats an edge in parallel stripes looks flat; stagger where each shade starts and ends. Ignore this for stripes you meant, such as planks or flags.",
             report.banding_count,
             if report.banding_count == 1 { "" } else { "s" }
+        ));
+    }
+    if report.pinhole_count > 0 {
+        report.notes.push(format!(
+            "{} transparent pinhole{} surrounded on all four sides by opaque pixels (pinholes lists them). Fill unintentional gaps, or ignore if meant.",
+            report.pinhole_count,
+            if report.pinhole_count == 1 { "" } else { "s" }
         ));
     }
     if report.partial_alpha_pixels > 0 {
