@@ -601,12 +601,12 @@ impl Session {
         }
         let label = label.map(str::to_owned).unwrap_or_else(|| default_label(ops));
         let mut created = Vec::new();
-        let drawing = |op: &Op| matches!(op.name(), "pixels" | "pixels_grid" | "line" | "rect" | "ellipse" | "polygon" | "curve" | "fill" | "gradient" | "text");
+        let drawing = |op: &Op| matches!(op.name(), "pixels" | "pixels_grid" | "line" | "rect" | "ellipse" | "polygon" | "curve" | "ribbon" | "fill" | "gradient" | "text");
         // Covering existing art is only a likely mistake when the batch drew without asking to replace.
         let replaces = |op: &Op| match op {
             Op::Gradient { overwrite, .. } => *overwrite,
-            Op::PixelsGrid { mode, .. } => *mode == crate::ops::GridMode::Replace,
-            other => !drawing(other) && other.target().is_some() || matches!(other.name(), "flatten" | "merge_down" | "set_palette" | "set_palette_color" | "quantize_palette" | "set_color_mode" | "resize_canvas" | "scale_sprite" | "delete_frame" | "delete_layer"),
+            Op::PixelsGrid { mode, .. } => matches!(mode, crate::ops::GridMode::Replace | crate::ops::GridMode::ReplaceCel),
+            other => !drawing(other) && other.target().is_some() || matches!(other.name(), "outline" | "flatten" | "merge_down" | "set_palette" | "set_palette_color" | "quantize_palette" | "set_color_mode" | "resize_canvas" | "scale_sprite" | "delete_frame" | "delete_layer"),
         };
         let hints = crate::lint::ReportHints {
             overwrites: !ops.iter().any(replaces),

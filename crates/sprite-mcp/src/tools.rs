@@ -6,9 +6,12 @@ use crate::store::{ImportRequest, LocalExportFile, LocalStore, StoreError, MAX_I
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde_json::{json, Map, Value};
+use sprite_core::canvas::CanvasBuffer;
+use sprite_core::codecs::png_atlas::{decode_png_canvas, encode_png_compact};
+use sprite_core::color::Rgba;
 use sprite_engine::export::ExportOptions;
 use sprite_engine::lint::EditReport;
-use sprite_engine::read::ReadRequest;
+use sprite_engine::read::{ReadInclude, ReadRequest};
 use sprite_engine::render::PreviewOptions;
 use sprite_engine::schema::{engine_schema, parse_input, parse_ops};
 use sprite_engine::session::{
@@ -26,6 +29,8 @@ pub const TOOL_NAMES: &[&str] = &[
     "apply_ops",
     "render_preview",
     "read_sprite",
+    "inspect_reference",
+    "describe",
     "undo",
     "redo",
     "export",
@@ -38,14 +43,9 @@ pub const TOOL_NAMES: &[&str] = &[
 macro_rules! drawing_method {
     () => {
         concat!(
-            "This is a drawing tool, not a style: you choose the look, palette, size, and level of detail the request calls for. A typical flow is create_sprite, a few apply_ops batches with preview: true, a look at a clean preview, fixes, then export.\n",
-            "What makes sprites read well at any size: a clear silhouette that shows the subject's own proportions, pose, and the parts that stick out (use polygons and thick lines for thin or pointed parts, not only ellipses and boxes); the subject as large as its proportions allow, with a 1 px margin if it has an outline; one consistent light direction; enough contrast between neighboring parts.\n",
-            "Two ways to shade, and you can mix them:\n",
-            "- Quick: draw each part on its own layer as filled shapes in one flat base color, run the finish op once (it shades every flat part into a rounded form, light from the top left, and outlines it, on every frame), then add details on top: eyes, glints, a few texture lines. Fast and reliable for small icons and items (about 16 to 32 px) and for first drafts. Running finish twice shades the shading.\n",
-            "- By hand: build a ramp of 3 to 6 tones per material (hue-shifted: warmer, lighter highlights and cooler, more saturated shadows usually look richer than plain darker copies), shade forms yourself with shapes, lines, pixels, and pixels_grid, outline selectively (outline colors taken from the material they wrap, broken where light hits), and add material texture as deliberate pixel clusters (hair strands, fur clumps, cloth folds, chainmail, wood grain, metal glints). Work in passes: big shapes, form shading, outlines, texture, face and small details. This is how detailed characters, large sprites, and specific art styles are made.\n",
-            "Color: use as many colors as the style needs. Retro looks have real limits (an 8-bit sprite uses about 3 colors plus transparency; a hardware palette such as gameboy or pico-8 is fixed); use a preset palette with palette_lock true to stay on one. Detailed modern pixel art often uses 30 or more.\n",
-            "Check your work: request a preview with every batch, look at a clean preview, name what reads as flat, muddy, noisy, or unclear, and fix it before export.\n",
-            "Animation: draw frame 0, add_frame copy: true for each frame, change what moves per frame, compare frames with a strip preview and onion skin, then add a tag and set_frame_duration. If you use finish, run it once at the end; it covers every frame.\n",
+            "This is a drawing tool, not a style: you choose the look, palette, size, and method.\n",
+            "Available approaches (mix freely): shapes/curves/tapered `ribbon` strokes, `pixels_grid` (mode \"overlay\"|\"replace\"|\"replace_cel\", optional `center_x` to center horizontally, optional shared `legend`), `shade` (auto or explicit `ramps`), `outline` (`style`: \"solid\"|\"color\"|\"dark\"; omit `target` for all visible unlocked image layers), and `finish` (one-step shade + outline).\n",
+            "`ops_jsonc` (inline) and `ops_path` (file) accept JSONC (//, #, /* */ comments, trailing commas, unquoted object keys; `#` inside strings like hex colors is preserved), either an ops array or a full request object (width/height/palette/sprite_id/legend/ops/label/preview/export). Pass `preview: {\"both\": true, \"reference_path\": \"...\"}` for a single y-aligned [inspect | clean | reference] triptych PNG plus per-layer bounds, uneven row-width warnings, and a 1-line Lint summary.\n",
         )
     };
 }
@@ -53,7 +53,22 @@ macro_rules! drawing_method {
 pub const INSTRUCTIONS: &str = concat!(
     "Sprite Engine makes pixel art sprites and animations, saved as real .aseprite files on local disk. Sprites survive a server restart; the undo history does not.\n",
     drawing_method!(),
-    "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry."
+    "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry. All core API signatures are summarized below (no need to dump tools/list unless using an unlisted op). create_sprite/apply_ops automatically report per-layer bounds (x/cx/y/cy), uneven pixels_grid row widths, all missing legend chars in one error, and a 1-line Lint summary.\n",
+    "Tools (full schemas in tools/list):\n",
+    "- create_sprite: {width, height, name?, layers?: [name,...], color_mode?, palette?, palette_lock?, background?, ops?, ops_path?, ops_jsonc?, legend?, label?, preview?, export?} (starts with \"Layer 1\" [id 1] unless layers is given; ops_path/ops_jsonc may hold the entire request object; rolled back on error)\n",
+    "- apply_ops: {sprite_id, ops | ops_path | ops_jsonc, legend?, label?, dry_run?, preview?, export?} (dry_run: true validates, previews, and lints without saving; preview accepts reference_path [PNG/JPG/WebP] + optional reference_crop / reference_cell for sprite sheets)\n",
+    "- render_preview: {sprite_id, frames?, layout?, scale?, style? (\"inspect\"|\"clean\"), background?, rulers?, grid?, checkerboard?, frame_labels?, layers?, include_hidden?, onion?, reference_path?, reference_crop?, reference_cell?}\n",
+    "- read_sprite: {sprite_id, include?: [\"structure\"|\"palette\"|\"pixels\"|\"lint\"|\"history\"], pixels?: {target, region?, composite?}}\n",
+    "- inspect_reference: {path (PNG/JPG/WebP), crop?: {x,y,w,h}, cell?: {cols,rows,col,row}, target_size?: [w,h], sample_points?: [[x,y],...], grid_overlay?: bool} (read-only: slices sheets in-memory, returns bbox/ratios, optional target_size fit + 8-band silhouette widths, pixel-art stride, hue-grouped dark->light color ramps, optional eyedropper & ruler PNG; never imports pixels)\n",
+    "- describe: {op?, family?, query?} (schema-generated op signatures, field details, search, and built-in workflow recipes)\n",
+    "- undo / redo: {sprite_id, steps?: 1..50} | delete_sprite: {sprite_id}\n",
+    "- list_sprites: {}\n",
+    "- export: {sprite_id, format (\"png\"|\"gif\"|\"sheet\"|\"aseprite\"|\"svg\"), filename? (base name without extension), frames?, layers?, scale?, sheet?}\n",
+    "Core ops (points [x,y]; color \"#rrggbb\"|\"#rrggbbaa\"|\"transparent\"|{\"index\":n}; target {\"layer\":name|id,\"frame\"?,\"frames\"?}):\n",
+    "- layers: add_layer(name, kind?, index?, parent?), rename_layer(layer, name), delete_layer(layer), move_layer(layer, index, parent?, to_root?), set_layer(layer, blend_mode?, locked?, opacity?, visible?), duplicate_layer(layer), merge_down(layer), flatten()\n",
+    "- drawing: pixels(target, points, color, brush?, ink?, symmetry?, tiled?), pixels_grid(target, x?, y, center_x?, rows, legend?, mode?: \"overlay\"|\"replace\"|\"replace_cel\", flip_x?, brush?, ink?, symmetry?, tiled?) [legend is remembered per sprite across batches], line(target, from, to, color, ...), rect(target, from, to, color, filled?, ...), ellipse(target, from, to, color, filled?, ...), polygon(target, points, color, filled?, ...), curve(target, from, to, control, color, ...), ribbon(target, nodes: [[x,y,r],...], color, ...), fill(target, at, color, contiguous?, tolerance?, sample?), gradient(target, from, to, colors: [c1,c2], kind?, dither?, overwrite?, selection_only?), erase(target, points?|rect?, ...), clear(target)\n",
+    "- transforms & select: move(target, dx, dy, region?), copy_to(target, to, dx?, dy?), flip(target, axis), rotate(target, degrees, algorithm?), scale(target, sx, sy), select(shape, mode?), deselect()\n",
+    "- effects: outline(target?, targets?, style?: \"solid\"|\"color\"|\"dark\", color?, matrix?: \"cross\"|\"square\", place?: \"outside\"|\"inside\", skip_existing?, frames?), shade(target, light?, by?: \"parts\"|\"whole\", ramps?: [[dark,...,light],...], frames?), finish(layer?, light?, outline?), replace_color(target, from, to, tolerance?, frames?)"
 );
 
 /// Every operation, grouped for the `apply_ops` description. A test keeps this in step with the
@@ -72,8 +87,8 @@ pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
     ("tags and metadata", &["add_tag", "remove_tag", "set_user_data"], "from and to are inclusive frame indexes"),
     (
         "drawing",
-        &["pixels", "pixels_grid", "line", "rect", "ellipse", "polygon", "curve", "fill", "gradient", "text", "erase"],
-        "pixels_grid draws text rows through a legend (mode \"replace\" also erases under blank cells); filled fills rect, ellipse, and polygon; gradient fills the whole cel or the selection and refuses to cover existing pixels without overwrite: true; text draws a built-in pixel font (ASCII; \"5x7\" is 6 px per character and 9 px per line, \"3x5\" is 4 px per character and 6 px per line, capitals and digits only)",
+        &["pixels", "pixels_grid", "line", "rect", "ellipse", "polygon", "curve", "ribbon", "fill", "gradient", "text", "erase"],
+        "pixels_grid draws text rows through a legend (mode \"replace\" also erases under blank cells; \"replace_cel\" clears the cel or selection first then draws non-blank cells); filled fills rect, ellipse, and polygon; gradient fills the whole cel or the selection and refuses to cover existing pixels without overwrite: true; text draws a built-in pixel font (ASCII; \"5x7\" is 6 px per character and 9 px per line, \"3x5\" is 4 px per character and 6 px per line, capitals and digits only)",
     ),
     (
         "selection",
@@ -171,19 +186,62 @@ fn build_tool_definitions() -> Vec<Value> {
         obj.insert("properties".into(), Value::Object(import_spec_props));
     }
 
-    let create_schema = {
-        let mut s = deref_def(&defs, "CreateSpec");
-        if let Some(obj) = s.as_object_mut() {
-            obj.insert("type".into(), json!("object"));
-        }
-        s
-    };
-
-    let preview_keys: Map<String, Value> = preview_schema
+    let mut preview_keys: Map<String, Value> = preview_schema
         .get("properties")
         .and_then(Value::as_object)
         .map(|props| props.keys().map(|k| (k.clone(), json!({}))).collect())
         .unwrap_or_default();
+    preview_keys.insert("both".into(), json!({ "type": "boolean" }));
+    preview_keys.insert("reference_path".into(), json!({ "type": "string" }));
+    preview_keys.insert("reference_crop".into(), json!({ "type": "object" }));
+    preview_keys.insert("reference_cell".into(), json!({ "type": "object" }));
+    let preview_param_schema = json!({
+        "description": "true for a default inspect preview, \"both\" for inspect (grid+rulers) and clean previews, or an object of render_preview options plus optional both (bool), reference_path (local PNG/JPG/WebP shown side-by-side), and optional reference_crop / reference_cell.",
+        "anyOf": [
+            { "type": "boolean" },
+            { "type": "string", "enum": ["both"] },
+            { "type": "object", "properties": Value::Object(preview_keys.clone()), "additionalProperties": false }
+        ]
+    });
+    let create_schema = {
+        let mut s = deref_def(&defs, "CreateSpec");
+        if let Some(obj) = s.as_object_mut() {
+            obj.insert("type".into(), json!("object"));
+            obj.remove("required");
+            if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+                props.insert("layers".into(), json!({ "type": "array", "items": { "type": "string" } }));
+                props.insert("ops".into(), json!({ "type": "array", "items": { "type": "object" } }));
+                props.insert("ops_path".into(), json!({ "type": "string" }));
+                props.insert("ops_jsonc".into(), json!({ "type": "string" }));
+                props.insert("legend".into(), json!({ "type": "object", "additionalProperties": true }));
+                props.insert("label".into(), json!({ "type": "string", "maxLength": MAX_LABEL_CHARS }));
+                props.insert("preview".into(), preview_param_schema.clone());
+                props.insert("export".into(), json!({ "type": "object", "description": "Optional export options (same as export tool) run after the batch succeeds." }));
+            }
+        }
+        s
+    };
+    let render_preview_schema = {
+        let mut s = with_sprite_id(&defs, "PreviewOptions", &[]);
+        if let Some(props) = s.get_mut("properties").and_then(Value::as_object_mut) {
+            props.insert(
+                "reference_path".into(),
+                json!({
+                    "type": "string",
+                    "description": "Optional local PNG/JPG/WebP path placed side-by-side (never imported)."
+                }),
+            );
+            props.insert(
+                "reference_crop".into(),
+                json!({ "type": "object", "description": "Optional {x, y, w, h} crop on reference_path." }),
+            );
+            props.insert(
+                "reference_cell".into(),
+                json!({ "type": "object", "description": "Optional {cols, rows, col, row} 0-indexed sheet cell on reference_path." }),
+            );
+        }
+        s
+    };
     let mut paste_schema = deref_def(&defs, "PasteSpec");
     if let Some(obj) = paste_schema.as_object_mut() {
         obj.insert(
@@ -232,23 +290,34 @@ fn build_tool_definitions() -> Vec<Value> {
                 "type": "array",
                 "minItems": 1,
                 "maxItems": MAX_OPS,
-                "description": "Operations, applied in order as one undo step. See the tool description for every op name.",
+                "description": "Operations, applied in order as one undo step. Give exactly one of ops or ops_path.",
                 "items": { "type": "object" }
+            },
+            "ops_path": {
+                "type": "string",
+                "description": "JSON/JSONC file (<=10 MB): ops array or full request object."
+            },
+            "ops_jsonc": {
+                "type": "string",
+                "description": "Inline JSONC string: ops array or full request object."
+            },
+            "legend": {
+                "type": "object",
+                "description": "Optional shared character-to-color map inherited by any pixels_grid op in this batch that omits legend (per-op keys override matching shared keys).",
+                "additionalProperties": true
             },
             "label": {
                 "type": "string",
                 "maxLength": MAX_LABEL_CHARS,
                 "description": "A name for this undo step, such as \"draw sword\"."
             },
-            "preview": {
-                "description": "true for a default preview, or an object of render_preview options (frames, layout, scale, style, background, rulers, grid, checkerboard, frame_labels, layers, include_hidden, onion). Recommended on every batch.",
-                "anyOf": [
-                    { "type": "boolean" },
-                    { "type": "object", "properties": Value::Object(preview_keys), "additionalProperties": false }
-                ]
-            }
+            "dry_run": {
+                "type": "boolean",
+                "description": "If true, simulates the batch on an in-memory clone and returns diff, bounds, lint, and optional preview without modifying the sprite, disk file, or undo history."
+            },
+            "preview": preview_param_schema,
+            "export": { "type": "object", "description": "Optional export options run after the batch succeeds." }
         },
-        "required": ["sprite_id", "ops"],
         "additionalProperties": false
     });
 
@@ -259,15 +328,10 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "create_sprite",
             [
-                "Creates a new sprite, saves it as a real .aseprite file on disk, and returns its sprite_id, which every other tool takes. Start here, or with import_file to open an existing file.",
-                r#"The sprite starts with one frame (frame 0) and one image layer named "Layer 1"."#,
-                r#"Fields: width and height (required, 1 to 1024 px), name, color_mode ("rgba" default, "indexed", "grayscale"), palette (a preset or a list of hex colors), palette_lock (true snaps everything drawn to the nearest palette color, so the sprite cannot drift off its palette), background (fills frame 0 of the bottom layer, which is renamed "Background")."#,
-                "The result lists the palette colors by index. Give the palette the colors your style needs: a few base colors if you will shade with finish, full ramps per material if you will shade by hand, or a preset with palette_lock for a fixed retro palette. Colors can also be added later. 16x16 to 64x64 px suits most game sprites; detailed characters and portraits go up to 128 px or more.",
-                "Then draw with apply_ops; its description covers ways to work.",
-                r#"Palette presets: "endesga-32" (default), "pico-8", "sweetie-16", "db16", "db32", "gameboy", "grayscale-16"."#,
-                r##"Colors everywhere are "#rgb", "#rrggbb", "#rrggbbaa", "transparent", or a palette entry {"index": n}."##,
-                r#"Gotcha: in indexed mode a transparent entry is put at index 0 when the first palette color is opaque, so every palette color shifts up by one ({"index": 1} is then the first color). Check transparent_index in the summary before using index colors, or use hex colors. An indexed sprite holds palette entries only: any other color becomes the nearest entry, and a partly transparent pixel becomes opaque or clear."#,
-                r##"Example: {"width": 32, "height": 32, "color_mode": "rgba", "palette": "pico-8", "palette_lock": true, "background": "#1d2b53", "name": "hero"}"##,
+                "Creates a new sprite (.aseprite on disk) and returns its sprite_id. Starts with frame 0 and \"Layer 1\".",
+                r#"Fields: width, height (1..1024), name?, color_mode? ("rgba"|"indexed"|"grayscale"), palette? (preset or [hex...]), palette_lock?, background?, ops?, ops_path?, legend?, label?, preview?, export?."#,
+                "Optional ops/ops_path runs atomically right after creation (rolled back on error). Presets: \"endesga-32\" (default), \"pico-8\", \"sweetie-16\", \"db16\", \"db32\", \"gameboy\", \"grayscale-16\". Indexed mode inserts transparent at index 0 if the first color is opaque.",
+                "Shade with finish, explicit shade ramps, or directly with drawing ops. Then edit with apply_ops.",
             ]
             .join("\n"),
             create_schema,
@@ -277,14 +341,9 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "import_file",
             [
-                r#"Brings in a file: .aseprite or .ase, PNG, GIF, or a PNG sprite sheet cut into equal frames. Without sprite_id it creates a new sprite; opening an existing .aseprite file by local path edits that file in place. With sprite_id it adds the file to that sprite as a new top layer (one undo step), flattened, placed by as_layer {"name", "frame", "x", "y"}. Returns the sprite_id, the file path, a summary, and warnings for data that could not be kept. Pass preview (true, or render_preview options) to also get a PNG of the result."#.to_owned(),
-                format!("Give exactly one source: path (a local file path, up to 25 MB), data_base64 (the file in base64, at most {} KB decoded), or from_sprite_id to copy another sprite into sprite_id as a layer (for reusing a character, prop, or tile across sprites).", MAX_INLINE_BYTES / 1024),
-                r#"spec.filename names the sprite (folders and extension are dropped). spec.format: "auto" (default, detected from the bytes), "aseprite", "png", "gif", or {"sheet": {"frame_width", "frame_height", "padding", "spacing", "columns", "rows", "max_frames"}}."#.to_owned(),
-                "A sheet is read left to right, then top to bottom. padding is the border around the whole sheet and spacing the gap between frames, both in pixels.".to_owned(),
-                "Gotcha: a PNG imports as a single frame. To split a strip or grid into frames, use the sheet format.".to_owned(),
-                "A source with several frames lands on as_layer.frame and the frames after it; frames that do not fit are left out and reported, so add frames first. Pixels outside the canvas are cut off.".to_owned(),
-                r#"Palette files: spec.format "palette_gpl", "palette_pal", or "palette_hex" together with sprite_id replaces that sprite's palette as one undo step and adds no layer."#.to_owned(),
-                r#"Example: {"path": "./assets/coin.png", "spec": {"format": {"sheet": {"frame_width": 8, "frame_height": 8, "padding": 2, "spacing": 1}}}}"#.to_owned(),
+                "Imports .aseprite/.ase, PNG, GIF, or PNG sprite sheet. Without sprite_id creates a new sprite (local .aseprite edits in place); with sprite_id adds as a top layer via as_layer {\"name\",\"frame\",\"x\",\"y\"} (or replaces palette for palette_gpl/palette_pal/palette_hex).".to_owned(),
+                format!("Source (exactly one): path (<=25 MB), data_base64 (<={} KB), or from_sprite_id.", MAX_INLINE_BYTES / 1024),
+                r#"spec.format: "auto"|"aseprite"|"png"|"gif"|{"sheet":{"frame_width","frame_height","padding","spacing","columns","rows","max_frames"}}|"palette_gpl"|"palette_pal"|"palette_hex". Pass preview? to render."#.to_owned(),
             ]
             .join("\n"),
             import_schema,
@@ -313,29 +372,19 @@ fn build_tool_definitions() -> Vec<Value> {
         (
             "render_preview",
             [
-                "Renders the sprite to a PNG you can look at: one frame, a strip, or a grid of frames, scaled up with nearest neighbor. Previews are how you check your work: after edits, to compare animation frames side by side, or to look at one layer. They are not stored on disk.",
-                r#"Two styles. "inspect" (default) is for editing: a pixel grid, a checkerboard behind transparency, and rulers along the top and left whose ticks give the sprite x and y of the pixel under them, so you can read coordinates off the image. "clean" is for judging the art as a viewer sees it: no grid or rulers, a flat background, each frame sized to about 256 px. Look at a clean preview before calling a sprite finished."#,
-                r#"Fields: frames (an index, a list, {"from", "to"}, {"tag": "walk"}, or "all"; default frame 0), layout ("single", "strip", "grid"; default single for one frame, grid for several), scale (1 to 16; default fits the image within 512 px), style, background (a hex color behind transparent pixels in place of the checkerboard), rulers (default on in "inspect"), grid (default on at scale 4 and up in "inspect"), checkerboard, frame_labels, layers (render only these), include_hidden, onion ({"prev": n, "next": n} faint neighboring frames)."#,
-                "Returns the image, then a line with the frames shown, the image size, and a one-line sprite summary.",
-                "Gotcha: rulers add a dark margin, and frame_labels (default true in strip and grid) add a band with each frame index above every frame and 1 px separators, so the image is larger than frames x width x scale. Set both to false for exact sizes.",
-                r#"Example: {"sprite_id": "spr_...", "frames": {"tag": "bounce"}, "layout": "strip", "scale": 8, "style": "inspect", "rulers": true, "grid": true, "onion": {"prev": 1, "next": 0}, "frame_labels": true}"#,
+                r#"Renders a nearest-neighbor PNG preview. Styles: "inspect" (default: grid, rulers, checkerboard) and "clean" (no grid/rulers, flat background)."#,
+                r#"Fields: frames?, layout? ("single"|"strip"|"grid"), scale? (1..16), style?, background?, rulers?, grid?, checkerboard?, frame_labels?, layers?, include_hidden?, onion? ({"prev","next"}), reference_path? (local PNG placed side-by-side; never imported)."#,
             ]
             .join("\n"),
-            with_sprite_id(&defs, "PreviewOptions", &[]),
+            render_preview_schema,
             true,
             false,
         ),
         (
             "read_sprite",
             [
-                "Reads a sprite as data: its structure (size, color mode, frames, layers with ids and visible and locked flags, tags, selection), its palette, the pixels of one region, or its undo history.",
-                "Use it to find layer ids and names before editing, to check the palette and transparent_index, or to get exact pixels. To judge how the sprite looks, render_preview is better.",
-                r#"Fields: include (any of "structure", "palette", "pixels", "lint", "history"; default ["structure"]); pixels: {"target": {"layer", "frame"}, "region": {"x", "y", "w", "h"}, "composite"} where composite true reads the flattened frame instead of one layer."#,
-                r#""history" returns the undo steps: {"labels" (oldest first, at most 100), "cursor" (how many are applied; labels[cursor - 1] is what undo would undo), "can_undo", "can_redo"}."#,
-                r#""lint" checks the sprite as it renders and returns counts, examples, and advice: colors outside the palette, pairs of colors too close to tell apart, isolated single pixels, single-pixel bumps and notches on straight edges (jaggies), bands of color that line up exactly (banding), and partly transparent pixels. Run it before exporting."#,
-                "Regions are at most 64x64 px and default to the whole sprite when it is at most 64x64.",
-                r#"Pixels come back as text rows plus a legend mapping each character to a color, with "." for transparent: the form pixels_grid accepts, so you can edit rows and draw them back with mode "replace" (in the default mode "." does not erase)."#,
-                r#"Example: {"sprite_id": "spr_...", "include": ["structure", "palette", "pixels"], "pixels": {"target": {"layer": "Layer 1", "frame": 0}, "region": {"x": 4, "y": 4, "w": 6, "h": 5}, "composite": false}}"#,
+                r#"Reads sprite data. include: any of "structure", "palette", "pixels", "lint", "history" (default ["structure"])."#,
+                r#"pixels: {"target": {"layer","frame"}, "region"?: {"x","y","w","h"}, "composite"?} (max 64x64; returns pixels_grid rows+legend)."#,
             ]
             .join("\n"),
             with_sprite_id(&defs, "ReadRequest", &[]),
@@ -343,41 +392,74 @@ fn build_tool_definitions() -> Vec<Value> {
             false,
         ),
         (
+            "inspect_reference",
+            "Read-only image info for a local PNG/JPG/WebP (with optional crop {x,y,w,h} or sheet cell {cols,rows,col,row} and optional target_size [w,h] proportion + 8-band silhouette profile): returns dimensions, foreground bbox/ratios, estimated pixel-art grid stride, hue-grouped dark->light color ramps, optional 3x3-median eyedropper (sample_points), and optional ruler-overlaid PNG (grid_overlay). Never imports pixels.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "crop": { "type": "object" },
+                    "cell": { "type": "object" },
+                    "target_size": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" } },
+                    "sample_points": { "type": "array", "maxItems": 128, "items": { "type": "array" } },
+                    "grid_overlay": { "type": "boolean" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            true,
+            false,
+        ),
+        (
+            "describe",
+            "Schema-generated self-discovery for sprite-engine: look up an exact op signature and fields (op), list an op family (family), search ops/fields/recipes (query), or omit all fields to list families and built-in workflow recipes.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string" },
+                    "family": { "type": "string" },
+                    "query": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            true,
+            false,
+        ),
+        (
             "undo",
-            [
-                "Undoes the newest step on a sprite and updates its .aseprite file: one apply_ops batch (or one import into the sprite) per call, so a batch comes back as a whole.",
-                "Use it to back out a batch that looked wrong in its preview instead of drawing over it, then send a corrected batch.",
-                "Returns the label of the step undone, the sprite summary, and the palette as it is now. With nothing left to undo it says so; that is not an error.",
-                "Redo with redo. Applying a new batch after undoing discards the steps that could have been redone. The undo history lives in the running server: it holds the last 100 steps and starts empty when the server restarts (the sprites themselves are kept).",
-                r#"Example: {"sprite_id": "spr_..."}"#,
-            ]
-            .join("\n"),
-            only_sprite_id.clone(),
+            "Undoes the newest step(s) (default steps=1, max 50) and updates the .aseprite file. Returns undone labels, undo/redo depth, summary, and palette.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sprite_id": sprite_id_prop.clone(),
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "required": ["sprite_id"],
+                "additionalProperties": false
+            }),
             false,
             false,
         ),
         (
             "redo",
-            [
-                "Redoes the step most recently undone with undo, restoring that whole batch, and updates the .aseprite file.",
-                "Returns the label of the step redone, the sprite summary, and the palette as it is now. With nothing to redo it says so; that is not an error.",
-                "Redo only works until the next apply_ops: a new batch discards the undone steps.",
-                r#"Example: {"sprite_id": "spr_..."}"#,
-            ]
-            .join("\n"),
-            only_sprite_id.clone(),
+            "Redoes the most recently undone step(s) (default steps=1, max 50) and updates the .aseprite file. Returns redone labels, undo/redo depth, summary, and palette.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sprite_id": sprite_id_prop,
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "required": ["sprite_id"],
+                "additionalProperties": false
+            }),
             false,
             false,
         ),
         (
             "export",
             [
-                "Exports a sprite to local files in the exports folder and returns their absolute file paths, as text and as resource links.",
-                r#"Formats: "aseprite" (the whole sprite; opens in Aseprite and imports back here), "png" (one PNG per frame), "gif" (one animation), "sheet" (a sprite sheet PNG plus JSON data identical to Aseprite --sheet --data), "svg" (one per frame)."#,
-                r#"Fields: format (required), filename (base name without extension; default the sprite name), frames (an index, a list, {"from", "to"}, {"tag": "walk"}, or "all"), layers (render only these), scale (1 to 16), and sheet for the "sheet" format."#,
-                r#"sheet fields: layout ("horizontal" default, "vertical", {"rows": {"columns": n}}, {"columns": {"rows": n}}, "packed"), json ("hash" default, or "array"), border_padding, shape_padding, inner_padding, trim, extrude, split_layers, split_tags, filename_format."#,
-                r#"Gotcha: "aseprite" always holds every frame and layer at scale 1, so leave frames, layers, and scale out for it. The sprite's own .aseprite file is already kept up to date on every edit; its path is in each result."#,
-                r#"Example: {"sprite_id": "spr_...", "format": "sheet", "frames": {"tag": "blink"}, "scale": 2, "sheet": {"layout": {"rows": {"columns": 2}}, "trim": true, "border_padding": 1, "shape_padding": 1, "json": "array", "filename_format": "{tag}_{frame}"}}"#,
+                r#"Exports to the exports folder and returns absolute paths. format: "aseprite"|"png"|"gif"|"sheet"|"svg"."#,
+                r#"Fields: format, filename?, frames?, layers?, scale? (1..16), sheet? ({layout, json, border_padding, shape_padding, inner_padding, trim, extrude, split_layers, split_tags, filename_format})."#,
             ]
             .join("\n"),
             with_sprite_id(&defs, "ExportOptions", &["format"]),
@@ -386,14 +468,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         (
             "list_sprites",
-            "Lists tracked local sprites, most recently used first: sprite_id, name, path, width, height, frames, layers, created_at, and last_used_at.\nUse it to find a sprite_id from an earlier session, or to pick sprites to delete.\nExample: {}".into(),
+            "Lists tracked local sprites (most recently used first): sprite_id, name, path, dimensions, frames, layers, timestamps.".into(),
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             true,
             false,
         ),
         (
             "delete_sprite",
-            "Removes a sprite and its undo history. This cannot be undone. Also deletes its .aseprite file if sprite-engine created it (never deletes files imported from an existing local .aseprite path). Exported files stay.\nExample: {\"sprite_id\": \"spr_...\"}".into(),
+            "Permanently removes a sprite, its undo history, and its owned .aseprite file (never deletes imported external .aseprite files).".into(),
             only_sprite_id,
             false,
             true,
@@ -402,7 +484,8 @@ fn build_tool_definitions() -> Vec<Value> {
 
     specs
         .into_iter()
-        .map(|(name, description, input_schema, read_only, destructive)| {
+        .map(|(name, description, mut input_schema, read_only, destructive)| {
+            strip_deep_descriptions(&mut input_schema, 0);
             json!({
                 "name": name,
                 "description": description,
@@ -435,61 +518,15 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
         .ok_or_else(|| StoreError::invalid_input("Tool arguments must be a JSON object."))?;
 
     match name {
-        "create_sprite" => {
-            let spec: CreateSpec = parse_input(&Value::Object(obj.clone()).to_string())?;
-            let created = store.create_sprite(&spec)?;
-            Ok(text_result(&[
-                format!("Created sprite {}.", created.sprite_id),
-                format!("File: {}", created.path.display()),
-                format!("Sprite: {}", summary_line(&created.summary)),
-                palette_line(&created.summary),
-                "Next: draw with apply_ops (preview: true), quick with flat shapes and finish, or shaded by hand in passes.".into(),
-            ]))
-        }
+        "create_sprite" => handle_create_sprite(store, obj),
         "import_file" => handle_import(store, obj),
         "apply_ops" => handle_apply_ops(store, obj),
         "render_preview" => handle_render_preview(store, obj),
         "read_sprite" => handle_read_sprite(store, obj),
-        "undo" => {
-            check_only_sprite_id(obj)?;
-            let id = sprite_id_of(obj)?;
-            let out = store.undo(&id)?;
-            let head = if out.changed {
-                format!("Undid \"{}\".", out.label.unwrap_or_default())
-            } else {
-                "Nothing to undo.".into()
-            };
-            let mut lines = Vec::new();
-            if out.reloaded_from_disk {
-                lines.push("Note: reloaded external edits from the .aseprite file on disk as a new undo step.".into());
-            }
-            lines.push(head);
-            lines.push(format!("Sprite: {}", summary_line(&out.summary)));
-            if out.changed {
-                lines.push(palette_line(&out.summary));
-            }
-            Ok(text_result(&lines))
-        }
-        "redo" => {
-            check_only_sprite_id(obj)?;
-            let id = sprite_id_of(obj)?;
-            let out = store.redo(&id)?;
-            let head = if out.changed {
-                format!("Redid \"{}\".", out.label.unwrap_or_default())
-            } else {
-                "Nothing to redo.".into()
-            };
-            let mut lines = Vec::new();
-            if out.reloaded_from_disk {
-                lines.push("Note: reloaded external edits from the .aseprite file on disk.".into());
-            }
-            lines.push(head);
-            lines.push(format!("Sprite: {}", summary_line(&out.summary)));
-            if out.changed {
-                lines.push(palette_line(&out.summary));
-            }
-            Ok(text_result(&lines))
-        }
+        "inspect_reference" => handle_inspect_reference(obj),
+        "describe" => handle_describe(obj),
+        "undo" => handle_undo_redo(store, obj, true),
+        "redo" => handle_undo_redo(store, obj, false),
         "export" => handle_export(store, obj),
         "list_sprites" => {
             if !obj.is_empty() {
@@ -631,31 +668,891 @@ fn preview_options_of(obj: &Map<String, Value>) -> Result<Option<PreviewOptions>
 
 const RELOAD_NOTE: &str = "Note: the .aseprite file was changed on disk (by Aseprite or another server), so it was reloaded as a new undo step. Layer ids may have changed: go by the summary, or use layer names.";
 
-fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
-    for k in obj.keys() {
-        if !matches!(k.as_str(), "sprite_id" | "ops" | "label" | "preview") {
+/// Maximum size of an `ops_path` JSON file (10 MiB).
+const MAX_OPS_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Strips `//`, `#`, and `/* ... */` comments plus trailing commas outside JSON string literals.
+fn strip_jsonc(input: &str) -> String {
+    let mut no_comments = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escape = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            no_comments.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '#' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                if chars[i] == '\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        no_comments.push(ch);
+        i += 1;
+    }
+
+    // Second pass: drop trailing commas immediately before `]` or `}` outside strings.
+    let chars2: Vec<char> = no_comments.chars().collect();
+    let mut out = String::with_capacity(chars2.len());
+    i = 0;
+    in_string = false;
+    escape = false;
+    while i < chars2.len() {
+        let ch = chars2[i];
+        if in_string {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < chars2.len() && chars2[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars2.len() && matches!(chars2[j], ']' | '}') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    // Third pass: wrap bare JS/JSON5 object keys (`{ key: ...`, `, key: ...`) in double quotes.
+    let chars3: Vec<char> = out.chars().collect();
+    let mut quoted = String::with_capacity(chars3.len() + 32);
+    let mut last_sig: Option<char> = None;
+    i = 0;
+    in_string = false;
+    escape = false;
+    while i < chars3.len() {
+        let ch = chars3[i];
+        if in_string {
+            quoted.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+                last_sig = Some('"');
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            quoted.push(ch);
+            i += 1;
+            continue;
+        }
+        let is_ident_start = ch.is_ascii_alphabetic() || ch == '_' || ch == '$';
+        if is_ident_start && matches!(last_sig, Some('{') | Some(',')) {
+            let start = i;
+            let mut j = i + 1;
+            while j < chars3.len()
+                && (chars3[j].is_ascii_alphanumeric() || matches!(chars3[j], '_' | '$' | '-'))
+            {
+                j += 1;
+            }
+            let mut k = j;
+            while k < chars3.len() && chars3[k].is_whitespace() {
+                k += 1;
+            }
+            if k < chars3.len() && chars3[k] == ':' {
+                quoted.push('"');
+                for &c in &chars3[start..j] {
+                    quoted.push(c);
+                }
+                quoted.push('"');
+                last_sig = Some('"');
+                i = j;
+                continue;
+            }
+        }
+        quoted.push(ch);
+        if !ch.is_whitespace() {
+            last_sig = Some(ch);
+        }
+        i += 1;
+    }
+    quoted
+}
+
+/// Pixel crop rectangle applied to a reference image.
+#[derive(Clone, Copy)]
+struct RefCrop {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// 0-indexed grid cell crop applied to a multi-character reference sprite sheet.
+#[derive(Clone, Copy)]
+struct RefCell {
+    cols: u32,
+    rows: u32,
+    col: u32,
+    row: u32,
+}
+
+fn parse_ref_crop(v: Option<&Value>, field: &str) -> Result<Option<RefCrop>, StoreError> {
+    let Some(val) = v else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| StoreError::invalid_input(format!("\"{field}\" must be an object {{x, y, w, h}}.")))?;
+    let get_i32 = |k: &str| -> Result<i32, StoreError> {
+        obj.get(k)
+            .and_then(Value::as_i64)
+            .map(|n| n as i32)
+            .ok_or_else(|| StoreError::invalid_input(format!("\"{field}.{k}\" must be an integer.")))
+    };
+    let (x, y, w, h) = (get_i32("x")?, get_i32("y")?, get_i32("w")?, get_i32("h")?);
+    if w <= 0 || h <= 0 {
+        return Err(StoreError::invalid_input(format!("\"{field}\" w and h must be > 0.")));
+    }
+    Ok(Some(RefCrop { x, y, w, h }))
+}
+
+fn parse_ref_cell(v: Option<&Value>, field: &str) -> Result<Option<RefCell>, StoreError> {
+    let Some(val) = v else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| StoreError::invalid_input(format!("\"{field}\" must be an object {{cols, rows, col, row}}.")))?;
+    let get_u32 = |k: &str| -> Result<u32, StoreError> {
+        obj.get(k)
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .ok_or_else(|| StoreError::invalid_input(format!("\"{field}.{k}\" must be a non-negative integer.")))
+    };
+    let (cols, rows, col, row) = (get_u32("cols")?, get_u32("rows")?, get_u32("col")?, get_u32("row")?);
+    if cols == 0 || rows == 0 {
+        return Err(StoreError::invalid_input(format!("\"{field}\" cols and rows must be >= 1.")));
+    }
+    if col >= cols || row >= rows {
+        return Err(StoreError::invalid_input(format!(
+            "\"{field}\" col ({col}) must be < cols ({cols}) and row ({row}) must be < rows ({rows})."
+        )));
+    }
+    Ok(Some(RefCell { cols, rows, col, row }))
+}
+
+/// Decodes a local PNG, JPEG, or WebP reference image into a `CanvasBuffer`, applying optional
+/// pixel `crop` or grid `cell` slicing in memory. Never imports pixels into any sprite.
+fn load_reference_canvas(
+    path: &str,
+    crop: Option<RefCrop>,
+    cell: Option<RefCell>,
+) -> Result<CanvasBuffer, StoreError> {
+    if crop.is_some() && cell.is_some() {
+        return Err(StoreError::invalid_input(
+            "Give at most one of crop/reference_crop or cell/reference_cell.",
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| StoreError::invalid_input(format!("Cannot read reference \"{path}\": {e}")))?;
+    let full = match decode_png_canvas(&bytes) {
+        Ok(buf) => buf,
+        Err(_) => {
+            let dyn_img = image::load_from_memory(&bytes).map_err(|e| {
+                StoreError::invalid_input(format!(
+                    "Reference \"{path}\" must be a valid PNG, JPEG, or WebP image: {e}"
+                ))
+            })?;
+            let rgba = dyn_img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut buf = CanvasBuffer::new(w, h)
+                .map_err(|e| StoreError::internal(format!("Could not allocate reference buffer: {e}")))?;
+            for (y, row) in rgba.rows().enumerate() {
+                for (x, p) in row.enumerate() {
+                    buf.set_pixel(x as i32, y as i32, Rgba::new(p[0], p[1], p[2], p[3]));
+                }
+            }
+            buf
+        }
+    };
+    let (fw, fh) = (full.width() as i32, full.height() as i32);
+    let rect = if let Some(c) = crop {
+        let x0 = c.x.clamp(0, fw.saturating_sub(1));
+        let y0 = c.y.clamp(0, fh.saturating_sub(1));
+        let x1 = (c.x + c.w).clamp(x0 + 1, fw);
+        let y1 = (c.y + c.h).clamp(y0 + 1, fh);
+        Some((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+    } else if let Some(c) = cell {
+        let x0 = ((c.col as i64 * fw as i64) / c.cols as i64) as i32;
+        let x1 = (((c.col + 1) as i64 * fw as i64) / c.cols as i64) as i32;
+        let y0 = ((c.row as i64 * fh as i64) / c.rows as i64) as i32;
+        let y1 = (((c.row + 1) as i64 * fh as i64) / c.rows as i64) as i32;
+        Some((x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32))
+    } else {
+        None
+    };
+    let Some((x0, y0, cw, ch)) = rect else {
+        return Ok(full);
+    };
+    let mut sub = CanvasBuffer::new(cw, ch)
+        .map_err(|e| StoreError::internal(format!("Could not allocate cropped reference buffer: {e}")))?;
+    for y in 0..ch as i32 {
+        for x in 0..cw as i32 {
+            sub.set_pixel(x, y, full.get_pixel(x0 + x, y0 + y));
+        }
+    }
+    Ok(sub)
+}
+
+/// Parsed preview configuration for `apply_ops` and `create_sprite` batches.
+struct BatchPreviewSpec {
+    primary: PreviewOptions,
+    both: bool,
+    reference_path: Option<String>,
+    reference_crop: Option<RefCrop>,
+    reference_cell: Option<RefCell>,
+}
+
+fn batch_preview_of(obj: &Map<String, Value>) -> Result<Option<BatchPreviewSpec>, StoreError> {
+    match obj.get("preview") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => Ok(None),
+        Some(Value::Bool(true)) => Ok(Some(BatchPreviewSpec {
+            primary: PreviewOptions::default(),
+            both: false,
+            reference_path: None,
+            reference_crop: None,
+            reference_cell: None,
+        })),
+        Some(Value::String(s)) if s == "both" => Ok(Some(BatchPreviewSpec {
+            primary: PreviewOptions {
+                style: sprite_engine::render::PreviewStyle::Inspect,
+                ..PreviewOptions::default()
+            },
+            both: true,
+            reference_path: None,
+            reference_crop: None,
+            reference_cell: None,
+        })),
+        Some(Value::Object(m)) => {
+            let mut copy = m.clone();
+            let mut both = match copy.remove("both") {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+                Some(Value::Bool(true)) => true,
+                Some(_) => {
+                    return Err(StoreError::invalid_input("\"preview.both\" must be a boolean."))
+                }
+            };
+            let reference_path = match copy.remove("reference_path") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s),
+                Some(_) => {
+                    return Err(StoreError::invalid_input(
+                        "\"preview.reference_path\" must be a string path to a local PNG/JPG/WebP image.",
+                    ))
+                }
+            };
+            let reference_crop = parse_ref_crop(copy.remove("reference_crop").as_ref(), "preview.reference_crop")?;
+            let reference_cell = parse_ref_cell(copy.remove("reference_cell").as_ref(), "preview.reference_cell")?;
+            if copy.get("style").and_then(Value::as_str) == Some("both") {
+                both = true;
+                copy.insert("style".into(), Value::String("inspect".into()));
+            }
+            let primary: PreviewOptions = if copy.is_empty() {
+                PreviewOptions::default()
+            } else {
+                parse_input(&Value::Object(copy).to_string())?
+            };
+            Ok(Some(BatchPreviewSpec {
+                primary,
+                both,
+                reference_path,
+                reference_crop,
+                reference_cell,
+            }))
+        }
+        Some(_) => Err(StoreError::invalid_input(
+            "\"preview\" must be true, \"both\", or an object of render_preview options (plus optional both, reference_path, reference_crop, reference_cell).",
+        )),
+    }
+}
+
+fn expand_ops_envelope(obj: &Map<String, Value>) -> Result<Map<String, Value>, StoreError> {
+    let source_count = usize::from(obj.contains_key("ops"))
+        + usize::from(obj.contains_key("ops_path"))
+        + usize::from(obj.contains_key("ops_jsonc"));
+    if source_count > 1 {
+        return Err(StoreError::invalid_input(
+            "Give exactly one of \"ops\", \"ops_path\", or \"ops_jsonc\".",
+        ));
+    }
+    let (text, source_label) = if let Some(path_val) = obj.get("ops_path") {
+        let path_str = path_val
+            .as_str()
+            .ok_or_else(|| StoreError::invalid_input("\"ops_path\" must be a string path."))?;
+        let meta = std::fs::metadata(path_str)
+            .map_err(|e| StoreError::invalid_input(format!("Cannot read ops_path \"{path_str}\": {e}")))?;
+        if meta.len() > MAX_OPS_FILE_BYTES {
+            return Err(StoreError::limit_exceeded(
+                format!("ops_path exceeds {MAX_OPS_FILE_BYTES} bytes."),
+                json!({ "limit": MAX_OPS_FILE_BYTES, "size": meta.len() }),
+            ));
+        }
+        let text = std::fs::read_to_string(path_str)
+            .map_err(|e| StoreError::invalid_input(format!("Cannot read ops_path \"{path_str}\": {e}")))?;
+        (text, format!("ops_path \"{path_str}\""))
+    } else if let Some(jsonc_val) = obj.get("ops_jsonc") {
+        let text = jsonc_val
+            .as_str()
+            .ok_or_else(|| StoreError::invalid_input("\"ops_jsonc\" must be a string."))?;
+        if text.len() as u64 > MAX_OPS_FILE_BYTES {
+            return Err(StoreError::limit_exceeded(
+                format!("ops_jsonc exceeds {MAX_OPS_FILE_BYTES} bytes."),
+                json!({ "limit": MAX_OPS_FILE_BYTES, "size": text.len() }),
+            ));
+        }
+        (text.to_owned(), "ops_jsonc".to_owned())
+    } else {
+        return Ok(obj.clone());
+    };
+
+    let cleaned = strip_jsonc(&text);
+    let parsed: Value = serde_json::from_str(&cleaned)
+        .map_err(|e| StoreError::invalid_input(format!("Invalid JSON/JSONC in {source_label}: {e}")))?;
+    let mut merged = match parsed {
+        Value::Array(_) => {
+            let mut m = Map::new();
+            m.insert("ops".into(), parsed);
+            m
+        }
+        Value::Object(m) => {
+            if !m.contains_key("ops") {
+                return Err(StoreError::invalid_input(format!(
+                    "{source_label} JSON object must contain an \"ops\" array."
+                )));
+            }
+            if m.contains_key("ops_path") || m.contains_key("ops_jsonc") {
+                return Err(StoreError::invalid_input(format!(
+                    "{source_label} cannot nest \"ops_path\" or \"ops_jsonc\"."
+                )));
+            }
+            if let Some(leg) = m.get("legend") {
+                if !leg.is_null() && !leg.is_object() {
+                    return Err(StoreError::invalid_input(format!(
+                        "{source_label} \"legend\" must be an object mapping single characters to colors."
+                    )));
+                }
+            }
+            m
+        }
+        _ => {
             return Err(StoreError::invalid_input(format!(
-                "Unknown field \"{k}\" in apply_ops. The fields are sprite_id, ops, label, preview."
+                "{source_label} must contain a JSON/JSONC array of ops or a request object with \"ops\"."
+            )))
+        }
+    };
+
+    for (k, v) in obj {
+        if k == "ops_path" || k == "ops_jsonc" {
+            continue;
+        }
+        if k == "legend" {
+            match (merged.get_mut("legend"), v) {
+                (_, Value::Null) => {}
+                (Some(Value::Object(base)), Value::Object(over)) => {
+                    for (lk, lv) in over {
+                        base.insert(lk.clone(), lv.clone());
+                    }
+                }
+                _ => {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        } else {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    Ok(merged)
+}
+
+/// Unwraps accidentally double-quoted single-char legend keys (e.g. `"\"0\""` -> `"0"`, `"\".\""` -> `"."`).
+fn normalize_legend_map(map: &Map<String, Value>) -> Map<String, Value> {
+    let mut out = Map::with_capacity(map.len());
+    for (k, v) in map {
+        let key = if k.len() >= 3 && k.starts_with('"') && k.ends_with('"') {
+            let inner = &k[1..k.len() - 1];
+            if inner.chars().count() == 1 {
+                inner.to_owned()
+            } else {
+                k.clone()
+            }
+        } else {
+            k.clone()
+        };
+        out.insert(key, v.clone());
+    }
+    out
+}
+
+fn load_ops_and_legend(
+    obj: &Map<String, Value>,
+    cached_legend: Option<&Map<String, Value>>,
+) -> Result<(Value, Option<Map<String, Value>>), StoreError> {
+    let expanded = expand_ops_envelope(obj)?;
+    let mut ops_val = expanded
+        .get("ops")
+        .cloned()
+        .ok_or_else(|| StoreError::invalid_input("One of \"ops\", \"ops_path\", or \"ops_jsonc\" is required."))?;
+
+    let mut batch_legend: Option<Map<String, Value>> = None;
+    if let Some(leg_val) = expanded.get("legend") {
+        match leg_val {
+            Value::Null => {}
+            Value::Object(lm) => {
+                batch_legend = Some(normalize_legend_map(lm));
+            }
+            _ => {
+                return Err(StoreError::invalid_input(
+                    "\"legend\" must be an object mapping single characters to colors.",
+                ))
+            }
+        }
+    }
+
+    let mut merged_shared: Option<Map<String, Value>> = cached_legend.cloned();
+    if let Some(bl) = &batch_legend {
+        let target = merged_shared.get_or_insert_with(Map::new);
+        for (k, v) in bl {
+            target.insert(k.clone(), v.clone());
+        }
+    }
+
+    if let Value::Array(items) = &mut ops_val {
+        for item in items.iter_mut() {
+            if let Value::Object(op_obj) = item {
+                if op_obj.get("op").and_then(Value::as_str) == Some("pixels_grid") {
+                    if let Some(Value::Object(existing)) = op_obj.get("legend").cloned() {
+                        let mut norm = normalize_legend_map(&existing);
+                        if let Some(shared) = &merged_shared {
+                            for (k, v) in shared {
+                                norm.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                        op_obj.insert("legend".into(), Value::Object(norm));
+                    } else if matches!(op_obj.get("legend"), None | Some(Value::Null)) {
+                        if let Some(shared) = &merged_shared {
+                            op_obj.insert("legend".into(), Value::Object(shared.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok((ops_val, batch_legend))
+}
+
+fn with_side_by_side_ref(
+    png_bytes: &[u8],
+    ref_path: &str,
+    crop: Option<RefCrop>,
+    cell: Option<RefCell>,
+    scale: u8,
+) -> Result<(Vec<u8>, String), StoreError> {
+    let ref_buf = load_reference_canvas(ref_path, crop, cell)?;
+    let prev_buf = decode_png_canvas(png_bytes)
+        .map_err(|e| StoreError::internal(format!("Failed to decode rendered preview PNG: {e}")))?;
+    let combined = compose_side_by_side(&prev_buf, &ref_buf)?;
+    let desc = format!(
+        "Preview (left) side-by-side with reference (right): {}x{} PNG (preview scale {scale}).",
+        combined.width(),
+        combined.height()
+    );
+    let encoded = encode_png_compact(&combined)
+        .map_err(|e| StoreError::internal(format!("Failed to encode side-by-side PNG: {e}")))?;
+    Ok((encoded, desc))
+}
+
+fn handle_create_sprite(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
+    let merged = expand_ops_envelope(obj)?;
+    let mut create_obj = Map::new();
+    let mut batch_obj = Map::new();
+    let mut initial_layers: Option<Vec<String>> = None;
+    for (k, v) in &merged {
+        if k == "layers" {
+            let arr = v.as_array().ok_or_else(|| {
+                StoreError::invalid_input("\"layers\" must be a non-empty array of layer names.")
+            })?;
+            if arr.is_empty() || arr.len() > 64 {
+                return Err(StoreError::invalid_input(
+                    "\"layers\" must contain between 1 and 64 layer names.",
+                ));
+            }
+            let mut names = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    StoreError::invalid_input("each entry in \"layers\" must be a string layer name.")
+                })?;
+                names.push(s.to_owned());
+            }
+            initial_layers = Some(names);
+        } else if matches!(k.as_str(), "ops" | "ops_path" | "ops_jsonc" | "legend" | "label" | "preview" | "export") {
+            batch_obj.insert(k.clone(), v.clone());
+        } else {
+            create_obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(names) = initial_layers {
+        let mut setup_ops = Vec::with_capacity(names.len());
+        setup_ops.push(json!({ "op": "rename_layer", "layer": "Layer 1", "name": names[0] }));
+        for name in &names[1..] {
+            setup_ops.push(json!({ "op": "add_layer", "name": name }));
+        }
+        match batch_obj.get_mut("ops") {
+            Some(Value::Array(existing)) => {
+                setup_ops.append(existing);
+                *existing = setup_ops;
+            }
+            None => {
+                batch_obj.insert("ops".into(), Value::Array(setup_ops));
+            }
+            Some(_) => {}
+        }
+    }
+    let has_batch = batch_obj.contains_key("ops")
+        || batch_obj.contains_key("ops_path")
+        || batch_obj.contains_key("ops_jsonc");
+    let spec: CreateSpec = parse_input(&Value::Object(create_obj).to_string())?;
+    let created = store.create_sprite(&spec)?;
+    if !has_batch {
+        if !batch_obj.is_empty() {
+            // Roll back if caller passed legend/label/preview/export without ops/ops_path/ops_jsonc.
+            let _ = store.delete_sprite(&created.sprite_id);
+            return Err(StoreError::invalid_input(
+                "create_sprite fields legend/label/preview/export require \"ops\", \"ops_path\", or \"ops_jsonc\".",
+            ));
+        }
+        return Ok(text_result(&[
+            format!("Created sprite {}.", created.sprite_id),
+            format!("File: {}", created.path.display()),
+            format!("Sprite: {}", summary_line(&created.summary)),
+            palette_line(&created.summary),
+            "Next: draw with apply_ops (preview: \"both\" or {\"both\": true, \"reference_path\": \"...\"}).".into(),
+        ]));
+    }
+    let header = vec![
+        format!("Created sprite {}.", created.sprite_id),
+        format!("File: {}", created.path.display()),
+    ];
+    match apply_ops_to_sprite(store, &created.sprite_id, &batch_obj, Some(header)) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            let _ = store.delete_sprite(&created.sprite_id);
+            Err(err)
+        }
+    }
+}
+
+fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
+    let merged = expand_ops_envelope(obj)?;
+    for k in merged.keys() {
+        if !matches!(k.as_str(), "sprite_id" | "ops" | "ops_path" | "ops_jsonc" | "legend" | "label" | "dry_run" | "preview" | "export") {
+            return Err(StoreError::invalid_input(format!(
+                "Unknown field \"{k}\" in apply_ops. The fields are sprite_id, ops, ops_path, ops_jsonc, legend, label, dry_run, preview, export."
             )));
         }
     }
-    let id = sprite_id_of(obj)?;
-    let ops_val = obj
-        .get("ops")
-        .ok_or_else(|| StoreError::invalid_input("\"ops\" is required and must be an array."))?;
-    let ops = parse_ops(&ops_val.to_string())?;
-    let label = opt_str(obj, "label")?;
-    let preview_opts = preview_options_of(obj)?;
+    let id = sprite_id_of(&merged)?;
+    apply_ops_to_sprite(store, &id, &merged, None)
+}
 
-    let outcome = store.apply_ops(&id, &ops, label, preview_opts.as_ref())?;
-    let mut lines = Vec::new();
+/// Simple edit distance for suggesting closest valid op names on typos.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+/// Enriches a failed `parse_ops` error with the exact schema-generated op signature (or closest
+/// matching op names + signatures when the op name itself is unknown) so agents recover in 1 turn.
+fn enrich_ops_parse_error(ops_val: &Value, mut err: StoreError) -> StoreError {
+    let Some(idx) = err.op_index else {
+        return err;
+    };
+    let Some(op_name) = ops_val
+        .as_array()
+        .and_then(|arr| arr.get(idx))
+        .and_then(|v| v.get("op"))
+        .and_then(Value::as_str)
+    else {
+        return err;
+    };
+    let root = serde_json::to_value(engine_schema()).unwrap_or(Value::Null);
+    let Some(defs) = root.get("definitions").and_then(Value::as_object) else {
+        return err;
+    };
+    let shared = shared_field_forms(defs);
+    let names = schema_op_names(defs);
+    if names.contains(&op_name) {
+        let sig = op_signature(defs, &shared, op_name);
+        err.message = format!("{}\nSignature: {sig}", err.message);
+    } else {
+        let mut ranked: Vec<(usize, &str)> = names
+            .iter()
+            .map(|&cand| {
+                let sub_bonus = usize::from(cand.contains(op_name) || op_name.contains(cand));
+                let dist = edit_distance(op_name, cand).saturating_sub(sub_bonus * 3);
+                (dist, cand)
+            })
+            .collect();
+        ranked.sort_by_key(|&(d, n)| (d, n));
+        let suggestions: Vec<String> = ranked
+            .into_iter()
+            .take(3)
+            .filter(|&(d, _)| d <= 6)
+            .map(|(_, cand)| op_signature(defs, &shared, cand))
+            .collect();
+        if !suggestions.is_empty() {
+            err.message = format!(
+                "{}\nDid you mean:\n  - {}",
+                err.message,
+                suggestions.join("\n  - ")
+            );
+        }
+    }
+    err
+}
+
+fn collect_uneven_grid_notes(ops_val: &Value) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Some(items) = ops_val.as_array() else {
+        return notes;
+    };
+    for (idx, item) in items.iter().enumerate() {
+        let Some(op_obj) = item.as_object() else { continue };
+        if op_obj.get("op").and_then(Value::as_str) != Some("pixels_grid") {
+            continue;
+        }
+        let Some(rows) = op_obj.get("rows").and_then(Value::as_array) else { continue };
+        if rows.len() < 2 {
+            continue;
+        }
+        let Some(w0) = rows[0].as_str().map(|s| s.chars().count()) else { continue };
+        let bad: Vec<String> = rows
+            .iter()
+            .enumerate()
+            .skip(1)
+            .filter_map(|(r, v)| {
+                let len = v.as_str()?.chars().count();
+                (len != w0).then(|| format!("row {r}={len}"))
+            })
+            .take(8)
+            .collect();
+        if !bad.is_empty() {
+            let layer = op_obj
+                .get("target")
+                .and_then(|t| t.get("layer"))
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .unwrap_or_else(|| "?".into());
+            notes.push(format!(
+                "Note: pixels_grid op #{idx} (layer '{layer}') has uneven row widths (row 0={w0}: {}).",
+                bad.join(", ")
+            ));
+        }
+    }
+    notes
+}
+
+fn apply_ops_to_sprite(
+    store: &mut LocalStore,
+    id: &str,
+    obj: &Map<String, Value>,
+    header_lines: Option<Vec<String>>,
+) -> Result<Value, StoreError> {
+    let cached_legend = store.sprite_legend(id).cloned();
+    let (ops_val, batch_legend) = load_ops_and_legend(obj, cached_legend.as_ref())?;
+    let uneven_notes = collect_uneven_grid_notes(&ops_val);
+    let ops = parse_ops(&ops_val.to_string()).map_err(|e| enrich_ops_parse_error(&ops_val, e.into()))?;
+    let label = opt_str(obj, "label")?;
+    let dry_run = match obj.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(StoreError::invalid_input("\"dry_run\" must be a boolean.")),
+    };
+    let export_opts = match obj.get("export") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(exp_obj)) => {
+            if dry_run {
+                return Err(StoreError::invalid_input("\"export\" cannot be combined with \"dry_run\": true."));
+            }
+            Some(parse_export_options(exp_obj)?)
+        }
+        Some(_) => {
+            return Err(StoreError::invalid_input(
+                "\"export\" must be an object matching the export tool options.",
+            ))
+        }
+    };
+    let mut batch_preview = batch_preview_of(obj)?;
+    // When building a triptych [inspect | clean | reference], lock both inspect and clean to one shared scale
+    // so horizontal y coordinates align pixel-for-pixel across all 3 panels.
+    if let Some(bp) = batch_preview.as_mut() {
+        if bp.both && bp.reference_path.is_some() && bp.primary.scale.is_none() {
+            let doc_dim = store
+                .list_sprites()
+                .into_iter()
+                .find(|s| s.sprite_id == id)
+                .map(|s| s.width.max(s.height))
+                .unwrap_or(64)
+                .max(1);
+            // Fit 3 panels + ruler + separators comfortably within ~1200 px wide (scale 1..=8).
+            let chosen = ((1200u32.saturating_sub(48)) / (3 * doc_dim)).clamp(1, 8) as u8;
+            bp.primary.scale = Some(chosen);
+        }
+    }
+    let primary_opts = batch_preview.as_ref().map(|p| &p.primary);
+
+    if dry_run {
+        let clean_opts = batch_preview.as_ref().filter(|bp| bp.both).map(|bp| PreviewOptions {
+            style: sprite_engine::render::PreviewStyle::Clean,
+            scale: if bp.reference_path.is_some() { bp.primary.scale } else { None },
+            frames: bp.primary.frames.clone(),
+            layout: bp.primary.layout,
+            background: bp.primary.background.clone(),
+            layers: bp.primary.layers.clone(),
+            include_hidden: bp.primary.include_hidden,
+            ..PreviewOptions::default()
+        });
+        let dr = store.dry_run_ops(id, &ops, label, primary_opts, clean_opts.as_ref())?;
+        let mut lines = vec![format!(
+            "[DRY RUN — nothing saved] Simulated {} operation{}.",
+            dr.result.applied,
+            if dr.result.applied == 1 { "" } else { "s" }
+        )];
+        if !dr.result.created.is_empty() {
+            let created_json = serde_json::to_string(&dr.result.created).unwrap_or_default();
+            lines.push(format!("Would create: {created_json}"));
+        }
+        lines.extend(report_lines(&dr.result.report));
+        lines.extend(uneven_notes);
+        lines.push(format!("Sprite (simulated): {}", summary_line(&dr.result.summary)));
+        if !dr.bounds.is_empty() {
+            lines.push("Layer bounds (frame 0, simulated):".into());
+            for (name, [x0, y0, x1, y1]) in dr.bounds {
+                let w = x1 - x0 + 1;
+                let h = y1 - y0 + 1;
+                let cx = (x0 + x1) as f32 / 2.0;
+                let cy = (y0 + y1) as f32 / 2.0;
+                lines.push(format!("  {name}: x={x0}..{x1} (w={w}, cx={cx:.1}) y={y0}..{y1} (h={h}, cy={cy:.1})"));
+            }
+        }
+        if let Some(lint) = dr.lint {
+            lines.push(format_compact_lint_line(None, id, &lint));
+        }
+        let mut content = Vec::new();
+        if let (Some(img), Some(bp)) = (dr.preview, batch_preview) {
+            if bp.both {
+                if let (Some(clean_img), Some(ref_path)) = (dr.clean_preview.as_ref(), bp.reference_path.as_deref()) {
+                    if let Ok(ref_buf) = load_reference_canvas(ref_path, bp.reference_crop, bp.reference_cell) {
+                        if let (Ok(ib), Ok(cb)) = (decode_png_canvas(&img.png), decode_png_canvas(&clean_img.png)) {
+                            let top_pad = ib.height().saturating_sub(cb.height());
+                            if let Ok(combined) = compose_triptych(&ib, &cb, &ref_buf, top_pad, img.scale) {
+                                if let Ok(enc) = encode_png_compact(&combined) {
+                                    content.push(json!({ "type": "image", "data": STANDARD.encode(&enc), "mimeType": "image/png" }));
+                                    lines.push(format!("Dry-run triptych: {}x{} PNG (scale {}).", combined.width(), combined.height(), img.scale));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                    lines.push(preview_line(&img));
+                }
+            } else {
+                content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                lines.push(preview_line(&img));
+            }
+        }
+        content.push(json!({ "type": "text", "text": lines.join("\n") }));
+        return Ok(json!({ "content": content }));
+    }
+
+    let outcome = store.apply_ops(id, &ops, label, primary_opts)?;
+    if let Some(bl) = &batch_legend {
+        store.update_sprite_legend(id, bl);
+    }
+    let (undo_depth, redo_depth) = store.history_depth(id);
+    let mut lines = header_lines.unwrap_or_default();
     if outcome.reloaded_from_disk {
         lines.push(RELOAD_NOTE.into());
     }
     let label_str = label.map(|l| format!(" \"{l}\"")).unwrap_or_default();
     let n = outcome.result.applied;
     lines.push(format!(
-        "Applied {n} operation{} as one undo step{label_str}.",
+        "Applied {n} operation{} as one undo step{label_str}. (History: undo={undo_depth}, redo={redo_depth})",
         if n == 1 { "" } else { "s" }
     ));
     if !outcome.result.created.is_empty() {
@@ -663,29 +1560,203 @@ fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<
         lines.push(format!("Created: {created_json}"));
     }
     lines.extend(report_lines(&outcome.result.report));
-    lines.push(format!("File: {}", outcome.path.display()));
+    lines.extend(uneven_notes);
+    if lines.iter().all(|l| !l.starts_with("File: ")) {
+        lines.push(format!("File: {}", outcome.path.display()));
+    }
     lines.push(format!("Sprite: {}", summary_line(&outcome.result.summary)));
     if outcome.result.palette_changed {
         lines.push(palette_line(&outcome.result.summary));
     }
+    if let Ok(bounds) = store.layer_bounds_frame0(id) {
+        if !bounds.is_empty() {
+            lines.push("Layer bounds (frame 0):".into());
+            for (name, [x0, y0, x1, y1]) in bounds {
+                let w = x1 - x0 + 1;
+                let h = y1 - y0 + 1;
+                let cx = (x0 + x1) as f32 / 2.0;
+                let cy = (y0 + y1) as f32 / 2.0;
+                lines.push(format!("  {name}: x={x0}..{x1} (w={w}, cx={cx:.1}) y={y0}..{y1} (h={h}, cy={cy:.1})"));
+            }
+        }
+    }
 
     let mut content = Vec::new();
-    if let Some(img) = outcome.preview {
-        content.push(json!({
-            "type": "image",
-            "data": STANDARD.encode(&img.png),
-            "mimeType": "image/png"
-        }));
-        lines.push(preview_line(&img));
+    if let (Some(img), Some(bp)) = (outcome.preview, batch_preview) {
+        if !bp.both {
+            if let Some(ref_path) = &bp.reference_path {
+                match with_side_by_side_ref(&img.png, ref_path, bp.reference_crop, bp.reference_cell, img.scale) {
+                    Ok((encoded, desc)) => {
+                        content.push(json!({ "type": "image", "data": STANDARD.encode(&encoded), "mimeType": "image/png" }));
+                        lines.push(desc);
+                    }
+                    Err(err) => {
+                        content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                        lines.push(preview_line(&img));
+                        lines.push(format!("reference_path failed: {}", err.to_json()));
+                    }
+                }
+            } else {
+                content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                lines.push(preview_line(&img));
+            }
+        } else {
+            let clean_scale = if bp.reference_path.is_some() { Some(img.scale) } else { None };
+            let clean_opts = PreviewOptions {
+                style: sprite_engine::render::PreviewStyle::Clean,
+                scale: clean_scale,
+                frames: bp.primary.frames.clone(),
+                layout: bp.primary.layout,
+                background: bp.primary.background.clone(),
+                layers: bp.primary.layers.clone(),
+                include_hidden: bp.primary.include_hidden,
+                ..PreviewOptions::default()
+            };
+            match store.render_preview(id, &clean_opts) {
+                Ok((clean_img, _, _)) => {
+                    if let Some(ref_path) = &bp.reference_path {
+                        let ref_res = load_reference_canvas(ref_path, bp.reference_crop, bp.reference_cell);
+                        match ref_res {
+                            Ok(ref_buf) => {
+                                let inspect_buf = decode_png_canvas(&img.png)
+                                    .map_err(|e| StoreError::internal(format!("Failed to decode inspect PNG: {e}")))?;
+                                let clean_buf = decode_png_canvas(&clean_img.png)
+                                    .map_err(|e| StoreError::internal(format!("Failed to decode clean PNG: {e}")))?;
+                                let top_pad = inspect_buf.height().saturating_sub(clean_buf.height());
+                                let combined = compose_triptych(&inspect_buf, &clean_buf, &ref_buf, top_pad, img.scale)?;
+                                let encoded = encode_png_compact(&combined)
+                                    .map_err(|e| StoreError::internal(format!("Failed to encode triptych PNG: {e}")))?;
+                                content.push(json!({ "type": "image", "data": STANDARD.encode(&encoded), "mimeType": "image/png" }));
+                                lines.push(format!(
+                                    "Triptych [inspect | clean | reference ({}x{})]: {}x{} PNG (scale {}). Horizontal y coordinates on the left ruler align across all 3 panels.",
+                                    ref_buf.width(),
+                                    ref_buf.height(),
+                                    combined.width(),
+                                    combined.height(),
+                                    img.scale
+                                ));
+                            }
+                            Err(err) => {
+                                content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                                lines.push(preview_line(&img));
+                                content.push(json!({ "type": "image", "data": STANDARD.encode(&clean_img.png), "mimeType": "image/png" }));
+                                lines.push(format!("Clean {}", preview_line(&clean_img)));
+                                lines.push(format!("reference_path failed: {}", err.to_json()));
+                            }
+                        }
+                    } else {
+                        content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                        lines.push(preview_line(&img));
+                        content.push(json!({ "type": "image", "data": STANDARD.encode(&clean_img.png), "mimeType": "image/png" }));
+                        lines.push(format!("Clean {}", preview_line(&clean_img)));
+                    }
+                }
+                Err(err) => {
+                    content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                    lines.push(preview_line(&img));
+                    lines.push(format!("Clean preview failed: {}", err.to_json()));
+                }
+            }
+        }
+        // Attach a compact 1-line lint summary whenever a preview is rendered to avoid extra read_sprite round-trips.
+        if let Ok((read_res, _)) = store.read_sprite(
+            id,
+            &ReadRequest {
+                include: vec![ReadInclude::Lint],
+                pixels: None,
+            },
+        ) {
+            if let Some(lint) = read_res.lint {
+                let mut issues = Vec::new();
+                if lint.off_palette_count > 0 {
+                    let ex: Vec<String> = lint.off_palette.iter().take(4).cloned().collect();
+                    issues.push(format!("{} off-palette [{}]", lint.off_palette_count, ex.join(", ")));
+                }
+                if !lint.near_duplicate_colors.is_empty() {
+                    let ex: Vec<String> = lint
+                        .near_duplicate_colors
+                        .iter()
+                        .take(3)
+                        .map(|[a, b]| format!("{a}~{b}"))
+                        .collect();
+                    issues.push(format!("{} near-dup [{}]", lint.near_duplicate_colors.len(), ex.join(", ")));
+                }
+                let mut fmt_pt = |p: &sprite_engine::lint::FramePixel| -> String {
+                    match store.topmost_layer_at(id, p.frame, p.x, p.y) {
+                        Some(layer) => format!("({},{})@{layer}", p.x, p.y),
+                        None => format!("({},{})", p.x, p.y),
+                    }
+                };
+                if lint.isolated_pixel_count > 0 {
+                    let ex: Vec<String> = lint
+                        .isolated_pixels
+                        .iter()
+                        .take(4)
+                        .map(&mut fmt_pt)
+                        .collect();
+                    issues.push(format!("{} isolated [{}]", lint.isolated_pixel_count, ex.join(", ")));
+                }
+                if lint.edge_bump_count > 0 {
+                    let ex: Vec<String> = lint
+                        .edge_bumps
+                        .iter()
+                        .take(4)
+                        .map(&mut fmt_pt)
+                        .collect();
+                    issues.push(format!("{} edge bumps [{}]", lint.edge_bump_count, ex.join(", ")));
+                }
+                if lint.banding_count > 0 {
+                    let ex: Vec<String> = lint
+                        .banding
+                        .iter()
+                        .take(4)
+                        .map(&mut fmt_pt)
+                        .collect();
+                    issues.push(format!("{} banding [{}]", lint.banding_count, ex.join(", ")));
+                }
+                if lint.pinhole_count > 0 {
+                    let ex: Vec<String> = lint
+                        .pinholes
+                        .iter()
+                        .take(4)
+                        .map(|p| format!("({},{})", p.x, p.y))
+                        .collect();
+                    issues.push(format!("{} pinhole{} [{}]", lint.pinhole_count, if lint.pinhole_count == 1 { "" } else { "s" }, ex.join(", ")));
+                }
+                if lint.partial_alpha_pixels > 0 {
+                    issues.push(format!("{} partial-alpha px", lint.partial_alpha_pixels));
+                }
+                if issues.is_empty() {
+                    lines.push(format!("Lint: clean ({} colors).", lint.colors));
+                } else {
+                    lines.push(format!("Lint: {} colors ({}).", lint.colors, issues.join("; ")));
+                }
+            }
+        }
     } else if let Some(perr) = outcome.preview_error {
         let err_json = StoreError::from(perr).to_json();
         lines.push(format!(
             "The edit was applied, but the preview failed: {err_json}"
         ));
     } else {
-        lines.push("No preview requested. Pass preview: true (or render_preview options) to see the result.".into());
+        lines.push("No preview requested. Pass preview: true (or \"both\", or {\"both\": true, \"reference_path\": \"...\"}) to see the result.".into());
+    }
+    let mut resource_links = Vec::new();
+    if let Some(exp_opts) = export_opts {
+        let (files, _) = store.export_sprite(id, &exp_opts)?;
+        lines.push(export_text(&files));
+        for f in files {
+            resource_links.push(json!({
+                "type": "resource_link",
+                "uri": format!("file://{}", f.path.display()),
+                "name": f.name,
+                "mimeType": f.mime,
+                "description": format!("{} bytes at {}", f.size, f.path.display())
+            }));
+        }
     }
     content.push(json!({ "type": "text", "text": lines.join("\n") }));
+    content.extend(resource_links);
     Ok(json!({ "content": content }))
 }
 
@@ -696,6 +1767,17 @@ fn handle_render_preview(
     let id = sprite_id_of(obj)?;
     let mut opts_obj = obj.clone();
     opts_obj.remove("sprite_id");
+    let reference_path = match opts_obj.remove("reference_path") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => {
+            return Err(StoreError::invalid_input(
+                "\"reference_path\" must be a string path to a local PNG/JPG/WebP image.",
+            ))
+        }
+    };
+    let reference_crop = parse_ref_crop(opts_obj.remove("reference_crop").as_ref(), "reference_crop")?;
+    let reference_cell = parse_ref_cell(opts_obj.remove("reference_cell").as_ref(), "reference_cell")?;
     let opts: PreviewOptions = if opts_obj.is_empty() {
         PreviewOptions::default()
     } else {
@@ -706,13 +1788,20 @@ fn handle_render_preview(
     if reloaded {
         lines.push("Note: reloaded external edits from the .aseprite file on disk as a new undo step.".into());
     }
-    lines.push(preview_line(&img));
+    let final_png = if let Some(ref_path) = reference_path {
+        let (encoded, desc) = with_side_by_side_ref(&img.png, &ref_path, reference_crop, reference_cell, img.scale)?;
+        lines.push(desc);
+        encoded
+    } else {
+        lines.push(preview_line(&img));
+        img.png.clone()
+    };
     lines.push(format!("Sprite: {}", summary_line(&summary)));
     Ok(json!({
         "content": [
             {
                 "type": "image",
-                "data": STANDARD.encode(&img.png),
+                "data": STANDARD.encode(&final_png),
                 "mimeType": "image/png"
             },
             {
@@ -721,6 +1810,1023 @@ fn handle_render_preview(
             }
         ]
     }))
+}
+
+fn compose_side_by_side(left: &CanvasBuffer, right: &CanvasBuffer) -> Result<CanvasBuffer, StoreError> {
+    let gap = 4u32;
+    let target_h = left.height().max(right.height()).min(2048);
+    let rw = ((right.width() as f64 * target_h as f64) / right.height().max(1) as f64)
+        .round()
+        .max(1.0) as u32;
+    let total_w = (left.width() + gap + rw).min(2048);
+    let actual_rw = total_w.saturating_sub(left.width() + gap);
+    let mut out = CanvasBuffer::new(total_w, target_h)
+        .map_err(|e| StoreError::internal(format!("Could not allocate side-by-side buffer: {e}")))?;
+    let bg = Rgba::new(0x40, 0x40, 0x40, 255);
+    for y in 0..target_h as i32 {
+        for x in 0..total_w as i32 {
+            out.set_pixel(x, y, bg);
+        }
+    }
+    let ly_off = ((target_h - left.height()) / 2) as i32;
+    for y in 0..left.height() as i32 {
+        for x in 0..left.width() as i32 {
+            out.set_pixel(x, y + ly_off, left.get_pixel(x, y));
+        }
+    }
+    let rx_off = (left.width() + gap) as i32;
+    for y in 0..target_h {
+        let sy = ((y as u64 * right.height() as u64) / target_h.max(1) as u64) as i32;
+        for x in 0..actual_rw {
+            let sx = ((x as u64 * right.width() as u64) / rw.max(1) as u64) as i32;
+            out.set_pixel(rx_off + x as i32, y as i32, right.get_pixel(sx, sy));
+        }
+    }
+    Ok(out)
+}
+
+fn reference_content_bbox(buf: &CanvasBuffer) -> Option<[i32; 4]> {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let bg = buf.get_pixel(0, 0);
+    let bg_dist = |p: Rgba| -> i32 {
+        (p.r as i32 - bg.r as i32).abs()
+            + (p.g as i32 - bg.g as i32).abs()
+            + (p.b as i32 - bg.b as i32).abs()
+    };
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = -1;
+    let mut max_y = -1;
+    for y in 0..h {
+        for x in 0..w {
+            let p = buf.get_pixel(x, y);
+            if p.a < 16 || (bg.a >= 16 && bg_dist(p) <= 36) {
+                continue;
+            }
+            if x < min_x { min_x = x; }
+            if y < min_y { min_y = y; }
+            if x > max_x { max_x = x; }
+            if y > max_y { max_y = y; }
+        }
+    }
+    (min_x <= max_x).then_some([min_x, min_y, max_x, max_y])
+}
+
+fn compose_triptych(
+    inspect: &CanvasBuffer,
+    clean: &CanvasBuffer,
+    reference: &CanvasBuffer,
+    top_pad: u32,
+    scale: u8,
+) -> Result<CanvasBuffer, StoreError> {
+    let gap = 4u32;
+    let canvas_h = clean.height().max(1);
+    let total_h = inspect.height().max(top_pad + canvas_h).min(2048);
+    // Crop Panel 3 to the reference foreground bbox (+ ~6% padding) so outer whitespace
+    // margins do not shrink or vertically misalign the silhouette against the sprite canvas.
+    let (rx0, ry0, r_crop_w, r_crop_h) = match reference_content_bbox(reference) {
+        Some([bx0, by0, bx1, by1]) => {
+            let bw = bx1 - bx0 + 1;
+            let bh = by1 - by0 + 1;
+            let pad = ((bw.max(bh) as f32) * 0.06).round().max(2.0) as i32;
+            let x0 = (bx0 - pad).max(0);
+            let y0 = (by0 - pad).max(0);
+            let x1 = (bx1 + pad).min(reference.width() as i32 - 1);
+            let y1 = (by1 + pad).min(reference.height() as i32 - 1);
+            (x0, y0, (x1 - x0 + 1).max(1) as u32, (y1 - y0 + 1).max(1) as u32)
+        }
+        None => (0, 0, reference.width().max(1), reference.height().max(1)),
+    };
+    let ref_w = ((r_crop_w as f64 * canvas_h as f64) / r_crop_h.max(1) as f64)
+        .round()
+        .max(1.0) as u32;
+    let total_w = (inspect.width() + gap + clean.width() + gap + ref_w).min(2048);
+    let mut out = CanvasBuffer::new(total_w, total_h)
+        .map_err(|e| StoreError::internal(format!("Could not allocate triptych buffer: {e}")))?;
+    let bg = Rgba::new(0x28, 0x28, 0x28, 255);
+    let sep = Rgba::new(0x48, 0x48, 0x48, 255);
+    let tick = Rgba::new(0xb8, 0xb8, 0xb8, 255);
+    for y in 0..total_h as i32 {
+        for x in 0..total_w as i32 {
+            out.set_pixel(x, y, bg);
+        }
+    }
+    // Panel 1: inspect (with top+left rulers and pixel grid)
+    for y in 0..inspect.height().min(total_h) as i32 {
+        for x in 0..inspect.width().min(total_w) as i32 {
+            out.set_pixel(x, y, inspect.get_pixel(x, y));
+        }
+    }
+    // Separator 1 + subtle ticks every 8 sprite pixels
+    let s1_x = inspect.width() as i32;
+    let step_px = (8u32 * scale.max(1) as u32).max(4);
+    for y in 0..total_h as i32 {
+        let is_tick = y >= top_pad as i32 && ((y as u32 - top_pad) % step_px == 0);
+        for dx in 0..gap as i32 {
+            if s1_x + dx < total_w as i32 {
+                out.set_pixel(s1_x + dx, y, if is_tick { tick } else { sep });
+            }
+        }
+    }
+    // Panel 2: clean (aligned at y = top_pad)
+    let clean_x = (inspect.width() + gap) as i32;
+    for y in 0..clean.height().min(total_h.saturating_sub(top_pad)) as i32 {
+        for x in 0..clean.width().min(total_w.saturating_sub(clean_x as u32)) as i32 {
+            out.set_pixel(clean_x + x, top_pad as i32 + y, clean.get_pixel(x, y));
+        }
+    }
+    // Separator 2 + ticks
+    let s2_x = clean_x + clean.width() as i32;
+    for y in 0..total_h as i32 {
+        let is_tick = y >= top_pad as i32 && ((y as u32 - top_pad) % step_px == 0);
+        for dx in 0..gap as i32 {
+            if s2_x + dx < total_w as i32 {
+                out.set_pixel(s2_x + dx, y, if is_tick { tick } else { sep });
+            }
+        }
+    }
+    // Panel 3: bbox-cropped reference scaled to exact canvas_h, aligned at y = top_pad
+    let ref_x = s2_x + gap as i32;
+    let avail_rw = total_w.saturating_sub(ref_x as u32).min(ref_w);
+    // Subtle 8-px X-ruler ticks along the bottom edge of top_pad above Panel 3.
+    if top_pad >= 3 {
+        let tick_y0 = (top_pad - 3) as i32;
+        let mut tx = 0u32;
+        while tx < avail_rw {
+            for dy in 0..3i32 {
+                out.set_pixel(ref_x + tx as i32, tick_y0 + dy, tick);
+            }
+            tx += step_px;
+        }
+    }
+    for y in 0..canvas_h.min(total_h.saturating_sub(top_pad)) {
+        let sy = ry0 + ((y as u64 * r_crop_h as u64) / canvas_h.max(1) as u64) as i32;
+        for x in 0..avail_rw {
+            let sx = rx0 + ((x as u64 * r_crop_w as u64) / ref_w.max(1) as u64) as i32;
+            out.set_pixel(ref_x + x as i32, top_pad as i32 + y as i32, reference.get_pixel(sx, sy));
+        }
+    }
+    Ok(out)
+}
+
+/// Keeps top-level tool property names/scalar types while collapsing deeply nested object/union
+/// schemas (already documented in tool descriptions and `INSTRUCTIONS`) so `tools/list` never
+/// overflows CLI output limits. `schema/engine.schema.json` stays complete and untouched.
+fn strip_deep_descriptions(node: &mut Value, depth: usize) {
+    match node {
+        Value::Object(map) => {
+            if depth >= 1 {
+                map.remove("description");
+            }
+            if depth >= 3 {
+                let is_object_or_union = map.get("type").and_then(Value::as_str) == Some("object")
+                    || map.contains_key("anyOf")
+                    || map.contains_key("oneOf");
+                if is_object_or_union {
+                    map.clear();
+                    return;
+                }
+            }
+            for v in map.values_mut() {
+                strip_deep_descriptions(v, depth + 1);
+            }
+            // Collapse verbose nullable `anyOf: [T, {"type": "null"}]` wrappers for optional fields.
+            if let Some(Value::Array(alts)) = map.get("anyOf").cloned() {
+                let non_null: Vec<Value> = alts
+                    .into_iter()
+                    .filter(|a| a.get("type").and_then(Value::as_str) != Some("null"))
+                    .collect();
+                if non_null.len() == 1 {
+                    if let Value::Object(inner) = non_null.into_iter().next().unwrap() {
+                        map.remove("anyOf");
+                        for (k, v) in inner {
+                            map.entry(k).or_insert(v);
+                        }
+                    }
+                }
+            }
+            // Collapse verbose single-variant `anyOf`/`oneOf` string enums.
+            for key in ["anyOf", "oneOf"] {
+                if let Some(Value::Array(alts)) = map.get(key).cloned() {
+                    let all_str_enums = alts.len() > 1
+                        && alts.iter().all(|a| {
+                            a.get("enum")
+                                .and_then(Value::as_array)
+                                .is_some_and(|e| e.len() == 1 && e[0].is_string())
+                        });
+                    if all_str_enums {
+                        let vals: Vec<Value> = alts
+                            .into_iter()
+                            .filter_map(|a| a.get("enum").and_then(Value::as_array).and_then(|e| e.first().cloned()))
+                            .collect();
+                        map.remove(key);
+                        map.insert("type".into(), json!("string"));
+                        map.insert("enum".into(), Value::Array(vals));
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_deep_descriptions(item, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_compact_lint_line(
+    mut store: Option<&mut LocalStore>,
+    id: &str,
+    lint: &sprite_engine::lint::LintReport,
+) -> String {
+    let mut issues = Vec::new();
+    if lint.off_palette_count > 0 {
+        let ex: Vec<String> = lint.off_palette.iter().take(4).cloned().collect();
+        issues.push(format!("{} off-palette [{}]", lint.off_palette_count, ex.join(", ")));
+    }
+    if !lint.near_duplicate_colors.is_empty() {
+        let ex: Vec<String> = lint
+            .near_duplicate_colors
+            .iter()
+            .take(3)
+            .map(|[a, b]| format!("{a}~{b}"))
+            .collect();
+        issues.push(format!("{} near-dup [{}]", lint.near_duplicate_colors.len(), ex.join(", ")));
+    }
+    let mut fmt_pt = |p: &sprite_engine::lint::FramePixel| -> String {
+        if let Some(st) = store.as_deref_mut() {
+            if let Some(layer) = st.topmost_layer_at(id, p.frame, p.x, p.y) {
+                return format!("({},{})@{layer}", p.x, p.y);
+            }
+        }
+        format!("({},{})", p.x, p.y)
+    };
+    if lint.isolated_pixel_count > 0 {
+        let ex: Vec<String> = lint.isolated_pixels.iter().take(4).map(&mut fmt_pt).collect();
+        issues.push(format!("{} isolated [{}]", lint.isolated_pixel_count, ex.join(", ")));
+    }
+    if lint.edge_bump_count > 0 {
+        let ex: Vec<String> = lint.edge_bumps.iter().take(4).map(&mut fmt_pt).collect();
+        issues.push(format!("{} edge bumps [{}]", lint.edge_bump_count, ex.join(", ")));
+    }
+    if lint.banding_count > 0 {
+        let ex: Vec<String> = lint.banding.iter().take(4).map(&mut fmt_pt).collect();
+        issues.push(format!("{} banding [{}]", lint.banding_count, ex.join(", ")));
+    }
+    if lint.pinhole_count > 0 {
+        let ex: Vec<String> = lint.pinholes.iter().take(4).map(|p| format!("({},{})", p.x, p.y)).collect();
+        issues.push(format!(
+            "{} pinhole{} [{}]",
+            lint.pinhole_count,
+            if lint.pinhole_count == 1 { "" } else { "s" },
+            ex.join(", ")
+        ));
+    }
+    if lint.partial_alpha_pixels > 0 {
+        issues.push(format!("{} partial-alpha px", lint.partial_alpha_pixels));
+    }
+    if issues.is_empty() {
+        format!("Lint: clean ({} colors).", lint.colors)
+    } else {
+        format!("Lint: {} colors ({}).", lint.colors, issues.join("; "))
+    }
+}
+
+fn handle_undo_redo(
+    store: &mut LocalStore,
+    obj: &Map<String, Value>,
+    is_undo: bool,
+) -> Result<Value, StoreError> {
+    for k in obj.keys() {
+        if k != "sprite_id" && k != "steps" {
+            return Err(StoreError::invalid_input(format!(
+                "Unknown field \"{k}\"; accepted fields are sprite_id and optional steps (1..50)."
+            )));
+        }
+    }
+    let id = sprite_id_of(obj)?;
+    let steps = match obj.get("steps") {
+        None | Some(Value::Null) => 1usize,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| StoreError::invalid_input("\"steps\" must be an integer between 1 and 50."))?;
+            if !(1..=50).contains(&n) {
+                return Err(StoreError::invalid_input("\"steps\" must be between 1 and 50."));
+            }
+            n as usize
+        }
+    };
+    let out = if is_undo {
+        store.undo_steps(&id, steps)?
+    } else {
+        store.redo_steps(&id, steps)?
+    };
+    let verb = if is_undo { "Undid" } else { "Redid" };
+    let head = if out.labels.is_empty() {
+        if is_undo { "Nothing to undo.".into() } else { "Nothing to redo.".into() }
+    } else if out.labels.len() == 1 {
+        format!("{verb} \"{}\". (History: undo={}, redo={})", out.labels[0], out.undo_depth, out.redo_depth)
+    } else {
+        let joined: Vec<String> = out.labels.iter().map(|l| format!("\"{l}\"")).collect();
+        format!(
+            "{verb} {} steps [{}]. (History: undo={}, redo={})",
+            out.labels.len(),
+            joined.join(", "),
+            out.undo_depth,
+            out.redo_depth
+        )
+    };
+    let mut lines = Vec::new();
+    if out.reloaded_from_disk {
+        lines.push("Note: reloaded external edits from the .aseprite file on disk.".into());
+    }
+    lines.push(head);
+    lines.push(format!("Sprite: {}", summary_line(&out.summary)));
+    if !out.labels.is_empty() {
+        lines.push(palette_line(&out.summary));
+    }
+    Ok(text_result(&lines))
+}
+
+fn handle_describe(obj: &Map<String, Value>) -> Result<Value, StoreError> {
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "op" | "family" | "query") {
+            return Err(StoreError::invalid_input(format!(
+                "Unknown field \"{k}\" in describe. Fields are op, family, query."
+            )));
+        }
+    }
+    let root = serde_json::to_value(engine_schema()).unwrap_or(Value::Null);
+    let defs = root
+        .get("definitions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let shared = shared_field_forms(&defs);
+
+    if let Some(op_name) = opt_str(obj, "op")? {
+        let names = schema_op_names(&defs);
+        if !names.contains(&op_name) {
+            let mut ranked: Vec<(usize, &str)> = names
+                .iter()
+                .map(|&cand| (edit_distance(op_name, cand), cand))
+                .collect();
+            ranked.sort_by_key(|&(d, n)| (d, n));
+            let near: Vec<&str> = ranked.into_iter().take(4).map(|(_, n)| n).collect();
+            return Err(StoreError::invalid_input(format!(
+                "Unknown op \"{op_name}\". Closest ops: {}.",
+                near.join(", ")
+            )));
+        }
+        let sig = op_signature(&defs, &shared, op_name);
+        let family_info = OP_FAMILIES
+            .iter()
+            .find(|(_, ops, _)| ops.contains(&op_name))
+            .map(|(fam, _, hint)| format!("Family: {fam} ({hint})"))
+            .unwrap_or_default();
+        let variant = op_variants(&defs)
+            .iter()
+            .find(|v| variant_name(v) == Some(op_name))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut field_lines = Vec::new();
+        if let Some(props) = variant.get("properties").and_then(Value::as_object) {
+            let required: HashSet<&str> = variant
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let mut keys: Vec<&String> = props.keys().filter(|k| k.as_str() != "op").collect();
+            keys.sort_by_key(|k| (!required.contains(k.as_str()), field_rank(k)));
+            for k in keys {
+                let form = schema_form(&defs, &props[k], 0);
+                let req = if required.contains(k.as_str()) { "required" } else { "optional" };
+                let desc = props[k]
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default();
+                field_lines.push(format!("  - {k} ({req}): {form}{desc}"));
+            }
+        }
+        let mut lines = vec![format!("Op: {sig}")];
+        if !family_info.is_empty() {
+            lines.push(family_info);
+        }
+        if !field_lines.is_empty() {
+            lines.push("Fields:".into());
+            lines.extend(field_lines);
+        }
+        return Ok(text_result(&lines));
+    }
+
+    if let Some(fam_q) = opt_str(obj, "family")? {
+        let q = fam_q.to_ascii_lowercase();
+        let matches: Vec<_> = OP_FAMILIES
+            .iter()
+            .filter(|(fam, _, _)| fam.to_ascii_lowercase().contains(&q))
+            .collect();
+        if matches.is_empty() {
+            let all: Vec<&str> = OP_FAMILIES.iter().map(|(f, _, _)| *f).collect();
+            return Err(StoreError::invalid_input(format!(
+                "Unknown family \"{fam_q}\". Families: {}.",
+                all.join(", ")
+            )));
+        }
+        let mut lines = Vec::new();
+        for (fam, ops, hint) in matches {
+            lines.push(format!("Family \"{fam}\" — {hint}:"));
+            for &op in *ops {
+                lines.push(format!("  - {}", op_signature(&defs, &shared, op)));
+            }
+        }
+        return Ok(text_result(&lines));
+    }
+
+    if let Some(query) = opt_str(obj, "query")? {
+        let q = query.to_ascii_lowercase();
+        let mut lines = Vec::new();
+        for (fam, ops, hint) in OP_FAMILIES {
+            for &op in *ops {
+                let sig = op_signature(&defs, &shared, op);
+                if op.to_ascii_lowercase().contains(&q)
+                    || sig.to_ascii_lowercase().contains(&q)
+                    || fam.to_ascii_lowercase().contains(&q)
+                    || hint.to_ascii_lowercase().contains(&q)
+                {
+                    lines.push(format!("[{fam}] {sig}"));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(format!("No ops matched \"{query}\". Call describe({{}}) to list all families and recipes."));
+        }
+        return Ok(text_result(&lines));
+    }
+
+    let mut lines = vec!["Sprite Engine op families (call describe({\"op\": \"...\"}) or describe({\"family\": \"...\"}) for details):".into()];
+    for (fam, ops, hint) in OP_FAMILIES {
+        lines.push(format!("- {fam} ({} ops): {} — {hint}", ops.len(), ops.join(", ")));
+    }
+    lines.push("Built-in workflow recipes:".into());
+    lines.push("1. Reference-guided character (zero external scripts): inspect_reference({path, cell?, target_size: [64,64], grid_overlay: true}) -> create_sprite({width:64, height:64, palette, ops, preview: {both:true, reference_path, reference_cell?}}) -> refine with apply_ops until Lint is clean.".into());
+    lines.push("2. Multi-frame animation: draw Frame 0 across named body-part layers -> add_frame(copy: true) + move/pixels_grid per frame -> add_tag(name, from, to) -> render_preview({frames: \"all\", layout: \"strip\", scale: 2, style: \"clean\"}).".into());
+    lines.push("3. Safe experimentation: pass dry_run: true to apply_ops to inspect changed bounds, lint, and preview before committing; undo({sprite_id, steps: N}) rolls back N batches cleanly.".into());
+    Ok(text_result(&lines))
+}
+
+fn handle_inspect_reference(obj: &Map<String, Value>) -> Result<Value, StoreError> {
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "path" | "crop" | "cell" | "target_size" | "sample_points" | "grid_overlay") {
+            return Err(StoreError::invalid_input(format!(
+                "Unknown field \"{k}\" in inspect_reference. Fields are path, crop, cell, target_size, sample_points, grid_overlay."
+            )));
+        }
+    }
+    let path_str = obj
+        .get("path")
+        .and_then(Value::as_str)
+        .ok_or_else(|| StoreError::invalid_input("\"path\" is required and must be a string PNG/JPG/WebP path."))?;
+    let crop = parse_ref_crop(obj.get("crop"), "crop")?;
+    let cell = parse_ref_cell(obj.get("cell"), "cell")?;
+    let target_size = match obj.get("target_size") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.len() == 2 => {
+            let tw = arr[0].as_i64().ok_or_else(|| StoreError::invalid_input("target_size must be [w, h] integers."))? as i32;
+            let th = arr[1].as_i64().ok_or_else(|| StoreError::invalid_input("target_size must be [w, h] integers."))? as i32;
+            if !(1..=1024).contains(&tw) || !(1..=1024).contains(&th) {
+                return Err(StoreError::invalid_input("target_size dimensions must be in 1..=1024."));
+            }
+            Some([tw, th])
+        }
+        Some(_) => return Err(StoreError::invalid_input("\"target_size\" must be [width, height] integers.")),
+    };
+    let mut sample_points: Vec<[i32; 2]> = Vec::new();
+    if let Some(sp_val) = obj.get("sample_points") {
+        match sp_val {
+            Value::Null => {}
+            Value::Array(arr) => {
+                if arr.len() > 128 {
+                    return Err(StoreError::invalid_input("sample_points may contain at most 128 [x, y] points."));
+                }
+                for item in arr {
+                    let pair = item.as_array().ok_or_else(|| {
+                        StoreError::invalid_input("each sample_points entry must be [x, y].")
+                    })?;
+                    if pair.len() != 2 {
+                        return Err(StoreError::invalid_input("each sample_points entry must be [x, y]."));
+                    }
+                    let x = pair[0].as_i64().ok_or_else(|| {
+                        StoreError::invalid_input("sample_points coordinates must be integers.")
+                    })? as i32;
+                    let y = pair[1].as_i64().ok_or_else(|| {
+                        StoreError::invalid_input("sample_points coordinates must be integers.")
+                    })? as i32;
+                    sample_points.push([x, y]);
+                }
+            }
+            _ => return Err(StoreError::invalid_input("\"sample_points\" must be an array of [x, y] points.")),
+        }
+    }
+    let grid_overlay = obj.get("grid_overlay").and_then(Value::as_bool).unwrap_or(false);
+    let buf = load_reference_canvas(path_str, crop, cell)?;
+    let (summary, bbox) = summarize_reference_with_bbox(&buf, &sample_points, target_size);
+    let mut content = Vec::new();
+    if grid_overlay {
+        let png = render_reference_with_rulers(&buf, bbox)?;
+        content.push(json!({
+            "type": "image",
+            "data": STANDARD.encode(&png),
+            "mimeType": "image/png"
+        }));
+    }
+    content.push(json!({ "type": "text", "text": summary }));
+    Ok(json!({ "content": content }))
+}
+
+fn estimate_pixel_stride_1d(energy: &[f32]) -> Option<(f32, f32)> {
+    let n = energy.len();
+    if n < 12 {
+        return None;
+    }
+    let mean: f32 = energy.iter().sum::<f32>() / n as f32;
+    if mean < 1.0 {
+        return None;
+    }
+    let mut period_best: Vec<(f32, f32)> = Vec::new();
+    let mut global_best_ratio = 0.0f32;
+    let mut step = 8i32; // 2.00..=12.00 in 0.25 increments
+    while step <= 48 {
+        let p = step as f32 * 0.25;
+        let phase_steps = (p * 2.0).ceil() as usize;
+        let mut best_p_ratio = 0.0f32;
+        for ph_i in 0..phase_steps {
+            let phase = (ph_i as f32 / phase_steps as f32) * p;
+            let mut sum = 0.0f32;
+            let mut count = 0usize;
+            let mut mid_sum = 0.0f32;
+            let mut mid_count = 0usize;
+            let mut k = 0usize;
+            loop {
+                let pos = (phase + k as f32 * p).round() as isize;
+                if pos >= n as isize {
+                    break;
+                }
+                if pos >= 0 {
+                    sum += energy[pos as usize];
+                    count += 1;
+                }
+                let mid = (phase + (k as f32 + 0.5) * p).round() as isize;
+                if mid >= 0 && mid < n as isize {
+                    mid_sum += energy[mid as usize];
+                    mid_count += 1;
+                }
+                k += 1;
+            }
+            if count >= 4 && mid_count >= 3 {
+                let peak_mean = sum / count as f32;
+                let mid_mean = mid_sum / mid_count as f32;
+                let ratio = peak_mean / mean;
+                let valley_ratio = mid_mean / mean;
+                if ratio > 1.35 && valley_ratio < 0.85 && peak_mean / mid_mean.max(0.1) > 1.8 {
+                    if ratio > best_p_ratio {
+                        best_p_ratio = ratio;
+                    }
+                }
+            }
+        }
+        if best_p_ratio > 0.0 {
+            period_best.push((p, best_p_ratio));
+            if best_p_ratio > global_best_ratio {
+                global_best_ratio = best_p_ratio;
+            }
+        }
+        step += 1;
+    }
+    if global_best_ratio <= 0.0 {
+        return None;
+    }
+    // Prefer the smallest period within 90% of the global best ratio (fundamental over harmonics).
+    let threshold = global_best_ratio * 0.90;
+    period_best.into_iter().find(|&(_, r)| r >= threshold)
+}
+
+fn rgb_to_hue_group(r: u8, g: u8, b: u8) -> &'static str {
+    let rf = r as f32 / 255.0;
+    let gf = g as f32 / 255.0;
+    let bf = b as f32 / 255.0;
+    let max = rf.max(gf).max(bf);
+    let min = rf.min(gf).min(bf);
+    let d = max - min;
+    let sat = if max > 0.0 { d / max } else { 0.0 };
+    if sat < 0.14 || max < 0.16 {
+        return "neutral";
+    }
+    let hue = if (max - rf).abs() < 1e-6 {
+        60.0 * (((gf - bf) / d).rem_euclid(6.0))
+    } else if (max - gf).abs() < 1e-6 {
+        60.0 * (((bf - rf) / d) + 2.0)
+    } else {
+        60.0 * (((rf - gf) / d) + 4.0)
+    };
+    match hue {
+        h if !(15.0..335.0).contains(&h) => "red/crimson",
+        h if h < 42.0 => "orange/brown",
+        h if h < 75.0 => "yellow/gold",
+        h if h < 155.0 => "green",
+        h if h < 205.0 => "cyan/teal",
+        h if h < 265.0 => "blue/indigo",
+        _ => "purple",
+    }
+}
+
+/// Returns neutral read-only metadata (size, foreground bbox/ratios, optional target_size fit +
+/// 8-band silhouette width profile, estimated pixel-art stride, hue-grouped dark->light color
+/// ramps, optional 3x3-median eyedropper samples) of a reference image.
+fn summarize_reference_with_bbox(
+    buf: &CanvasBuffer,
+    sample_points: &[[i32; 2]],
+    target_size: Option<[i32; 2]>,
+) -> (String, Option<[i32; 4]>) {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let bg = buf.get_pixel(0, 0);
+    let bg_dist = |p: Rgba| -> i32 {
+        (p.r as i32 - bg.r as i32).abs()
+            + (p.g as i32 - bg.g as i32).abs()
+            + (p.b as i32 - bg.b as i32).abs()
+    };
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = -1;
+    let mut max_y = -1;
+    let mut buckets: std::collections::HashMap<(u8, u8, u8), (u64, u64, u64, u64, u64, u64)> =
+        std::collections::HashMap::new();
+    let mut total_fg: u64 = 0;
+    for y in 0..h {
+        for x in 0..w {
+            let p = buf.get_pixel(x, y);
+            if p.a < 16 {
+                continue;
+            }
+            if bg.a >= 16 && bg_dist(p) <= 36 {
+                continue;
+            }
+            if x < min_x { min_x = x; }
+            if y < min_y { min_y = y; }
+            if x > max_x { max_x = x; }
+            if y > max_y { max_y = y; }
+            let key = (p.r / 16, p.g / 16, p.b / 16);
+            let entry = buckets.entry(key).or_insert((0, 0, 0, 0, 0, 0));
+            total_fg += 1;
+            entry.0 += 1;
+            entry.1 += p.r as u64;
+            entry.2 += p.g as u64;
+            entry.3 += p.b as u64;
+            entry.4 += x as u64;
+            entry.5 += y as u64;
+        }
+    }
+    let bbox = (min_x <= max_x).then_some([min_x, min_y, max_x, max_y]);
+    let w_denom = w.max(1) as f32;
+    let h_denom = h.max(1) as f32;
+    let min_bucket: u64 = if total_fg >= 400 { 6 } else if total_fg >= 100 { 3 } else { 1 };
+    let all_candidates: Vec<(u64, u8, u8, u8, f32, f32, &'static str, f32)> = buckets
+        .into_values()
+        .map(|(n, rs, gs, bs, xs, ys)| {
+            let r = (rs / n) as u8;
+            let g = (gs / n) as u8;
+            let b = (bs / n) as u8;
+            let cx = (xs as f32 / n as f32) / w_denom;
+            let cy = (ys as f32 / n as f32) / h_denom;
+            let grp = rgb_to_hue_group(r, g, b);
+            let lum = Rgba::new(r, g, b, 255).to_oklab()[0];
+            (n, r, g, b, cx, cy, grp, lum)
+        })
+        .collect();
+    let mut candidates: Vec<(u64, u8, u8, u8, f32, f32, &'static str, f32)> = all_candidates
+        .iter()
+        .copied()
+        .filter(|c| c.0 >= min_bucket)
+        .collect();
+    if candidates.is_empty() {
+        candidates = all_candidates;
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let group_order = ["neutral", "red/crimson", "orange/brown", "yellow/gold", "green", "cyan/teal", "blue/indigo", "purple"];
+    let mut picked: Vec<(u8, u8, u8, f32, f32, &'static str, f32)> = Vec::new();
+    let far_enough = |picked: &[(u8, u8, u8, f32, f32, &'static str, f32)], r: u8, g: u8, b: u8, min_l1: i32| {
+        picked.iter().all(|&(pr, pg, pb, _, _, _, _)| {
+            (r as i32 - pr as i32).abs()
+                + (g as i32 - pg as i32).abs()
+                + (b as i32 - pb as i32).abs()
+                >= min_l1
+        })
+    };
+    const MAX_SWATCHES: usize = 28;
+    // Pass A: guarantee per-hue coverage (most frequent, brightest, darkest) so small accents survive.
+    for grp in group_order {
+        if picked.len() >= MAX_SWATCHES {
+            break;
+        }
+        let in_grp: Vec<_> = candidates.iter().copied().filter(|c| c.6 == grp).collect();
+        if in_grp.is_empty() {
+            continue;
+        }
+        let top = in_grp[0];
+        if far_enough(&picked, top.1, top.2, top.3, 24) {
+            picked.push((top.1, top.2, top.3, top.4, top.5, top.6, top.7));
+        }
+        if picked.len() >= MAX_SWATCHES {
+            break;
+        }
+        if let Some(bright) = in_grp
+            .iter()
+            .copied()
+            .filter(|c| far_enough(&picked, c.1, c.2, c.3, 28))
+            .max_by(|a, b| a.7.total_cmp(&b.7))
+        {
+            picked.push((bright.1, bright.2, bright.3, bright.4, bright.5, bright.6, bright.7));
+        }
+        if picked.len() >= MAX_SWATCHES {
+            break;
+        }
+        if let Some(dark) = in_grp
+            .iter()
+            .copied()
+            .filter(|c| far_enough(&picked, c.1, c.2, c.3, 28))
+            .min_by(|a, b| a.7.total_cmp(&b.7))
+        {
+            picked.push((dark.1, dark.2, dark.3, dark.4, dark.5, dark.6, dark.7));
+        }
+        if picked.len() >= MAX_SWATCHES {
+            break;
+        }
+        // For chromatic groups, also keep the highest-chroma accent so small vivid details
+        // (e.g., ruby lantern, flame, gem) survive alongside muted wood/skin of the same hue.
+        if grp != "neutral" {
+            if let Some(vivid) = in_grp
+                .iter()
+                .copied()
+                .filter(|c| far_enough(&picked, c.1, c.2, c.3, 28))
+                .max_by_key(|c| c.1.max(c.2).max(c.3) - c.1.min(c.2).min(c.3))
+            {
+                picked.push((vivid.1, vivid.2, vivid.3, vivid.4, vivid.5, vivid.6, vivid.7));
+            }
+        }
+    }
+    // Pass B: fill remaining swatch slots by global frequency.
+    for &(_, r, g, b, cx, cy, grp, lum) in &candidates {
+        if picked.len() >= MAX_SWATCHES {
+            break;
+        }
+        if far_enough(&picked, r, g, b, 26) {
+            picked.push((r, g, b, cx, cy, grp, lum));
+        }
+    }
+    let mut grouped: std::collections::BTreeMap<&'static str, Vec<(f32, String)>> = std::collections::BTreeMap::new();
+    for (r, g, b, cx, cy, grp, lum) in picked {
+        grouped.entry(grp).or_default().push((lum, format!("#{r:02x}{g:02x}{b:02x}@({cx:.2},{cy:.2})")));
+    }
+    let mut ramp_parts = Vec::new();
+    for grp in group_order {
+        if let Some(mut list) = grouped.remove(grp) {
+            list.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let hexes: Vec<String> = list.into_iter().map(|(_, hx)| hx).collect();
+            ramp_parts.push(format!("{grp}: {}", hexes.join(", ")));
+        }
+    }
+
+    let bg_str = if bg.a < 16 {
+        "transparent".to_owned()
+    } else {
+        format!("#{:02x}{:02x}{:02x}", bg.r, bg.g, bg.b)
+    };
+    let mut out = Vec::new();
+    if let Some([x0, y0, x1, y1]) = bbox {
+        let bw = x1 - x0 + 1;
+        let bh = y1 - y0 + 1;
+        let aspect = bw as f32 / bh.max(1) as f32;
+        out.push(format!(
+            "Reference: {w}x{h}, content bbox x={x0}..{x1} (w={bw}, nx={:.2}..{:.2}) y={y0}..{y1} (h={bh}, ny={:.2}..{:.2}, w/h={aspect:.2}), corner bg={bg_str}.",
+            x0 as f32 / w.max(1) as f32,
+            (x1 + 1) as f32 / w.max(1) as f32,
+            y0 as f32 / h.max(1) as f32,
+            (y1 + 1) as f32 / h.max(1) as f32,
+        ));
+        // Estimate horizontal/vertical pixel-art block stride from L1 RGB gradient periodicity.
+        let mut gx = vec![0.0f32; bw as usize];
+        for x in (x0 + 1)..=x1 {
+            let mut sum = 0.0f32;
+            for y in y0..=y1 {
+                let a = buf.get_pixel(x, y);
+                let b = buf.get_pixel(x - 1, y);
+                sum += ((a.r as i32 - b.r as i32).abs()
+                    + (a.g as i32 - b.g as i32).abs()
+                    + (a.b as i32 - b.b as i32).abs()) as f32;
+            }
+            gx[(x - x0) as usize] = sum / bh.max(1) as f32;
+        }
+        let mut gy = vec![0.0f32; bh as usize];
+        for y in (y0 + 1)..=y1 {
+            let mut sum = 0.0f32;
+            for x in x0..=x1 {
+                let a = buf.get_pixel(x, y);
+                let b = buf.get_pixel(x, y - 1);
+                sum += ((a.r as i32 - b.r as i32).abs()
+                    + (a.g as i32 - b.g as i32).abs()
+                    + (a.b as i32 - b.b as i32).abs()) as f32;
+            }
+            gy[(y - y0) as usize] = sum / bw.max(1) as f32;
+        }
+        match (estimate_pixel_stride_1d(&gx), estimate_pixel_stride_1d(&gy)) {
+            (Some((px, _)), Some((py, _))) => {
+                let fw = (bw as f32 / px).round() as i32;
+                let fh = (bh as f32 / py).round() as i32;
+                let cw = (w as f32 / px).round() as i32;
+                let ch = (h as f32 / py).round() as i32;
+                out.push(format!(
+                    "Estimated pixel grid: ~{px:.2}x{py:.2} px/cell => foreground ~{fw}x{fh} art-px (full frame ~{cw}x{ch} art-px)."
+                ));
+            }
+            (Some((px, _)), None) => {
+                out.push(format!("Estimated pixel grid: ~{px:.2} px/cell (horizontal axis only)."));
+            }
+            (None, Some((py, _))) => {
+                out.push(format!("Estimated pixel grid: ~{py:.2} px/cell (vertical axis only)."));
+            }
+            (None, None) => {
+                out.push("Estimated pixel grid: none detected (smooth or native 1x).".into());
+            }
+        }
+        if let Some([tw, th]) = target_size {
+            // Map the foreground bbox aspect-preservingly onto target_size with ~6% breathing margin.
+            let pad_x = ((tw as f32) * 0.06).round().max(1.0);
+            let pad_y = ((th as f32) * 0.06).round().max(1.0);
+            let avail_w = (tw as f32 - 2.0 * pad_x).max(1.0);
+            let avail_h = (th as f32 - 2.0 * pad_y).max(1.0);
+            let scale = (avail_w / bw.max(1) as f32).min(avail_h / bh.max(1) as f32);
+            let fit_w = (bw as f32 * scale).round().max(1.0) as i32;
+            let fit_h = (bh as f32 * scale).round().max(1.0) as i32;
+            let tx0 = ((tw - fit_w) / 2).clamp(0, tw - 1);
+            let ty0 = ((th - fit_h) / 2).clamp(0, th - 1);
+            let tx1 = (tx0 + fit_w - 1).clamp(tx0, tw - 1);
+            let ty1 = (ty0 + fit_h - 1).clamp(ty0, th - 1);
+            let tcx = (tx0 + tx1) as f32 / 2.0;
+            out.push(format!(
+                "Target {tw}x{th} fit: x={tx0}..{tx1} (w={fit_w}, cx={tcx:.1}), y={ty0}..{ty1} (h={fit_h})."
+            ));
+            // 8-band vertical silhouette profile mapped onto target_size coordinates (purely geometric).
+            let mut bands = Vec::with_capacity(8);
+            for b in 0..8 {
+                let sy_start = y0 + (bh * b) / 8;
+                let sy_end = (y0 + (bh * (b + 1)) / 8 - 1).max(sy_start).min(y1);
+                let mut b_min_x = x1 + 1;
+                let mut b_max_x = x0 - 1;
+                for sy in sy_start..=sy_end {
+                    for sx in x0..=x1 {
+                        let p = buf.get_pixel(sx, sy);
+                        if p.a < 16 || (bg.a >= 16 && bg_dist(p) <= 36) {
+                            continue;
+                        }
+                        if sx < b_min_x { b_min_x = sx; }
+                        if sx > b_max_x { b_max_x = sx; }
+                    }
+                }
+                if b_min_x <= b_max_x {
+                    let ty_mid = ty0 + ((fit_h * (2 * b + 1)) / 16).clamp(0, fit_h - 1);
+                    let mx0 = tx0 + (((b_min_x - x0) as f32 * scale).round() as i32).clamp(0, fit_w - 1);
+                    let mx1 = tx0 + (((b_max_x - x0) as f32 * scale).round() as i32).clamp(0, fit_w - 1);
+                    bands.push(format!("y={ty_mid}: x={mx0}..{mx1} (w={})", mx1 - mx0 + 1));
+                }
+            }
+            if !bands.is_empty() {
+                out.push(format!("Silhouette bands ({tw}x{th}): {}", bands.join(" | ")));
+            }
+        }
+    } else {
+        out.push(format!("Reference: {w}x{h}, content bbox: empty, corner bg={bg_str}."));
+    }
+    out.push(format!("Color ramps (dark->light): {}", ramp_parts.join("; ")));
+
+    if !sample_points.is_empty() {
+        let mut samples = Vec::with_capacity(sample_points.len());
+        for &[sx, sy] in sample_points {
+            let cx = sx.clamp(0, (w - 1).max(0));
+            let cy = sy.clamp(0, (h - 1).max(0));
+            let mut rs = Vec::with_capacity(9);
+            let mut gs = Vec::with_capacity(9);
+            let mut bs = Vec::with_capacity(9);
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let px = (cx + dx).clamp(0, (w - 1).max(0));
+                    let py = (cy + dy).clamp(0, (h - 1).max(0));
+                    let p = buf.get_pixel(px, py);
+                    rs.push(p.r);
+                    gs.push(p.g);
+                    bs.push(p.b);
+                }
+            }
+            rs.sort_unstable();
+            gs.sort_unstable();
+            bs.sort_unstable();
+            let mid = rs.len() / 2;
+            samples.push(format!("({sx},{sy})=#{:02x}{:02x}{:02x}", rs[mid], gs[mid], bs[mid]));
+        }
+        out.push(format!("Samples: {}", samples.join(", ")));
+    }
+    (out.join("\n"), bbox)
+}
+
+fn draw_3x5_num(out: &mut CanvasBuffer, num: u32, x0: i32, y0: i32, color: Rgba) {
+    const DIGITS: [[u8; 5]; 10] = [
+        [0b111, 0b101, 0b101, 0b101, 0b111],
+        [0b010, 0b110, 0b010, 0b010, 0b111],
+        [0b111, 0b001, 0b111, 0b100, 0b111],
+        [0b111, 0b001, 0b111, 0b001, 0b111],
+        [0b101, 0b101, 0b111, 0b001, 0b001],
+        [0b111, 0b100, 0b111, 0b001, 0b111],
+        [0b111, 0b100, 0b111, 0b101, 0b111],
+        [0b111, 0b001, 0b010, 0b010, 0b010],
+        [0b111, 0b101, 0b111, 0b101, 0b111],
+        [0b111, 0b101, 0b111, 0b001, 0b111],
+    ];
+    let s = num.to_string();
+    for (ci, ch) in s.chars().enumerate() {
+        let Some(d) = ch.to_digit(10) else { continue };
+        let glyph = DIGITS[d as usize];
+        for (ry, bits) in glyph.iter().enumerate() {
+            for rx in 0..3 {
+                if (bits >> (2 - rx)) & 1 == 1 {
+                    let px = x0 + (ci as i32) * 4 + rx;
+                    let py = y0 + ry as i32;
+                    if px >= 0 && py >= 0 && px < out.width() as i32 && py < out.height() as i32 {
+                        out.set_pixel(px, py, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_reference_with_rulers(buf: &CanvasBuffer, bbox: Option<[i32; 4]>) -> Result<Vec<u8>, StoreError> {
+    let (rw, rh) = (buf.width(), buf.height());
+    let left_m = 16u32;
+    let top_m = 10u32;
+    let max_dim = 1024u32;
+    let total_w = (left_m + rw).min(max_dim);
+    let total_h = (top_m + rh).min(max_dim);
+    let mut out = CanvasBuffer::new(total_w, total_h)
+        .map_err(|e| StoreError::internal(format!("Could not allocate reference ruler buffer: {e}")))?;
+    let bg = Rgba::new(0x20, 0x20, 0x20, 255);
+    let fg = Rgba::new(0xe8, 0xe8, 0xe8, 255);
+    let tick = Rgba::new(0x90, 0x90, 0x90, 255);
+    let guide = Rgba::new(0x3a, 0x8a, 0xa8, 255);
+    for y in 0..total_h as i32 {
+        for x in 0..total_w as i32 {
+            out.set_pixel(x, y, bg);
+        }
+    }
+    let copy_w = rw.min(total_w.saturating_sub(left_m));
+    let copy_h = rh.min(total_h.saturating_sub(top_m));
+    for y in 0..copy_h as i32 {
+        for x in 0..copy_w as i32 {
+            out.set_pixel(left_m as i32 + x, top_m as i32 + y, buf.get_pixel(x, y));
+        }
+    }
+    // Numeric ticks every 32 px along top and left rulers.
+    let step = 32u32;
+    let mut x = 0u32;
+    while x < copy_w {
+        let px = (left_m + x) as i32;
+        out.set_pixel(px, top_m as i32 - 2, tick);
+        out.set_pixel(px, top_m as i32 - 1, tick);
+        draw_3x5_num(&mut out, x, px + 1, 2, fg);
+        x += step;
+    }
+    let mut y = 0u32;
+    while y < copy_h {
+        let py = (top_m + y) as i32;
+        out.set_pixel(left_m as i32 - 2, py, tick);
+        out.set_pixel(left_m as i32 - 1, py, tick);
+        draw_3x5_num(&mut out, y, 1, py, fg);
+        y += step;
+    }
+    // Subtle 1/8 bbox tick marks along the outer edge of the ruler margins.
+    if let Some([x0, y0, x1, y1]) = bbox {
+        for k in 0..=8 {
+            let bx = x0 + ((x1 - x0) * k) / 8;
+            let by = y0 + ((y1 - y0) * k) / 8;
+            let gx = (left_m as i32 + bx).clamp(left_m as i32, total_w as i32 - 1);
+            let gy = (top_m as i32 + by).clamp(top_m as i32, total_h as i32 - 1);
+            out.set_pixel(gx, top_m as i32 - 1, guide);
+            out.set_pixel(left_m as i32 - 1, gy, guide);
+        }
+    }
+    encode_png_compact(&out)
+        .map_err(|e| StoreError::internal(format!("Failed to encode reference ruler PNG: {e}")))
 }
 
 fn handle_read_sprite(
@@ -742,11 +2848,35 @@ fn handle_read_sprite(
     Ok(json!({ "content": content }))
 }
 
+fn parse_export_options(opts_obj: &Map<String, Value>) -> Result<ExportOptions, StoreError> {
+    let mut opts_obj = opts_obj.clone();
+    // Strip a matching trailing extension if a caller accidentally includes one (e.g. "hero.png").
+    if let (Some(Value::String(fname)), Some(Value::String(fmt))) =
+        (opts_obj.get("filename").cloned(), opts_obj.get("format").cloned())
+    {
+        let ext = match fmt.as_str() {
+            "png" => Some(".png"),
+            "gif" => Some(".gif"),
+            "svg" => Some(".svg"),
+            "aseprite" => Some(".aseprite"),
+            _ => None,
+        };
+        if let Some(ext) = ext {
+            if let Some(stripped) = fname.strip_suffix(ext) {
+                if !stripped.is_empty() {
+                    opts_obj.insert("filename".into(), Value::String(stripped.to_owned()));
+                }
+            }
+        }
+    }
+    Ok(parse_input(&Value::Object(opts_obj).to_string())?)
+}
+
 fn handle_export(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     let id = sprite_id_of(obj)?;
     let mut opts_obj = obj.clone();
     opts_obj.remove("sprite_id");
-    let opts: ExportOptions = parse_input(&Value::Object(opts_obj).to_string())?;
+    let opts = parse_export_options(&opts_obj)?;
     let (files, reloaded) = store.export_sprite(&id, &opts)?;
     let mut lines = Vec::new();
     if reloaded {
@@ -1298,7 +3428,7 @@ fn shared_forms_line(defs: &Map<String, Value>) -> String {
 /// `"false"` as strings, and `"row"` for the strip layout. Text the model wrote on purpose
 /// (text, names, labels, file names, grid rows) is left alone.
 fn loosen(v: Value, key: &str) -> Value {
-    const VERBATIM: &[&str] = &["text", "name", "label", "filename", "rows", "legend", "path", "data_base64", "filename_format"];
+    const VERBATIM: &[&str] = &["text", "name", "label", "filename", "rows", "legend", "path", "ops_path", "ops_jsonc", "reference_path", "data_base64", "filename_format"];
     match v {
         Value::String(s) if !VERBATIM.contains(&key) => {
             let t = s.trim();

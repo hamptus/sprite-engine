@@ -592,7 +592,30 @@ fn lint_finds_edge_bumps_and_banding() {
     let mut s = with_palette(16, 16);
     apply(&mut s, json!([{ "op": "pixels_grid", "target": target(), "x": 2, "y": 2, "rows": [".wwww.", "wwrrrw", "wrrggg", "kkkkkk"], "legend": { "w": "#ffffff", "r": "#ff0000", "g": "#00ff00", "k": "#000000" } }])).unwrap();
     let lint = lint_of(&s);
-    assert_eq!((lint.edge_bump_count, lint.banding_count), (0, 0), "{:?} {:?}", lint.edge_bumps, lint.banding);
+    assert_eq!((lint.edge_bump_count, lint.banding_count, lint.pinhole_count), (0, 0, 0), "{:?} {:?}", lint.edge_bumps, lint.banding);
+}
+
+#[test]
+fn lint_finds_interior_pinholes() {
+    let mut s = with_palette(16, 16);
+    apply(&mut s, json!([{
+        "op": "pixels_grid",
+        "target": target(),
+        "x": 2,
+        "y": 2,
+        "rows": [
+            "wwwww",
+            "w.www",
+            "www.w",
+            "wwwww"
+        ],
+        "legend": { "w": "#ffffff" }
+    }])).unwrap();
+    let lint = lint_of(&s);
+    assert_eq!(lint.pinhole_count, 2, "{:?}", lint.pinholes);
+    let at: Vec<(i32, i32)> = lint.pinholes.iter().map(|p| (p.x, p.y)).collect();
+    assert_eq!(at, [(3, 3), (5, 4)]);
+    assert!(lint.notes.iter().any(|n| n.contains("pinhole")), "{:?}", lint.notes);
 }
 
 // ---- Regressions found by the second audit ----

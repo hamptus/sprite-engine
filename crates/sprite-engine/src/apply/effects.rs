@@ -7,7 +7,7 @@
 use super::{cel_offset, draw::drawable, mask_in_buffer};
 use crate::{
     error::EngineError,
-    ops::{ConvolvePreset, FinishOutline, LightSpec, Op, OutlineMatrixSpec, OutlinePlace, ShadeBy},
+    ops::{ConvolvePreset, FinishOutline, LightSpec, Op, OutlineMatrixSpec, OutlinePlace, OutlineStyleSpec, ShadeBy},
     refs::{resolve_color, resolve_frames, FrameSel, LayerRef, Target},
 };
 use sprite_core::{
@@ -26,39 +26,90 @@ const SQUARE: &[(i32, i32)] = &[(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 
 enum Effect {
     Fx(PixelFx),
     InsideOutline { color: Rgba, neighbors: &'static [(i32, i32)] },
+    OutsideOutlineSkipExisting { color: Rgba, neighbors: &'static [(i32, i32)] },
 }
 
 pub(super) fn apply(doc: &mut Document, op: &Op) -> Result<(), EngineError> {
-    if let Op::Shade { target, light, by, frames } = op {
-        return shade(doc, target, *light, *by, frames.as_ref());
+    if let Op::Shade { target, light, by, ramps, frames } = op {
+        return shade(doc, target, *light, *by, ramps.as_deref(), frames.as_ref());
+    }
+    if let Op::Outline { target, targets, color, style, matrix, place, skip_existing, frames } = op {
+        if target.is_some() && targets.is_some() {
+            return Err(EngineError::invalid("outline accepts either target or targets, not both"));
+        }
+        let target_list: Vec<Target> = match (target, targets) {
+            (Some(t), None) => vec![t.clone()],
+            (None, Some(ts)) => {
+                if ts.is_empty() {
+                    return Err(EngineError::invalid("outline.targets must not be empty"));
+                }
+                ts.clone()
+            }
+            (None, None) => doc
+                .layers()
+                .iter()
+                .filter(|l| l.kind == sprite_core::document::LayerKind::Image && l.visible && !l.locked)
+                .map(|l| Target { layer: LayerRef::Id(l.id), frame: 0, frames: None })
+                .collect(),
+            (Some(_), Some(_)) => unreachable!(),
+        };
+        let effective_frames = if target.is_none() && targets.is_none() && frames.is_none() {
+            Some(FrameSel::All("all".into()))
+        } else {
+            frames.clone()
+        };
+        match style {
+            OutlineStyleSpec::Color | OutlineStyleSpec::Dark => {
+                if color.is_some() {
+                    return Err(EngineError::invalid(
+                        "outline with style \"color\" or \"dark\" does not take `color`; omit `color` or use style \"solid\"",
+                    ));
+                }
+                let fstyle = match style {
+                    OutlineStyleSpec::Dark => FinishOutline::Dark,
+                    _ => FinishOutline::Color,
+                };
+                for t in &target_list {
+                    adaptive_outline(doc, t, fstyle, *matrix, *place, *skip_existing, effective_frames.as_ref())?;
+                }
+                return Ok(());
+            }
+            OutlineStyleSpec::Solid => {
+                let Some(color_ref) = color else {
+                    return Err(EngineError::invalid(
+                        "outline with style \"solid\" requires `color`; pass a color or set style to \"color\" or \"dark\"",
+                    ));
+                };
+                let resolved = resolve_color(doc, color_ref)?;
+                let neighbors = match matrix {
+                    OutlineMatrixSpec::Cross => CROSS,
+                    OutlineMatrixSpec::Square => SQUARE,
+                };
+                let effect = match place {
+                    OutlinePlace::Outside if *skip_existing => Effect::OutsideOutlineSkipExisting {
+                        color: resolved,
+                        neighbors,
+                    },
+                    OutlinePlace::Outside => Effect::Fx(PixelFx::Outline {
+                        color: resolved,
+                        matrix: match matrix {
+                            OutlineMatrixSpec::Cross => OutlineMatrix::Cross4,
+                            OutlineMatrixSpec::Square => OutlineMatrix::Square8,
+                        },
+                    }),
+                    OutlinePlace::Inside => Effect::InsideOutline {
+                        color: resolved,
+                        neighbors,
+                    },
+                };
+                for t in &target_list {
+                    run(doc, t, effective_frames.as_ref(), &effect, false)?;
+                }
+                return Ok(());
+            }
+        }
     }
     let (target, frames, effect, touches_empty) = match op {
-        Op::Outline {
-            target,
-            color,
-            matrix,
-            place,
-            frames,
-        } => {
-            let color = resolve_color(doc, color)?;
-            let effect = match place {
-                OutlinePlace::Outside => Effect::Fx(PixelFx::Outline {
-                    color,
-                    matrix: match matrix {
-                        OutlineMatrixSpec::Cross => OutlineMatrix::Cross4,
-                        OutlineMatrixSpec::Square => OutlineMatrix::Square8,
-                    },
-                }),
-                OutlinePlace::Inside => Effect::InsideOutline {
-                    color,
-                    neighbors: match matrix {
-                        OutlineMatrixSpec::Cross => CROSS,
-                        OutlineMatrixSpec::Square => SQUARE,
-                    },
-                },
-            };
-            (target, frames, effect, false)
-        }
         Op::BrightnessContrast {
             target,
             brightness,
@@ -183,6 +234,22 @@ fn apply_to_buffer(buf: &mut CanvasBuffer, effect: &Effect, mask: Option<&Select
                 }
             }
         }
+        Effect::OutsideOutlineSkipExisting { color, neighbors } => {
+            let orig = buf.clone();
+            for y in 0..buf.height() as i32 {
+                for x in 0..buf.width() as i32 {
+                    if mask.is_some_and(|m| !m.contains(x, y)) || orig.get_pixel(x, y).a != 0 {
+                        continue;
+                    }
+                    if neighbors.iter().any(|&(dx, dy)| {
+                        let p = orig.get_pixel(x + dx, y + dy);
+                        p.a != 0 && p != *color
+                    }) {
+                        buf.set_pixel(x, y, *color);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -240,7 +307,36 @@ impl Tones {
 /// Pixels to write to one cel: `(x, y, color)`.
 type PixelEdits = Vec<(i32, i32, Rgba)>;
 
-fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, frames: Option<&FrameSel>) -> Result<(), EngineError> {
+fn shade(
+    doc: &mut Document,
+    target: &Target,
+    light: LightSpec,
+    by: ShadeBy,
+    ramps: Option<&[Vec<crate::refs::ColorRef>]>,
+    frames: Option<&FrameSel>,
+) -> Result<(), EngineError> {
+    let mut resolved_ramps: Vec<Vec<Rgba>> = Vec::new();
+    if let Some(raw_ramps) = ramps {
+        for r in raw_ramps {
+            if r.len() < 2 {
+                return Err(EngineError::invalid("each ramp in shade.ramps must have at least 2 colors (dark to light)"));
+            }
+            let mut cols = Vec::with_capacity(r.len());
+            for c in r {
+                cols.push(resolve_color(doc, c)?);
+            }
+            resolved_ramps.push(cols);
+        }
+    }
+    let ramp_lookup = |color: Rgba, step: i8| -> Option<Rgba> {
+        for ramp in &resolved_ramps {
+            if let Some(idx) = ramp.iter().position(|&c| c == color) {
+                let target_idx = (idx as isize + step as isize).clamp(0, ramp.len() as isize - 1) as usize;
+                return Some(ramp[target_idx]);
+            }
+        }
+        None
+    };
     // The light as a 3D direction: x right, y down, z toward the viewer.
     let (lx, ly) = match light {
         LightSpec::TopLeft => (-1.0f32, -1.0f32),
@@ -291,7 +387,8 @@ fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, fra
         for y in 0..buf.height() as i32 {
             for x in 0..buf.width() as i32 {
                 let base = buf.get_pixel(x, y);
-                if base.a == 0 || mask.as_ref().is_some_and(|m| !m.contains(x, y)) || base.to_oklab()[0] < 0.2 {
+                let in_explicit_ramp = !resolved_ramps.is_empty() && resolved_ramps.iter().any(|r| r.contains(&base));
+                if base.a == 0 || mask.as_ref().is_some_and(|m| !m.contains(x, y)) || (!in_explicit_ramp && base.to_oklab()[0] < 0.2) {
                     continue;
                 }
                 // Treat each form as a rounded volume: where the pixel sits across the form in x and
@@ -328,7 +425,7 @@ fn shade(doc: &mut Document, target: &Target, light: LightSpec, by: ShadeBy, fra
                 if step == 0 {
                     continue;
                 }
-                let tone = tones.get(base, step);
+                let tone = ramp_lookup(base, step).unwrap_or_else(|| tones.get(base, step));
                 if tone != base {
                     changes.push((x, y, tone));
                 }
@@ -357,7 +454,7 @@ pub(super) fn finish(doc: &mut Document, layers: &[LayerId], light: LightSpec, o
     let all = FrameSel::All("all".into());
     for &layer in layers {
         let target = Target { layer: LayerRef::Id(layer), frame: 0, frames: None };
-        shade(doc, &target, light, ShadeBy::Parts, Some(&all))?;
+        shade(doc, &target, light, ShadeBy::Parts, None, Some(&all))?;
         if outline != FinishOutline::None {
             colored_outline(doc, layer, outline)?;
         }
@@ -365,9 +462,26 @@ pub(super) fn finish(doc: &mut Document, layers: &[LayerId], light: LightSpec, o
     Ok(())
 }
 
-/// An outside outline where each outline pixel is a deep, cool shade of the color it borders
-/// (or the darkest palette color with `"dark"`).
-fn colored_outline(doc: &mut Document, layer: LayerId, style: FinishOutline) -> Result<(), EngineError> {
+/// An outline where each outline pixel is a deep, cool shade of the color it borders
+/// (or the darkest palette color with `"dark"`), respecting `matrix`, `place`, `frames`, and selection.
+fn adaptive_outline(
+    doc: &mut Document,
+    target: &Target,
+    style: FinishOutline,
+    matrix: OutlineMatrixSpec,
+    place: OutlinePlace,
+    skip_existing: bool,
+    frames: Option<&FrameSel>,
+) -> Result<(), EngineError> {
+    let (layer, frame) = drawable(doc, target)?;
+    let frames = match frames {
+        Some(sel) => resolve_frames(doc, sel)?,
+        None => vec![frame],
+    };
+    let neighbors = match matrix {
+        OutlineMatrixSpec::Cross => CROSS,
+        OutlineMatrixSpec::Square => SQUARE,
+    };
     let darkest = doc
         .palette
         .colors()
@@ -376,10 +490,11 @@ fn colored_outline(doc: &mut Document, layer: LayerId, style: FinishOutline) -> 
         .filter(|c| c.a == 255)
         .min_by(|a, b| a.to_oklab()[0].total_cmp(&b.to_oklab()[0]))
         .unwrap_or(Rgba::new(20, 16, 28, 255));
+    let selection = doc.selection();
     let mut tones = Tones { cache: HashMap::new(), palette: doc.palette.colors().to_vec(), added: Vec::new() };
     let mut done = BTreeSet::new();
     let mut edits = Vec::new();
-    for f in 0..doc.frame_count() {
+    for f in frames {
         let source = doc.resolve_cel_source_frame(layer, f)?;
         if !done.insert(source) {
             continue;
@@ -387,19 +502,44 @@ fn colored_outline(doc: &mut Document, layer: LayerId, style: FinishOutline) -> 
         let Some(buf) = doc.cel_image_buffer(layer, f)? else {
             continue;
         };
+        let offset = cel_offset(doc, layer, f);
+        let mask = selection.as_deref().map(|s| mask_in_buffer(s, offset, buf.width(), buf.height()));
+        if mask.as_ref().is_some_and(|m| m.is_empty()) {
+            continue;
+        }
         let mut changes = Vec::new();
         for y in 0..buf.height() as i32 {
             for x in 0..buf.width() as i32 {
-                if buf.get_pixel(x, y).a != 0 {
+                if mask.as_ref().is_some_and(|m| !m.contains(x, y)) {
                     continue;
                 }
-                // The darkest opaque side neighbor sets the outline color.
-                let next = CROSS
-                    .iter()
-                    .map(|&(dx, dy)| buf.get_pixel(x + dx, y + dy))
-                    .filter(|p| p.a != 0)
-                    .min_by(|a, b| a.to_oklab()[0].total_cmp(&b.to_oklab()[0]));
-                let Some(next) = next else {
+                let here = buf.get_pixel(x, y);
+                let ref_px = match place {
+                    OutlinePlace::Outside => {
+                        if here.a != 0 {
+                            continue;
+                        }
+                        neighbors
+                            .iter()
+                            .map(|&(dx, dy)| buf.get_pixel(x + dx, y + dy))
+                            .filter(|p| {
+                                p.a != 0
+                                    && (!skip_existing
+                                        || match style {
+                                            FinishOutline::Dark => *p != darkest,
+                                            _ => p.to_oklab()[0] > 0.30,
+                                        })
+                            })
+                            .min_by(|a, b| a.to_oklab()[0].total_cmp(&b.to_oklab()[0]))
+                    }
+                    OutlinePlace::Inside => {
+                        if here.a == 0 || !neighbors.iter().any(|&(dx, dy)| buf.get_pixel(x + dx, y + dy).a == 0) {
+                            continue;
+                        }
+                        Some(here)
+                    }
+                };
+                let Some(next) = ref_px else {
                     continue;
                 };
                 let color = match style {
@@ -431,6 +571,14 @@ fn colored_outline(doc: &mut Document, layer: LayerId, style: FinishOutline) -> 
         doc.coerce_cel(layer, f);
     }
     Ok(())
+}
+
+/// An outside outline where each outline pixel is a deep, cool shade of the color it borders
+/// (or the darkest palette color with `"dark"`).
+fn colored_outline(doc: &mut Document, layer: LayerId, style: FinishOutline) -> Result<(), EngineError> {
+    let all = FrameSel::All("all".into());
+    let target = Target { layer: LayerRef::Id(layer), frame: 0, frames: None };
+    adaptive_outline(doc, &target, style, OutlineMatrixSpec::Cross, OutlinePlace::Outside, false, Some(&all))
 }
 
 /// Smooth value noise in -1..=1 with features about 3 px across, the same for the same pixel.

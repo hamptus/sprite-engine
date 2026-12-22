@@ -74,18 +74,52 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             target,
             x,
             y,
+            center_x,
             rows,
             legend,
             mode,
+            flip_x,
             brush,
             ink,
             symmetry,
             tiled,
         } => {
-            let (groups, blanks) = grid_points(rows, legend, *x, *y, *mode == GridMode::Replace)?;
+            let grid_w = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+            let start_x = match center_x {
+                Some(cx) if cx.is_finite() => {
+                    if grid_w == 0 {
+                        cx.round() as i32
+                    } else {
+                        (cx - (grid_w as f32 - 1.0) / 2.0).round() as i32
+                    }
+                }
+                Some(_) => {
+                    return Err(EngineError::invalid("pixels_grid center_x must be a finite number"))
+                }
+                None => *x,
+            };
+            let (groups, blanks) = grid_points(rows, legend, start_x, *y, *mode == GridMode::Replace, *flip_x)?;
             let base = Stroke::new(doc, target, None, *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
             // The budget covers the whole grid, not each color separately.
             base.check_work(groups.values().map(Vec::len).sum::<usize>() + blanks.len())?;
+            if *mode == GridMode::ReplaceCel {
+                let (layer, frame) = drawable(doc, target)?;
+                if let Some(sel) = selection {
+                    if let Some(buf) = doc.cel_image_buffer(layer, frame)? {
+                        let (w, h) = (buf.width() as i32, buf.height() as i32);
+                        let buf = doc.ensure_editable_cel_buffer(layer, frame)?;
+                        for py in 0..h {
+                            for px in 0..w {
+                                if sel.contains(px, py) {
+                                    buf.set_pixel(px, py, Rgba::TRANSPARENT);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    doc.clear_cel(layer, frame)?;
+                }
+            }
             if !blanks.is_empty() {
                 // Replace mode: the empty cells erase, with a plain 1 px eraser.
                 let mut eraser = Stroke::new(doc, target, None, None, None, symmetry.as_ref(), *tiled)?;
@@ -198,6 +232,61 @@ pub(super) fn apply(doc: &mut Document, op: &Op, selection: Option<&SelectionMas
             check_count("curve points", pts.len(), MAX_LINE_POINTS)?;
             let stroke = Stroke::new(doc, target, Some(color), *brush, ink.as_ref(), symmetry.as_ref(), *tiled)?;
             stroke.draw(doc, &stroke.clipped(pts), selection)
+        }
+        Op::Ribbon {
+            target,
+            nodes,
+            color,
+            ink,
+            symmetry,
+            tiled,
+        } => {
+            if nodes.len() < 2 {
+                return Err(EngineError::invalid("ribbon needs at least 2 nodes [x, y, radius]"));
+            }
+            check_count("ribbon nodes", nodes.len(), MAX_POLYGON_VERTICES)?;
+            let stroke = Stroke::new(doc, target, Some(color), None, ink.as_ref(), symmetry.as_ref(), *tiled)?;
+            let mut filled = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for pair in nodes.windows(2) {
+                let (x0, y0, r0) = (pair[0][0], pair[0][1], pair[0][2]);
+                let (x1, y1, r1) = (pair[1][0], pair[1][1], pair[1][2]);
+                if !x0.is_finite() || !y0.is_finite() || !r0.is_finite()
+                    || !x1.is_finite() || !y1.is_finite() || !r1.is_finite()
+                {
+                    return Err(EngineError::invalid("ribbon node coordinates and radius must be finite numbers"));
+                }
+                if !(0.0..=32.0).contains(&r0) || !(0.0..=32.0).contains(&r1) {
+                    return Err(EngineError::invalid("ribbon node radius must be 0.0..=32.0"));
+                }
+                let dist = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+                let steps = (dist.ceil() as usize * 2).max(1).min(MAX_LINE_POINTS);
+                for s in 0..=steps {
+                    let t = s as f32 / steps as f32;
+                    let cx = x0 + (x1 - x0) * t;
+                    let cy = y0 + (y1 - y0) * t;
+                    let r = r0 + (r1 - r0) * t;
+                    let ri = r.ceil() as i32;
+                    let r_sq = (r + 0.01) * (r + 0.01);
+                    let (ix0, iy0) = (cx.floor() as i32, cy.floor() as i32);
+                    for dy in -ri..=ri {
+                        for dx in -ri..=ri {
+                            let (px, py) = (ix0 + dx, iy0 + dy);
+                            if !in_clip(stroke.clip, (px, py)) {
+                                continue;
+                            }
+                            let dist_sq = (px as f32 - cx).powi(2) + (py as f32 - cy).powi(2);
+                            if dist_sq <= r_sq && seen.insert((px, py)) {
+                                filled.push((px, py));
+                                if filled.len() as u64 > MAX_SHAPE_PIXELS {
+                                    return Err(limit_error("ribbon pixels", MAX_SHAPE_PIXELS, filled.len() as u64));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            stroke.draw(doc, &filled, selection)
         }
         Op::Fill {
             target,
@@ -452,41 +541,74 @@ fn grid_points(
     x: i32,
     y: i32,
     keep_blanks: bool,
+    flip_x: bool,
 ) -> Result<GridPoints, EngineError> {
     check_count("grid rows", rows.len(), MAX_GRID_SIDE)?;
     let (x, y) = clamp([x, y]);
     let mut groups: BTreeMap<char, Vec<(i32, i32)>> = BTreeMap::new();
     let mut blanks = Vec::new();
     let mut cells = 0usize;
+    let mut missing: Vec<(char, usize, usize)> = Vec::new();
+    let mut bad_widths: Vec<(usize, usize)> = Vec::new();
     // In replace mode the grid is a rectangle as wide as its longest row: short rows end in blanks.
+    let expected_width = rows.first().map(|r| r.chars().count()).unwrap_or(0);
     let width = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
     for (row, text) in rows.iter().enumerate() {
         let len = text.chars().count();
         check_count("grid row characters", len, MAX_GRID_SIDE)?;
+        if len != expected_width && bad_widths.len() < 8 {
+            bad_widths.push((row, len));
+        }
         let padding = if keep_blanks { width.saturating_sub(len) } else { 0 };
         for (col, ch) in text.chars().chain(std::iter::repeat_n('.', padding)).enumerate() {
+            let draw_col = if flip_x { width.saturating_sub(1).saturating_sub(col) } else { col };
             if ch == '.' || ch == ' ' {
                 if keep_blanks {
                     cells += 1;
                     check_count("grid cells in replace mode", cells, MAX_POINTS)?;
-                    blanks.push(((x + col as i32).clamp(-COORD_LIMIT, COORD_LIMIT), (y + row as i32).clamp(-COORD_LIMIT, COORD_LIMIT)));
+                    blanks.push(((x + draw_col as i32).clamp(-COORD_LIMIT, COORD_LIMIT), (y + row as i32).clamp(-COORD_LIMIT, COORD_LIMIT)));
                 }
                 continue;
             }
             if !legend.contains_key(&ch) {
-                let keys: String = legend.keys().collect();
-                return Err(EngineError::invalid(format!(
-                    "Character '{ch}' in row {row}, column {col} is not in the legend (legend has \"{keys}\"); add it to `legend` or use '.' for an empty pixel"
-                ))
-                .with_details(serde_json::json!({ "char": ch.to_string(), "row": row, "column": col })));
+                if missing.len() < 16 {
+                    missing.push((ch, row, col));
+                }
+                continue;
             }
             // Bounded by MAX_GRID_SIDE, so this cannot overflow.
-            let px = (x + col as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
+            let px = (x + draw_col as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
             let py = (y + row as i32).clamp(-COORD_LIMIT, COORD_LIMIT);
             cells += 1;
             check_count("grid cells (characters other than '.' and space)", cells, MAX_POINTS)?;
             groups.entry(ch).or_default().push((px, py));
         }
+    }
+    if !missing.is_empty() {
+        let keys: String = legend.keys().collect();
+        let (ch, row, col) = missing[0];
+        let extra = if missing.len() > 1 {
+            let list: Vec<String> = missing.iter().map(|(c, r, co)| format!("'{c}' at ({r},{co})")).collect();
+            format!(" (all missing: {})", list.join(", "))
+        } else {
+            String::new()
+        };
+        let width_note = if !bad_widths.is_empty() {
+            let wlist: Vec<String> = bad_widths.iter().map(|(r, l)| format!("row {r}={l}")).collect();
+            format!("; note uneven row widths (row 0={expected_width}: {})", wlist.join(", "))
+        } else {
+            String::new()
+        };
+        return Err(EngineError::invalid(format!(
+            "Character '{ch}' in row {row}, column {col} is not in the legend (legend has \"{keys}\"){extra}{width_note}; add it to `legend` or use '.' for an empty pixel"
+        ))
+        .with_details(serde_json::json!({
+            "char": ch.to_string(),
+            "row": row,
+            "column": col,
+            "missing_count": missing.len(),
+            "missing": missing.iter().map(|(c, r, co)| serde_json::json!({"char": c.to_string(), "row": r, "column": co})).collect::<Vec<_>>()
+        })));
     }
     Ok((groups, blanks))
 }
