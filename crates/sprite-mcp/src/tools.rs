@@ -30,6 +30,7 @@ pub const TOOL_NAMES: &[&str] = &[
     "render_preview",
     "read_sprite",
     "inspect_reference",
+    "describe",
     "undo",
     "redo",
     "export",
@@ -55,11 +56,12 @@ pub const INSTRUCTIONS: &str = concat!(
     "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry. All core API signatures are summarized below (no need to dump tools/list unless using an unlisted op). create_sprite/apply_ops automatically report per-layer bounds (x/cx/y/cy), uneven pixels_grid row widths, all missing legend chars in one error, and a 1-line Lint summary.\n",
     "Tools (full schemas in tools/list):\n",
     "- create_sprite: {width, height, name?, color_mode?, palette?, palette_lock?, background?, ops?, ops_path?, ops_jsonc?, legend?, label?, preview?, export?} (ops_path/ops_jsonc may hold the entire request object; rolled back on error)\n",
-    "- apply_ops: {sprite_id, ops | ops_path | ops_jsonc, legend?, label?, preview?, export?} (ops_path/ops_jsonc accepts an ops array or full JSONC request object with sprite_id/legend/ops/label/preview/export)\n",
-    "- render_preview: {sprite_id, frames?, layout?, scale?, style? (\"inspect\"|\"clean\"), background?, rulers?, grid?, checkerboard?, frame_labels?, layers?, include_hidden?, onion?, reference_path?}\n",
+    "- apply_ops: {sprite_id, ops | ops_path | ops_jsonc, legend?, label?, dry_run?, preview?, export?} (dry_run: true validates, previews, and lints without saving; preview accepts reference_path [PNG/JPG/WebP] + optional reference_crop / reference_cell for sprite sheets)\n",
+    "- render_preview: {sprite_id, frames?, layout?, scale?, style? (\"inspect\"|\"clean\"), background?, rulers?, grid?, checkerboard?, frame_labels?, layers?, include_hidden?, onion?, reference_path?, reference_crop?, reference_cell?}\n",
     "- read_sprite: {sprite_id, include?: [\"structure\"|\"palette\"|\"pixels\"|\"lint\"|\"history\"], pixels?: {target, region?, composite?}}\n",
-    "- inspect_reference: {path, sample_points?: [[x,y],...], grid_overlay?: bool} (read-only: returns WxH, content bbox/normalized ratios, estimated pixel-art grid stride, hue-grouped dark->light color ramps with @(nx,ny) centroids, optional 3x3-median eyedropper, and optional ruler-overlaid PNG; never imports pixels)\n",
-    "- undo / redo / delete_sprite: {sprite_id}\n",
+    "- inspect_reference: {path (PNG/JPG/WebP), crop?: {x,y,w,h}, cell?: {cols,rows,col,row}, target_size?: [w,h], sample_points?: [[x,y],...], grid_overlay?: bool} (read-only: slices sheets in-memory, returns bbox/ratios, optional target_size fit + 8-band silhouette widths, pixel-art stride, hue-grouped dark->light color ramps, optional eyedropper & ruler PNG; never imports pixels)\n",
+    "- describe: {op?, family?, query?} (schema-generated op signatures, field details, search, and built-in workflow recipes)\n",
+    "- undo / redo: {sprite_id, steps?: 1..50} | delete_sprite: {sprite_id}\n",
     "- list_sprites: {}\n",
     "- export: {sprite_id, format (\"png\"|\"gif\"|\"sheet\"|\"aseprite\"|\"svg\"), filename? (base name without extension), frames?, layers?, scale?, sheet?}\n",
     "Core ops (points [x,y]; color \"#rrggbb\"|\"#rrggbbaa\"|\"transparent\"|{\"index\":n}; target {\"layer\":name|id,\"frame\"?,\"frames\"?}):\n",
@@ -191,8 +193,10 @@ fn build_tool_definitions() -> Vec<Value> {
         .unwrap_or_default();
     preview_keys.insert("both".into(), json!({ "type": "boolean" }));
     preview_keys.insert("reference_path".into(), json!({ "type": "string" }));
+    preview_keys.insert("reference_crop".into(), json!({ "type": "object" }));
+    preview_keys.insert("reference_cell".into(), json!({ "type": "object" }));
     let preview_param_schema = json!({
-        "description": "true for a default inspect preview, \"both\" for inspect (grid+rulers) and clean previews, or an object of render_preview options plus optional both (bool) and reference_path (local PNG shown side-by-side).",
+        "description": "true for a default inspect preview, \"both\" for inspect (grid+rulers) and clean previews, or an object of render_preview options plus optional both (bool), reference_path (local PNG/JPG/WebP shown side-by-side), and optional reference_crop / reference_cell.",
         "anyOf": [
             { "type": "boolean" },
             { "type": "string", "enum": ["both"] },
@@ -223,8 +227,16 @@ fn build_tool_definitions() -> Vec<Value> {
                 "reference_path".into(),
                 json!({
                     "type": "string",
-                    "description": "Optional local PNG path to place side-by-side beside the preview for visual comparison only (never imported into the sprite)."
+                    "description": "Optional local PNG/JPG/WebP path placed side-by-side (never imported)."
                 }),
+            );
+            props.insert(
+                "reference_crop".into(),
+                json!({ "type": "object", "description": "Optional {x, y, w, h} crop on reference_path." }),
+            );
+            props.insert(
+                "reference_cell".into(),
+                json!({ "type": "object", "description": "Optional {cols, rows, col, row} 0-indexed sheet cell on reference_path." }),
             );
         }
         s
@@ -297,6 +309,10 @@ fn build_tool_definitions() -> Vec<Value> {
                 "type": "string",
                 "maxLength": MAX_LABEL_CHARS,
                 "description": "A name for this undo step, such as \"draw sword\"."
+            },
+            "dry_run": {
+                "type": "boolean",
+                "description": "If true, simulates the batch on an in-memory clone and returns diff, bounds, lint, and optional preview without modifying the sprite, disk file, or undo history."
             },
             "preview": preview_param_schema,
             "export": { "type": "object", "description": "Optional export options run after the batch succeeds." }
@@ -376,11 +392,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         (
             "inspect_reference",
-            "Read-only image info for a local PNG: returns dimensions, foreground bbox/normalized ratios, estimated pixel-art grid stride, hue-grouped dark->light color ramps with @(nx,ny) centroids, optional 3x3-median eyedropper (sample_points), and optional ruler-overlaid PNG (grid_overlay). Never imports pixels.".into(),
+            "Read-only image info for a local PNG/JPG/WebP (with optional crop {x,y,w,h} or sheet cell {cols,rows,col,row} and optional target_size [w,h] proportion + 8-band silhouette profile): returns dimensions, foreground bbox/ratios, estimated pixel-art grid stride, hue-grouped dark->light color ramps, optional 3x3-median eyedropper (sample_points), and optional ruler-overlaid PNG (grid_overlay). Never imports pixels.".into(),
             json!({
                 "type": "object",
                 "properties": {
                     "path": { "type": "string" },
+                    "crop": { "type": "object" },
+                    "cell": { "type": "object" },
+                    "target_size": { "type": "array", "minItems": 2, "maxItems": 2, "items": { "type": "integer" } },
                     "sample_points": { "type": "array", "maxItems": 128, "items": { "type": "array" } },
                     "grid_overlay": { "type": "boolean" }
                 },
@@ -391,29 +410,47 @@ fn build_tool_definitions() -> Vec<Value> {
             false,
         ),
         (
+            "describe",
+            "Schema-generated self-discovery for sprite-engine: look up an exact op signature and fields (op), list an op family (family), search ops/fields/recipes (query), or omit all fields to list families and built-in workflow recipes.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "op": { "type": "string" },
+                    "family": { "type": "string" },
+                    "query": { "type": "string" }
+                },
+                "additionalProperties": false
+            }),
+            true,
+            false,
+        ),
+        (
             "undo",
-            [
-                "Undoes the newest step on a sprite and updates its .aseprite file: one apply_ops batch (or one import into the sprite) per call, so a batch comes back as a whole.",
-                "Use it to back out a batch that looked wrong in its preview instead of drawing over it, then send a corrected batch.",
-                "Returns the label of the step undone, the sprite summary, and the palette as it is now. With nothing left to undo it says so; that is not an error.",
-                "Redo with redo. Applying a new batch after undoing discards the steps that could have been redone. The undo history lives in the running server: it holds the last 100 steps and starts empty when the server restarts (the sprites themselves are kept).",
-                r#"Example: {"sprite_id": "spr_..."}"#,
-            ]
-            .join("\n"),
-            only_sprite_id.clone(),
+            "Undoes the newest step(s) (default steps=1, max 50) and updates the .aseprite file. Returns undone labels, undo/redo depth, summary, and palette.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sprite_id": sprite_id_prop.clone(),
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "required": ["sprite_id"],
+                "additionalProperties": false
+            }),
             false,
             false,
         ),
         (
             "redo",
-            [
-                "Redoes the step most recently undone with undo, restoring that whole batch, and updates the .aseprite file.",
-                "Returns the label of the step redone, the sprite summary, and the palette as it is now. With nothing to redo it says so; that is not an error.",
-                "Redo only works until the next apply_ops: a new batch discards the undone steps.",
-                r#"Example: {"sprite_id": "spr_..."}"#,
-            ]
-            .join("\n"),
-            only_sprite_id.clone(),
+            "Redoes the most recently undone step(s) (default steps=1, max 50) and updates the .aseprite file. Returns redone labels, undo/redo depth, summary, and palette.".into(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "sprite_id": sprite_id_prop,
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "required": ["sprite_id"],
+                "additionalProperties": false
+            }),
             false,
             false,
         ),
@@ -430,14 +467,14 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         (
             "list_sprites",
-            "Lists tracked local sprites, most recently used first: sprite_id, name, path, width, height, frames, layers, created_at, and last_used_at.\nUse it to find a sprite_id from an earlier session, or to pick sprites to delete.\nExample: {}".into(),
+            "Lists tracked local sprites (most recently used first): sprite_id, name, path, dimensions, frames, layers, timestamps.".into(),
             json!({ "type": "object", "properties": {}, "additionalProperties": false }),
             true,
             false,
         ),
         (
             "delete_sprite",
-            "Removes a sprite and its undo history. This cannot be undone. Also deletes its .aseprite file if sprite-engine created it (never deletes files imported from an existing local .aseprite path). Exported files stay.\nExample: {\"sprite_id\": \"spr_...\"}".into(),
+            "Permanently removes a sprite, its undo history, and its owned .aseprite file (never deletes imported external .aseprite files).".into(),
             only_sprite_id,
             false,
             true,
@@ -486,46 +523,9 @@ fn dispatch_tool(store: &mut LocalStore, name: &str, args: Value) -> Result<Valu
         "render_preview" => handle_render_preview(store, obj),
         "read_sprite" => handle_read_sprite(store, obj),
         "inspect_reference" => handle_inspect_reference(obj),
-        "undo" => {
-            check_only_sprite_id(obj)?;
-            let id = sprite_id_of(obj)?;
-            let out = store.undo(&id)?;
-            let head = if out.changed {
-                format!("Undid \"{}\".", out.label.unwrap_or_default())
-            } else {
-                "Nothing to undo.".into()
-            };
-            let mut lines = Vec::new();
-            if out.reloaded_from_disk {
-                lines.push("Note: reloaded external edits from the .aseprite file on disk as a new undo step.".into());
-            }
-            lines.push(head);
-            lines.push(format!("Sprite: {}", summary_line(&out.summary)));
-            if out.changed {
-                lines.push(palette_line(&out.summary));
-            }
-            Ok(text_result(&lines))
-        }
-        "redo" => {
-            check_only_sprite_id(obj)?;
-            let id = sprite_id_of(obj)?;
-            let out = store.redo(&id)?;
-            let head = if out.changed {
-                format!("Redid \"{}\".", out.label.unwrap_or_default())
-            } else {
-                "Nothing to redo.".into()
-            };
-            let mut lines = Vec::new();
-            if out.reloaded_from_disk {
-                lines.push("Note: reloaded external edits from the .aseprite file on disk.".into());
-            }
-            lines.push(head);
-            lines.push(format!("Sprite: {}", summary_line(&out.summary)));
-            if out.changed {
-                lines.push(palette_line(&out.summary));
-            }
-            Ok(text_result(&lines))
-        }
+        "describe" => handle_describe(obj),
+        "undo" => handle_undo_redo(store, obj, true),
+        "redo" => handle_undo_redo(store, obj, false),
         "export" => handle_export(store, obj),
         "list_sprites" => {
             if !obj.is_empty() {
@@ -827,11 +827,141 @@ fn strip_jsonc(input: &str) -> String {
     quoted
 }
 
+/// Pixel crop rectangle applied to a reference image.
+#[derive(Clone, Copy)]
+struct RefCrop {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+/// 0-indexed grid cell crop applied to a multi-character reference sprite sheet.
+#[derive(Clone, Copy)]
+struct RefCell {
+    cols: u32,
+    rows: u32,
+    col: u32,
+    row: u32,
+}
+
+fn parse_ref_crop(v: Option<&Value>, field: &str) -> Result<Option<RefCrop>, StoreError> {
+    let Some(val) = v else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| StoreError::invalid_input(format!("\"{field}\" must be an object {{x, y, w, h}}.")))?;
+    let get_i32 = |k: &str| -> Result<i32, StoreError> {
+        obj.get(k)
+            .and_then(Value::as_i64)
+            .map(|n| n as i32)
+            .ok_or_else(|| StoreError::invalid_input(format!("\"{field}.{k}\" must be an integer.")))
+    };
+    let (x, y, w, h) = (get_i32("x")?, get_i32("y")?, get_i32("w")?, get_i32("h")?);
+    if w <= 0 || h <= 0 {
+        return Err(StoreError::invalid_input(format!("\"{field}\" w and h must be > 0.")));
+    }
+    Ok(Some(RefCrop { x, y, w, h }))
+}
+
+fn parse_ref_cell(v: Option<&Value>, field: &str) -> Result<Option<RefCell>, StoreError> {
+    let Some(val) = v else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| StoreError::invalid_input(format!("\"{field}\" must be an object {{cols, rows, col, row}}.")))?;
+    let get_u32 = |k: &str| -> Result<u32, StoreError> {
+        obj.get(k)
+            .and_then(Value::as_u64)
+            .map(|n| n as u32)
+            .ok_or_else(|| StoreError::invalid_input(format!("\"{field}.{k}\" must be a non-negative integer.")))
+    };
+    let (cols, rows, col, row) = (get_u32("cols")?, get_u32("rows")?, get_u32("col")?, get_u32("row")?);
+    if cols == 0 || rows == 0 {
+        return Err(StoreError::invalid_input(format!("\"{field}\" cols and rows must be >= 1.")));
+    }
+    if col >= cols || row >= rows {
+        return Err(StoreError::invalid_input(format!(
+            "\"{field}\" col ({col}) must be < cols ({cols}) and row ({row}) must be < rows ({rows})."
+        )));
+    }
+    Ok(Some(RefCell { cols, rows, col, row }))
+}
+
+/// Decodes a local PNG, JPEG, or WebP reference image into a `CanvasBuffer`, applying optional
+/// pixel `crop` or grid `cell` slicing in memory. Never imports pixels into any sprite.
+fn load_reference_canvas(
+    path: &str,
+    crop: Option<RefCrop>,
+    cell: Option<RefCell>,
+) -> Result<CanvasBuffer, StoreError> {
+    if crop.is_some() && cell.is_some() {
+        return Err(StoreError::invalid_input(
+            "Give at most one of crop/reference_crop or cell/reference_cell.",
+        ));
+    }
+    let bytes = std::fs::read(path)
+        .map_err(|e| StoreError::invalid_input(format!("Cannot read reference \"{path}\": {e}")))?;
+    let full = match decode_png_canvas(&bytes) {
+        Ok(buf) => buf,
+        Err(_) => {
+            let dyn_img = image::load_from_memory(&bytes).map_err(|e| {
+                StoreError::invalid_input(format!(
+                    "Reference \"{path}\" must be a valid PNG, JPEG, or WebP image: {e}"
+                ))
+            })?;
+            let rgba = dyn_img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let mut buf = CanvasBuffer::new(w, h)
+                .map_err(|e| StoreError::internal(format!("Could not allocate reference buffer: {e}")))?;
+            for (y, row) in rgba.rows().enumerate() {
+                for (x, p) in row.enumerate() {
+                    buf.set_pixel(x as i32, y as i32, Rgba::new(p[0], p[1], p[2], p[3]));
+                }
+            }
+            buf
+        }
+    };
+    let (fw, fh) = (full.width() as i32, full.height() as i32);
+    let rect = if let Some(c) = crop {
+        let x0 = c.x.clamp(0, fw.saturating_sub(1));
+        let y0 = c.y.clamp(0, fh.saturating_sub(1));
+        let x1 = (c.x + c.w).clamp(x0 + 1, fw);
+        let y1 = (c.y + c.h).clamp(y0 + 1, fh);
+        Some((x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
+    } else if let Some(c) = cell {
+        let x0 = ((c.col as i64 * fw as i64) / c.cols as i64) as i32;
+        let x1 = (((c.col + 1) as i64 * fw as i64) / c.cols as i64) as i32;
+        let y0 = ((c.row as i64 * fh as i64) / c.rows as i64) as i32;
+        let y1 = (((c.row + 1) as i64 * fh as i64) / c.rows as i64) as i32;
+        Some((x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32))
+    } else {
+        None
+    };
+    let Some((x0, y0, cw, ch)) = rect else {
+        return Ok(full);
+    };
+    let mut sub = CanvasBuffer::new(cw, ch)
+        .map_err(|e| StoreError::internal(format!("Could not allocate cropped reference buffer: {e}")))?;
+    for y in 0..ch as i32 {
+        for x in 0..cw as i32 {
+            sub.set_pixel(x, y, full.get_pixel(x0 + x, y0 + y));
+        }
+    }
+    Ok(sub)
+}
+
 /// Parsed preview configuration for `apply_ops` and `create_sprite` batches.
 struct BatchPreviewSpec {
     primary: PreviewOptions,
     both: bool,
     reference_path: Option<String>,
+    reference_crop: Option<RefCrop>,
+    reference_cell: Option<RefCell>,
 }
 
 fn batch_preview_of(obj: &Map<String, Value>) -> Result<Option<BatchPreviewSpec>, StoreError> {
@@ -841,6 +971,8 @@ fn batch_preview_of(obj: &Map<String, Value>) -> Result<Option<BatchPreviewSpec>
             primary: PreviewOptions::default(),
             both: false,
             reference_path: None,
+            reference_crop: None,
+            reference_cell: None,
         })),
         Some(Value::String(s)) if s == "both" => Ok(Some(BatchPreviewSpec {
             primary: PreviewOptions {
@@ -849,6 +981,8 @@ fn batch_preview_of(obj: &Map<String, Value>) -> Result<Option<BatchPreviewSpec>
             },
             both: true,
             reference_path: None,
+            reference_crop: None,
+            reference_cell: None,
         })),
         Some(Value::Object(m)) => {
             let mut copy = m.clone();
@@ -864,10 +998,12 @@ fn batch_preview_of(obj: &Map<String, Value>) -> Result<Option<BatchPreviewSpec>
                 Some(Value::String(s)) => Some(s),
                 Some(_) => {
                     return Err(StoreError::invalid_input(
-                        "\"preview.reference_path\" must be a string path to a local PNG image.",
+                        "\"preview.reference_path\" must be a string path to a local PNG/JPG/WebP image.",
                     ))
                 }
             };
+            let reference_crop = parse_ref_crop(copy.remove("reference_crop").as_ref(), "preview.reference_crop")?;
+            let reference_cell = parse_ref_cell(copy.remove("reference_cell").as_ref(), "preview.reference_cell")?;
             if copy.get("style").and_then(Value::as_str) == Some("both") {
                 both = true;
                 copy.insert("style".into(), Value::String("inspect".into()));
@@ -881,10 +1017,12 @@ fn batch_preview_of(obj: &Map<String, Value>) -> Result<Option<BatchPreviewSpec>
                 primary,
                 both,
                 reference_path,
+                reference_crop,
+                reference_cell,
             }))
         }
         Some(_) => Err(StoreError::invalid_input(
-            "\"preview\" must be true, \"both\", or an object of render_preview options (plus optional both, reference_path).",
+            "\"preview\" must be true, \"both\", or an object of render_preview options (plus optional both, reference_path, reference_crop, reference_cell).",
         )),
     }
 }
@@ -1063,11 +1201,14 @@ fn load_ops_and_legend(
     Ok((ops_val, batch_legend))
 }
 
-fn with_side_by_side_ref(png_bytes: &[u8], ref_path: &str, scale: u8) -> Result<(Vec<u8>, String), StoreError> {
-    let ref_bytes = std::fs::read(ref_path)
-        .map_err(|e| StoreError::invalid_input(format!("Cannot read reference_path \"{ref_path}\": {e}")))?;
-    let ref_buf = decode_png_canvas(&ref_bytes)
-        .map_err(|e| StoreError::invalid_input(format!("reference_path must be a valid PNG: {e}")))?;
+fn with_side_by_side_ref(
+    png_bytes: &[u8],
+    ref_path: &str,
+    crop: Option<RefCrop>,
+    cell: Option<RefCell>,
+    scale: u8,
+) -> Result<(Vec<u8>, String), StoreError> {
+    let ref_buf = load_reference_canvas(ref_path, crop, cell)?;
     let prev_buf = decode_png_canvas(png_bytes)
         .map_err(|e| StoreError::internal(format!("Failed to decode rendered preview PNG: {e}")))?;
     let combined = compose_side_by_side(&prev_buf, &ref_buf)?;
@@ -1129,14 +1270,81 @@ fn handle_create_sprite(store: &mut LocalStore, obj: &Map<String, Value>) -> Res
 fn handle_apply_ops(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     let merged = expand_ops_envelope(obj)?;
     for k in merged.keys() {
-        if !matches!(k.as_str(), "sprite_id" | "ops" | "ops_path" | "ops_jsonc" | "legend" | "label" | "preview" | "export") {
+        if !matches!(k.as_str(), "sprite_id" | "ops" | "ops_path" | "ops_jsonc" | "legend" | "label" | "dry_run" | "preview" | "export") {
             return Err(StoreError::invalid_input(format!(
-                "Unknown field \"{k}\" in apply_ops. The fields are sprite_id, ops, ops_path, ops_jsonc, legend, label, preview, export."
+                "Unknown field \"{k}\" in apply_ops. The fields are sprite_id, ops, ops_path, ops_jsonc, legend, label, dry_run, preview, export."
             )));
         }
     }
     let id = sprite_id_of(&merged)?;
     apply_ops_to_sprite(store, &id, &merged, None)
+}
+
+/// Simple edit distance for suggesting closest valid op names on typos.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+/// Enriches a failed `parse_ops` error with the exact schema-generated op signature (or closest
+/// matching op names + signatures when the op name itself is unknown) so agents recover in 1 turn.
+fn enrich_ops_parse_error(ops_val: &Value, mut err: StoreError) -> StoreError {
+    let Some(idx) = err.op_index else {
+        return err;
+    };
+    let Some(op_name) = ops_val
+        .as_array()
+        .and_then(|arr| arr.get(idx))
+        .and_then(|v| v.get("op"))
+        .and_then(Value::as_str)
+    else {
+        return err;
+    };
+    let root = serde_json::to_value(engine_schema()).unwrap_or(Value::Null);
+    let Some(defs) = root.get("definitions").and_then(Value::as_object) else {
+        return err;
+    };
+    let shared = shared_field_forms(defs);
+    let names = schema_op_names(defs);
+    if names.contains(&op_name) {
+        let sig = op_signature(defs, &shared, op_name);
+        err.message = format!("{}\nSignature: {sig}", err.message);
+    } else {
+        let mut ranked: Vec<(usize, &str)> = names
+            .iter()
+            .map(|&cand| {
+                let sub_bonus = usize::from(cand.contains(op_name) || op_name.contains(cand));
+                let dist = edit_distance(op_name, cand).saturating_sub(sub_bonus * 3);
+                (dist, cand)
+            })
+            .collect();
+        ranked.sort_by_key(|&(d, n)| (d, n));
+        let suggestions: Vec<String> = ranked
+            .into_iter()
+            .take(3)
+            .filter(|&(d, _)| d <= 6)
+            .map(|(_, cand)| op_signature(defs, &shared, cand))
+            .collect();
+        if !suggestions.is_empty() {
+            err.message = format!(
+                "{}\nDid you mean:\n  - {}",
+                err.message,
+                suggestions.join("\n  - ")
+            );
+        }
+    }
+    err
 }
 
 fn collect_uneven_grid_notes(ops_val: &Value) -> Vec<String> {
@@ -1191,11 +1399,21 @@ fn apply_ops_to_sprite(
     let cached_legend = store.sprite_legend(id).cloned();
     let (ops_val, batch_legend) = load_ops_and_legend(obj, cached_legend.as_ref())?;
     let uneven_notes = collect_uneven_grid_notes(&ops_val);
-    let ops = parse_ops(&ops_val.to_string())?;
+    let ops = parse_ops(&ops_val.to_string()).map_err(|e| enrich_ops_parse_error(&ops_val, e.into()))?;
     let label = opt_str(obj, "label")?;
+    let dry_run = match obj.get("dry_run") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(StoreError::invalid_input("\"dry_run\" must be a boolean.")),
+    };
     let export_opts = match obj.get("export") {
         None | Some(Value::Null) => None,
-        Some(Value::Object(exp_obj)) => Some(parse_export_options(exp_obj)?),
+        Some(Value::Object(exp_obj)) => {
+            if dry_run {
+                return Err(StoreError::invalid_input("\"export\" cannot be combined with \"dry_run\": true."));
+            }
+            Some(parse_export_options(exp_obj)?)
+        }
         Some(_) => {
             return Err(StoreError::invalid_input(
                 "\"export\" must be an object matching the export tool options.",
@@ -1221,10 +1439,76 @@ fn apply_ops_to_sprite(
     }
     let primary_opts = batch_preview.as_ref().map(|p| &p.primary);
 
+    if dry_run {
+        let clean_opts = batch_preview.as_ref().filter(|bp| bp.both).map(|bp| PreviewOptions {
+            style: sprite_engine::render::PreviewStyle::Clean,
+            scale: if bp.reference_path.is_some() { bp.primary.scale } else { None },
+            frames: bp.primary.frames.clone(),
+            layout: bp.primary.layout,
+            background: bp.primary.background.clone(),
+            layers: bp.primary.layers.clone(),
+            include_hidden: bp.primary.include_hidden,
+            ..PreviewOptions::default()
+        });
+        let dr = store.dry_run_ops(id, &ops, label, primary_opts, clean_opts.as_ref())?;
+        let mut lines = vec![format!(
+            "[DRY RUN — nothing saved] Simulated {} operation{}.",
+            dr.result.applied,
+            if dr.result.applied == 1 { "" } else { "s" }
+        )];
+        if !dr.result.created.is_empty() {
+            let created_json = serde_json::to_string(&dr.result.created).unwrap_or_default();
+            lines.push(format!("Would create: {created_json}"));
+        }
+        lines.extend(report_lines(&dr.result.report));
+        lines.extend(uneven_notes);
+        lines.push(format!("Sprite (simulated): {}", summary_line(&dr.result.summary)));
+        if !dr.bounds.is_empty() {
+            lines.push("Layer bounds (frame 0, simulated):".into());
+            for (name, [x0, y0, x1, y1]) in dr.bounds {
+                let w = x1 - x0 + 1;
+                let h = y1 - y0 + 1;
+                let cx = (x0 + x1) as f32 / 2.0;
+                let cy = (y0 + y1) as f32 / 2.0;
+                lines.push(format!("  {name}: x={x0}..{x1} (w={w}, cx={cx:.1}) y={y0}..{y1} (h={h}, cy={cy:.1})"));
+            }
+        }
+        if let Some(lint) = dr.lint {
+            lines.push(format_compact_lint_line(None, id, &lint));
+        }
+        let mut content = Vec::new();
+        if let (Some(img), Some(bp)) = (dr.preview, batch_preview) {
+            if bp.both {
+                if let (Some(clean_img), Some(ref_path)) = (dr.clean_preview.as_ref(), bp.reference_path.as_deref()) {
+                    if let Ok(ref_buf) = load_reference_canvas(ref_path, bp.reference_crop, bp.reference_cell) {
+                        if let (Ok(ib), Ok(cb)) = (decode_png_canvas(&img.png), decode_png_canvas(&clean_img.png)) {
+                            let top_pad = ib.height().saturating_sub(cb.height());
+                            if let Ok(combined) = compose_triptych(&ib, &cb, &ref_buf, top_pad, img.scale) {
+                                if let Ok(enc) = encode_png_compact(&combined) {
+                                    content.push(json!({ "type": "image", "data": STANDARD.encode(&enc), "mimeType": "image/png" }));
+                                    lines.push(format!("Dry-run triptych: {}x{} PNG (scale {}).", combined.width(), combined.height(), img.scale));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                    lines.push(preview_line(&img));
+                }
+            } else {
+                content.push(json!({ "type": "image", "data": STANDARD.encode(&img.png), "mimeType": "image/png" }));
+                lines.push(preview_line(&img));
+            }
+        }
+        content.push(json!({ "type": "text", "text": lines.join("\n") }));
+        return Ok(json!({ "content": content }));
+    }
+
     let outcome = store.apply_ops(id, &ops, label, primary_opts)?;
     if let Some(bl) = &batch_legend {
         store.update_sprite_legend(id, bl);
     }
+    let (undo_depth, redo_depth) = store.history_depth(id);
     let mut lines = header_lines.unwrap_or_default();
     if outcome.reloaded_from_disk {
         lines.push(RELOAD_NOTE.into());
@@ -1232,7 +1516,7 @@ fn apply_ops_to_sprite(
     let label_str = label.map(|l| format!(" \"{l}\"")).unwrap_or_default();
     let n = outcome.result.applied;
     lines.push(format!(
-        "Applied {n} operation{} as one undo step{label_str}.",
+        "Applied {n} operation{} as one undo step{label_str}. (History: undo={undo_depth}, redo={redo_depth})",
         if n == 1 { "" } else { "s" }
     ));
     if !outcome.result.created.is_empty() {
@@ -1265,7 +1549,7 @@ fn apply_ops_to_sprite(
     if let (Some(img), Some(bp)) = (outcome.preview, batch_preview) {
         if !bp.both {
             if let Some(ref_path) = &bp.reference_path {
-                match with_side_by_side_ref(&img.png, ref_path, img.scale) {
+                match with_side_by_side_ref(&img.png, ref_path, bp.reference_crop, bp.reference_cell, img.scale) {
                     Ok((encoded, desc)) => {
                         content.push(json!({ "type": "image", "data": STANDARD.encode(&encoded), "mimeType": "image/png" }));
                         lines.push(desc);
@@ -1295,12 +1579,7 @@ fn apply_ops_to_sprite(
             match store.render_preview(id, &clean_opts) {
                 Ok((clean_img, _, _)) => {
                     if let Some(ref_path) = &bp.reference_path {
-                        let ref_res = std::fs::read(ref_path)
-                            .map_err(|e| StoreError::invalid_input(format!("Cannot read reference_path \"{ref_path}\": {e}")))
-                            .and_then(|bytes| {
-                                decode_png_canvas(&bytes)
-                                    .map_err(|e| StoreError::invalid_input(format!("reference_path must be a valid PNG: {e}")))
-                            });
+                        let ref_res = load_reference_canvas(ref_path, bp.reference_crop, bp.reference_cell);
                         match ref_res {
                             Ok(ref_buf) => {
                                 let inspect_buf = decode_png_canvas(&img.png)
@@ -1457,10 +1736,12 @@ fn handle_render_preview(
         Some(Value::String(s)) => Some(s),
         Some(_) => {
             return Err(StoreError::invalid_input(
-                "\"reference_path\" must be a string path to a local PNG image.",
+                "\"reference_path\" must be a string path to a local PNG/JPG/WebP image.",
             ))
         }
     };
+    let reference_crop = parse_ref_crop(opts_obj.remove("reference_crop").as_ref(), "reference_crop")?;
+    let reference_cell = parse_ref_cell(opts_obj.remove("reference_cell").as_ref(), "reference_cell")?;
     let opts: PreviewOptions = if opts_obj.is_empty() {
         PreviewOptions::default()
     } else {
@@ -1472,7 +1753,7 @@ fn handle_render_preview(
         lines.push("Note: reloaded external edits from the .aseprite file on disk as a new undo step.".into());
     }
     let final_png = if let Some(ref_path) = reference_path {
-        let (encoded, desc) = with_side_by_side_ref(&img.png, &ref_path, img.scale)?;
+        let (encoded, desc) = with_side_by_side_ref(&img.png, &ref_path, reference_crop, reference_cell, img.scale)?;
         lines.push(desc);
         encoded
     } else {
@@ -1718,18 +1999,274 @@ fn strip_deep_descriptions(node: &mut Value, depth: usize) {
     }
 }
 
+fn format_compact_lint_line(
+    mut store: Option<&mut LocalStore>,
+    id: &str,
+    lint: &sprite_engine::lint::LintReport,
+) -> String {
+    let mut issues = Vec::new();
+    if lint.off_palette_count > 0 {
+        let ex: Vec<String> = lint.off_palette.iter().take(4).cloned().collect();
+        issues.push(format!("{} off-palette [{}]", lint.off_palette_count, ex.join(", ")));
+    }
+    if !lint.near_duplicate_colors.is_empty() {
+        let ex: Vec<String> = lint
+            .near_duplicate_colors
+            .iter()
+            .take(3)
+            .map(|[a, b]| format!("{a}~{b}"))
+            .collect();
+        issues.push(format!("{} near-dup [{}]", lint.near_duplicate_colors.len(), ex.join(", ")));
+    }
+    let mut fmt_pt = |p: &sprite_engine::lint::FramePixel| -> String {
+        if let Some(st) = store.as_deref_mut() {
+            if let Some(layer) = st.topmost_layer_at(id, p.frame, p.x, p.y) {
+                return format!("({},{})@{layer}", p.x, p.y);
+            }
+        }
+        format!("({},{})", p.x, p.y)
+    };
+    if lint.isolated_pixel_count > 0 {
+        let ex: Vec<String> = lint.isolated_pixels.iter().take(4).map(&mut fmt_pt).collect();
+        issues.push(format!("{} isolated [{}]", lint.isolated_pixel_count, ex.join(", ")));
+    }
+    if lint.edge_bump_count > 0 {
+        let ex: Vec<String> = lint.edge_bumps.iter().take(4).map(&mut fmt_pt).collect();
+        issues.push(format!("{} edge bumps [{}]", lint.edge_bump_count, ex.join(", ")));
+    }
+    if lint.banding_count > 0 {
+        let ex: Vec<String> = lint.banding.iter().take(4).map(&mut fmt_pt).collect();
+        issues.push(format!("{} banding [{}]", lint.banding_count, ex.join(", ")));
+    }
+    if lint.pinhole_count > 0 {
+        let ex: Vec<String> = lint.pinholes.iter().take(4).map(|p| format!("({},{})", p.x, p.y)).collect();
+        issues.push(format!(
+            "{} pinhole{} [{}]",
+            lint.pinhole_count,
+            if lint.pinhole_count == 1 { "" } else { "s" },
+            ex.join(", ")
+        ));
+    }
+    if lint.partial_alpha_pixels > 0 {
+        issues.push(format!("{} partial-alpha px", lint.partial_alpha_pixels));
+    }
+    if issues.is_empty() {
+        format!("Lint: clean ({} colors).", lint.colors)
+    } else {
+        format!("Lint: {} colors ({}).", lint.colors, issues.join("; "))
+    }
+}
+
+fn handle_undo_redo(
+    store: &mut LocalStore,
+    obj: &Map<String, Value>,
+    is_undo: bool,
+) -> Result<Value, StoreError> {
+    for k in obj.keys() {
+        if k != "sprite_id" && k != "steps" {
+            return Err(StoreError::invalid_input(format!(
+                "Unknown field \"{k}\"; accepted fields are sprite_id and optional steps (1..50)."
+            )));
+        }
+    }
+    let id = sprite_id_of(obj)?;
+    let steps = match obj.get("steps") {
+        None | Some(Value::Null) => 1usize,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| StoreError::invalid_input("\"steps\" must be an integer between 1 and 50."))?;
+            if !(1..=50).contains(&n) {
+                return Err(StoreError::invalid_input("\"steps\" must be between 1 and 50."));
+            }
+            n as usize
+        }
+    };
+    let out = if is_undo {
+        store.undo_steps(&id, steps)?
+    } else {
+        store.redo_steps(&id, steps)?
+    };
+    let verb = if is_undo { "Undid" } else { "Redid" };
+    let head = if out.labels.is_empty() {
+        if is_undo { "Nothing to undo.".into() } else { "Nothing to redo.".into() }
+    } else if out.labels.len() == 1 {
+        format!("{verb} \"{}\". (History: undo={}, redo={})", out.labels[0], out.undo_depth, out.redo_depth)
+    } else {
+        let joined: Vec<String> = out.labels.iter().map(|l| format!("\"{l}\"")).collect();
+        format!(
+            "{verb} {} steps [{}]. (History: undo={}, redo={})",
+            out.labels.len(),
+            joined.join(", "),
+            out.undo_depth,
+            out.redo_depth
+        )
+    };
+    let mut lines = Vec::new();
+    if out.reloaded_from_disk {
+        lines.push("Note: reloaded external edits from the .aseprite file on disk.".into());
+    }
+    lines.push(head);
+    lines.push(format!("Sprite: {}", summary_line(&out.summary)));
+    if !out.labels.is_empty() {
+        lines.push(palette_line(&out.summary));
+    }
+    Ok(text_result(&lines))
+}
+
+fn handle_describe(obj: &Map<String, Value>) -> Result<Value, StoreError> {
+    for k in obj.keys() {
+        if !matches!(k.as_str(), "op" | "family" | "query") {
+            return Err(StoreError::invalid_input(format!(
+                "Unknown field \"{k}\" in describe. Fields are op, family, query."
+            )));
+        }
+    }
+    let root = serde_json::to_value(engine_schema()).unwrap_or(Value::Null);
+    let defs = root
+        .get("definitions")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let shared = shared_field_forms(&defs);
+
+    if let Some(op_name) = opt_str(obj, "op")? {
+        let names = schema_op_names(&defs);
+        if !names.contains(&op_name) {
+            let mut ranked: Vec<(usize, &str)> = names
+                .iter()
+                .map(|&cand| (edit_distance(op_name, cand), cand))
+                .collect();
+            ranked.sort_by_key(|&(d, n)| (d, n));
+            let near: Vec<&str> = ranked.into_iter().take(4).map(|(_, n)| n).collect();
+            return Err(StoreError::invalid_input(format!(
+                "Unknown op \"{op_name}\". Closest ops: {}.",
+                near.join(", ")
+            )));
+        }
+        let sig = op_signature(&defs, &shared, op_name);
+        let family_info = OP_FAMILIES
+            .iter()
+            .find(|(_, ops, _)| ops.contains(&op_name))
+            .map(|(fam, _, hint)| format!("Family: {fam} ({hint})"))
+            .unwrap_or_default();
+        let variant = op_variants(&defs)
+            .iter()
+            .find(|v| variant_name(v) == Some(op_name))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mut field_lines = Vec::new();
+        if let Some(props) = variant.get("properties").and_then(Value::as_object) {
+            let required: HashSet<&str> = variant
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let mut keys: Vec<&String> = props.keys().filter(|k| k.as_str() != "op").collect();
+            keys.sort_by_key(|k| (!required.contains(k.as_str()), field_rank(k)));
+            for k in keys {
+                let form = schema_form(&defs, &props[k], 0);
+                let req = if required.contains(k.as_str()) { "required" } else { "optional" };
+                let desc = props[k]
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(|d| format!(" — {d}"))
+                    .unwrap_or_default();
+                field_lines.push(format!("  - {k} ({req}): {form}{desc}"));
+            }
+        }
+        let mut lines = vec![format!("Op: {sig}")];
+        if !family_info.is_empty() {
+            lines.push(family_info);
+        }
+        if !field_lines.is_empty() {
+            lines.push("Fields:".into());
+            lines.extend(field_lines);
+        }
+        return Ok(text_result(&lines));
+    }
+
+    if let Some(fam_q) = opt_str(obj, "family")? {
+        let q = fam_q.to_ascii_lowercase();
+        let matches: Vec<_> = OP_FAMILIES
+            .iter()
+            .filter(|(fam, _, _)| fam.to_ascii_lowercase().contains(&q))
+            .collect();
+        if matches.is_empty() {
+            let all: Vec<&str> = OP_FAMILIES.iter().map(|(f, _, _)| *f).collect();
+            return Err(StoreError::invalid_input(format!(
+                "Unknown family \"{fam_q}\". Families: {}.",
+                all.join(", ")
+            )));
+        }
+        let mut lines = Vec::new();
+        for (fam, ops, hint) in matches {
+            lines.push(format!("Family \"{fam}\" — {hint}:"));
+            for &op in *ops {
+                lines.push(format!("  - {}", op_signature(&defs, &shared, op)));
+            }
+        }
+        return Ok(text_result(&lines));
+    }
+
+    if let Some(query) = opt_str(obj, "query")? {
+        let q = query.to_ascii_lowercase();
+        let mut lines = Vec::new();
+        for (fam, ops, hint) in OP_FAMILIES {
+            for &op in *ops {
+                let sig = op_signature(&defs, &shared, op);
+                if op.to_ascii_lowercase().contains(&q)
+                    || sig.to_ascii_lowercase().contains(&q)
+                    || fam.to_ascii_lowercase().contains(&q)
+                    || hint.to_ascii_lowercase().contains(&q)
+                {
+                    lines.push(format!("[{fam}] {sig}"));
+                }
+            }
+        }
+        if lines.is_empty() {
+            lines.push(format!("No ops matched \"{query}\". Call describe({{}}) to list all families and recipes."));
+        }
+        return Ok(text_result(&lines));
+    }
+
+    let mut lines = vec!["Sprite Engine op families (call describe({\"op\": \"...\"}) or describe({\"family\": \"...\"}) for details):".into()];
+    for (fam, ops, hint) in OP_FAMILIES {
+        lines.push(format!("- {fam} ({} ops): {} — {hint}", ops.len(), ops.join(", ")));
+    }
+    lines.push("Built-in workflow recipes:".into());
+    lines.push("1. Reference-guided character (zero external scripts): inspect_reference({path, cell?, target_size: [64,64], grid_overlay: true}) -> create_sprite({width:64, height:64, palette, ops, preview: {both:true, reference_path, reference_cell?}}) -> refine with apply_ops until Lint is clean.".into());
+    lines.push("2. Multi-frame animation: draw Frame 0 across named body-part layers -> add_frame(copy: true) + move/pixels_grid per frame -> add_tag(name, from, to) -> render_preview({frames: \"all\", layout: \"strip\", scale: 2, style: \"clean\"}).".into());
+    lines.push("3. Safe experimentation: pass dry_run: true to apply_ops to inspect changed bounds, lint, and preview before committing; undo({sprite_id, steps: N}) rolls back N batches cleanly.".into());
+    Ok(text_result(&lines))
+}
+
 fn handle_inspect_reference(obj: &Map<String, Value>) -> Result<Value, StoreError> {
     for k in obj.keys() {
-        if !matches!(k.as_str(), "path" | "sample_points" | "grid_overlay") {
+        if !matches!(k.as_str(), "path" | "crop" | "cell" | "target_size" | "sample_points" | "grid_overlay") {
             return Err(StoreError::invalid_input(format!(
-                "Unknown field \"{k}\" in inspect_reference. Fields are path, sample_points, grid_overlay."
+                "Unknown field \"{k}\" in inspect_reference. Fields are path, crop, cell, target_size, sample_points, grid_overlay."
             )));
         }
     }
     let path_str = obj
         .get("path")
         .and_then(Value::as_str)
-        .ok_or_else(|| StoreError::invalid_input("\"path\" is required and must be a string PNG path."))?;
+        .ok_or_else(|| StoreError::invalid_input("\"path\" is required and must be a string PNG/JPG/WebP path."))?;
+    let crop = parse_ref_crop(obj.get("crop"), "crop")?;
+    let cell = parse_ref_cell(obj.get("cell"), "cell")?;
+    let target_size = match obj.get("target_size") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) if arr.len() == 2 => {
+            let tw = arr[0].as_i64().ok_or_else(|| StoreError::invalid_input("target_size must be [w, h] integers."))? as i32;
+            let th = arr[1].as_i64().ok_or_else(|| StoreError::invalid_input("target_size must be [w, h] integers."))? as i32;
+            if !(1..=1024).contains(&tw) || !(1..=1024).contains(&th) {
+                return Err(StoreError::invalid_input("target_size dimensions must be in 1..=1024."));
+            }
+            Some([tw, th])
+        }
+        Some(_) => return Err(StoreError::invalid_input("\"target_size\" must be [width, height] integers.")),
+    };
     let mut sample_points: Vec<[i32; 2]> = Vec::new();
     if let Some(sp_val) = obj.get("sample_points") {
         match sp_val {
@@ -1758,11 +2295,8 @@ fn handle_inspect_reference(obj: &Map<String, Value>) -> Result<Value, StoreErro
         }
     }
     let grid_overlay = obj.get("grid_overlay").and_then(Value::as_bool).unwrap_or(false);
-    let bytes = std::fs::read(path_str)
-        .map_err(|e| StoreError::invalid_input(format!("Cannot read path \"{path_str}\": {e}")))?;
-    let buf = decode_png_canvas(&bytes)
-        .map_err(|e| StoreError::invalid_input(format!("inspect_reference requires a valid PNG: {e}")))?;
-    let (summary, bbox) = summarize_reference_with_bbox(&buf, &sample_points);
+    let buf = load_reference_canvas(path_str, crop, cell)?;
+    let (summary, bbox) = summarize_reference_with_bbox(&buf, &sample_points, target_size);
     let mut content = Vec::new();
     if grid_overlay {
         let png = render_reference_with_rulers(&buf, bbox)?;
@@ -1872,9 +2406,14 @@ fn rgb_to_hue_group(r: u8, g: u8, b: u8) -> &'static str {
     }
 }
 
-/// Returns neutral read-only metadata (size, foreground bbox/ratios, estimated pixel-art stride,
-/// hue-grouped dark->light color ramps, optional 3x3-median eyedropper samples) of a reference PNG.
-fn summarize_reference_with_bbox(buf: &CanvasBuffer, sample_points: &[[i32; 2]]) -> (String, Option<[i32; 4]>) {
+/// Returns neutral read-only metadata (size, foreground bbox/ratios, optional target_size fit +
+/// 8-band silhouette width profile, estimated pixel-art stride, hue-grouped dark->light color
+/// ramps, optional 3x3-median eyedropper samples) of a reference image.
+fn summarize_reference_with_bbox(
+    buf: &CanvasBuffer,
+    sample_points: &[[i32; 2]],
+    target_size: Option<[i32; 2]>,
+) -> (String, Option<[i32; 4]>) {
     let (w, h) = (buf.width() as i32, buf.height() as i32);
     let bg = buf.get_pixel(0, 0);
     let bg_dist = |p: Rgba| -> i32 {
@@ -2084,6 +2623,51 @@ fn summarize_reference_with_bbox(buf: &CanvasBuffer, sample_points: &[[i32; 2]])
             }
             (None, None) => {
                 out.push("Estimated pixel grid: none detected (smooth or native 1x).".into());
+            }
+        }
+        if let Some([tw, th]) = target_size {
+            // Map the foreground bbox aspect-preservingly onto target_size with ~6% breathing margin.
+            let pad_x = ((tw as f32) * 0.06).round().max(1.0);
+            let pad_y = ((th as f32) * 0.06).round().max(1.0);
+            let avail_w = (tw as f32 - 2.0 * pad_x).max(1.0);
+            let avail_h = (th as f32 - 2.0 * pad_y).max(1.0);
+            let scale = (avail_w / bw.max(1) as f32).min(avail_h / bh.max(1) as f32);
+            let fit_w = (bw as f32 * scale).round().max(1.0) as i32;
+            let fit_h = (bh as f32 * scale).round().max(1.0) as i32;
+            let tx0 = ((tw - fit_w) / 2).clamp(0, tw - 1);
+            let ty0 = ((th - fit_h) / 2).clamp(0, th - 1);
+            let tx1 = (tx0 + fit_w - 1).clamp(tx0, tw - 1);
+            let ty1 = (ty0 + fit_h - 1).clamp(ty0, th - 1);
+            let tcx = (tx0 + tx1) as f32 / 2.0;
+            out.push(format!(
+                "Target {tw}x{th} fit: x={tx0}..{tx1} (w={fit_w}, cx={tcx:.1}), y={ty0}..{ty1} (h={fit_h})."
+            ));
+            // 8-band vertical silhouette profile mapped onto target_size coordinates (purely geometric).
+            let mut bands = Vec::with_capacity(8);
+            for b in 0..8 {
+                let sy_start = y0 + (bh * b) / 8;
+                let sy_end = (y0 + (bh * (b + 1)) / 8 - 1).max(sy_start).min(y1);
+                let mut b_min_x = x1 + 1;
+                let mut b_max_x = x0 - 1;
+                for sy in sy_start..=sy_end {
+                    for sx in x0..=x1 {
+                        let p = buf.get_pixel(sx, sy);
+                        if p.a < 16 || (bg.a >= 16 && bg_dist(p) <= 36) {
+                            continue;
+                        }
+                        if sx < b_min_x { b_min_x = sx; }
+                        if sx > b_max_x { b_max_x = sx; }
+                    }
+                }
+                if b_min_x <= b_max_x {
+                    let ty_mid = ty0 + ((fit_h * (2 * b + 1)) / 16).clamp(0, fit_h - 1);
+                    let mx0 = tx0 + (((b_min_x - x0) as f32 * scale).round() as i32).clamp(0, fit_w - 1);
+                    let mx1 = tx0 + (((b_max_x - x0) as f32 * scale).round() as i32).clamp(0, fit_w - 1);
+                    bands.push(format!("y={ty_mid}: x={mx0}..{mx1} (w={})", mx1 - mx0 + 1));
+                }
+            }
+            if !bands.is_empty() {
+                out.push(format!("Silhouette bands ({tw}x{th}): {}", bands.join(" | ")));
             }
         }
     } else {

@@ -1476,3 +1476,141 @@ fn nice_to_haves_outline_skip_existing_targets_move_region_and_read_bounds() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn aci_v2_features_work_end_to_end() {
+    let dir = temp_dir("aci_v2");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+
+    // 1. JPEG reference sheet + cell slicing + target_size silhouette bands in inspect_reference
+    let mut img = image::RgbImage::from_pixel(128, 64, image::Rgb([240, 240, 240]));
+    // Cell (col=1, row=0) is x=64..128, y=0..64: draw a crimson-and-gold character shape inside it
+    for y in 8..56 {
+        let half_w = if y < 24 { 10 } else { 18 };
+        for x in (96 - half_w)..(96 + half_w) {
+            let col = if y < 24 { image::Rgb([235, 190, 50]) } else { image::Rgb([210, 42, 48]) };
+            img.put_pixel(x, y, col);
+        }
+    }
+    let jpg_path = dir.join("sheet.jpg");
+    img.save_with_format(&jpg_path, image::ImageFormat::Jpeg).unwrap();
+
+    let insp = call_tool(
+        &mut store,
+        1,
+        "inspect_reference",
+        json!({
+            "path": jpg_path.to_str().unwrap(),
+            "cell": { "cols": 2, "rows": 1, "col": 1, "row": 0 },
+            "target_size": [64, 64],
+            "grid_overlay": true
+        }),
+    );
+    assert_ne!(insp["isError"], json!(true), "{insp}");
+    let insp_txt = text_of(&insp);
+    assert!(insp_txt.contains("Reference: 64x64"), "cell slice should yield 64x64: {insp_txt}");
+    assert!(insp_txt.contains("Target 64x64 fit:"), "missing target fit: {insp_txt}");
+    assert!(insp_txt.contains("Silhouette bands (64x64):"), "missing silhouette bands: {insp_txt}");
+
+    // 2. describe tool (families/recipes, single op, family, query, unknown op suggestion)
+    let d_all = call_tool(&mut store, 2, "describe", json!({}));
+    assert_ne!(d_all["isError"], json!(true), "{d_all}");
+    assert!(text_of(&d_all).contains("Built-in workflow recipes:"));
+
+    let d_op = call_tool(&mut store, 3, "describe", json!({ "op": "pixels_grid" }));
+    assert_ne!(d_op["isError"], json!(true), "{d_op}");
+    assert!(text_of(&d_op).contains("Op: pixels_grid("));
+
+    let d_q = call_tool(&mut store, 4, "describe", json!({ "query": "dither" }));
+    assert_ne!(d_q["isError"], json!(true), "{d_q}");
+    assert!(text_of(&d_q).contains("gradient("));
+
+    // 3. Self-healing parse errors include exact op signature or "Did you mean"
+    let created = call_tool(&mut store, 5, "create_sprite", json!({ "width": 16, "height": 16, "name": "aci_test" }));
+    assert_ne!(created["isError"], json!(true), "{created}");
+    let id = extract_sprite_id(&created);
+
+    let bad_field = call_tool(
+        &mut store,
+        6,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{ "op": "line", "target": { "layer": "Layer 1" }, "x0": 0, "y0": 0, "x1": 5, "y1": 5, "color": "#ff0000" }]
+        }),
+    );
+    assert_eq!(bad_field["isError"], json!(true));
+    let bad_field_txt = bad_field["content"][0]["text"].as_str().unwrap();
+    assert!(bad_field_txt.contains("Signature: line("), "expected op signature in error: {bad_field_txt}");
+
+    let bad_op = call_tool(
+        &mut store,
+        7,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "ops": [{ "op": "set_pixels", "target": { "layer": "Layer 1" }, "points": [[1, 1]], "color": "#ff0000" }]
+        }),
+    );
+    assert_eq!(bad_op["isError"], json!(true));
+    let bad_op_txt = bad_op["content"][0]["text"].as_str().unwrap();
+    assert!(bad_op_txt.contains("Did you mean:"), "expected did-you-mean suggestion: {bad_op_txt}");
+
+    // 4. dry_run simulates ops + triptych with JPEG reference_cell without mutating sprite or history
+    let dr = call_tool(
+        &mut store,
+        8,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "dry_run": true,
+            "label": "test rect",
+            "ops": [{ "op": "rect", "target": { "layer": "Layer 1" }, "from": [2, 2], "to": [6, 6], "color": "#ff0000", "filled": true }],
+            "preview": { "both": true, "reference_path": jpg_path.to_str().unwrap(), "reference_cell": { "cols": 2, "rows": 1, "col": 1, "row": 0 } }
+        }),
+    );
+    assert_ne!(dr["isError"], json!(true), "{dr}");
+    let dr_txt = text_of(&dr);
+    assert!(dr_txt.contains("[DRY RUN — nothing saved]"), "{dr_txt}");
+    assert!(dr_txt.contains("25 px"), "{dr_txt}");
+    // Sprite must still be completely empty after dry_run!
+    let check_empty = call_tool(&mut store, 9, "read_sprite", json!({ "sprite_id": id }));
+    let ce_json: Value = serde_json::from_str(&text_of(&check_empty)).unwrap();
+    assert_eq!(ce_json["layer_bounds"], json!([]), "dry_run must not mutate sprite: {ce_json}");
+
+    // 5. Real apply_ops + multi-step undo/redo with History depth reporting
+    let b1 = call_tool(
+        &mut store,
+        10,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "label": "step1",
+            "ops": [{ "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[1, 1]], "color": "#ff0000" }]
+        }),
+    );
+    assert!(text_of(&b1).contains("History: undo=1, redo=0"), "{}", text_of(&b1));
+    let b2 = call_tool(
+        &mut store,
+        11,
+        "apply_ops",
+        json!({
+            "sprite_id": id,
+            "label": "step2",
+            "ops": [{ "op": "pixels", "target": { "layer": "Layer 1" }, "points": [[2, 2]], "color": "#00ff00" }]
+        }),
+    );
+    assert!(text_of(&b2).contains("History: undo=2, redo=0"), "{}", text_of(&b2));
+
+    let u2 = call_tool(&mut store, 12, "undo", json!({ "sprite_id": id, "steps": 2 }));
+    assert_ne!(u2["isError"], json!(true), "{u2}");
+    let u2_txt = text_of(&u2);
+    assert!(u2_txt.contains("Undid 2 steps") && u2_txt.contains("History: undo=0, redo=2"), "{u2_txt}");
+
+    let r2 = call_tool(&mut store, 13, "redo", json!({ "sprite_id": id, "steps": 2 }));
+    assert_ne!(r2["isError"], json!(true), "{r2}");
+    let r2_txt = text_of(&r2);
+    assert!(r2_txt.contains("Redid 2 steps") && r2_txt.contains("History: undo=2, redo=0"), "{r2_txt}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
