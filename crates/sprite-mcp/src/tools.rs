@@ -55,7 +55,7 @@ pub const INSTRUCTIONS: &str = concat!(
     drawing_method!(),
     "Every tool except create_sprite, import_file, and list_sprites takes the sprite_id they return. Errors are tool results with code, message, and op_index: fix the call and retry. All core API signatures are summarized below (no need to dump tools/list unless using an unlisted op). create_sprite/apply_ops automatically report per-layer bounds (x/cx/y/cy), uneven pixels_grid row widths, all missing legend chars in one error, and a 1-line Lint summary.\n",
     "Tools (full schemas in tools/list):\n",
-    "- create_sprite: {width, height, name?, color_mode?, palette?, palette_lock?, background?, ops?, ops_path?, ops_jsonc?, legend?, label?, preview?, export?} (ops_path/ops_jsonc may hold the entire request object; rolled back on error)\n",
+    "- create_sprite: {width, height, name?, layers?: [name,...], color_mode?, palette?, palette_lock?, background?, ops?, ops_path?, ops_jsonc?, legend?, label?, preview?, export?} (starts with \"Layer 1\" [id 1] unless layers is given; ops_path/ops_jsonc may hold the entire request object; rolled back on error)\n",
     "- apply_ops: {sprite_id, ops | ops_path | ops_jsonc, legend?, label?, dry_run?, preview?, export?} (dry_run: true validates, previews, and lints without saving; preview accepts reference_path [PNG/JPG/WebP] + optional reference_crop / reference_cell for sprite sheets)\n",
     "- render_preview: {sprite_id, frames?, layout?, scale?, style? (\"inspect\"|\"clean\"), background?, rulers?, grid?, checkerboard?, frame_labels?, layers?, include_hidden?, onion?, reference_path?, reference_crop?, reference_cell?}\n",
     "- read_sprite: {sprite_id, include?: [\"structure\"|\"palette\"|\"pixels\"|\"lint\"|\"history\"], pixels?: {target, region?, composite?}}\n",
@@ -209,7 +209,8 @@ fn build_tool_definitions() -> Vec<Value> {
             obj.insert("type".into(), json!("object"));
             obj.remove("required");
             if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
-                props.insert("ops".into(), json!({ "type": "array", "minItems": 1, "maxItems": MAX_OPS, "items": { "type": "object" } }));
+                props.insert("layers".into(), json!({ "type": "array", "items": { "type": "string" } }));
+                props.insert("ops".into(), json!({ "type": "array", "items": { "type": "object" } }));
                 props.insert("ops_path".into(), json!({ "type": "string" }));
                 props.insert("ops_jsonc".into(), json!({ "type": "string" }));
                 props.insert("legend".into(), json!({ "type": "object", "additionalProperties": true }));
@@ -1226,11 +1227,46 @@ fn handle_create_sprite(store: &mut LocalStore, obj: &Map<String, Value>) -> Res
     let merged = expand_ops_envelope(obj)?;
     let mut create_obj = Map::new();
     let mut batch_obj = Map::new();
+    let mut initial_layers: Option<Vec<String>> = None;
     for (k, v) in &merged {
-        if matches!(k.as_str(), "ops" | "ops_path" | "ops_jsonc" | "legend" | "label" | "preview" | "export") {
+        if k == "layers" {
+            let arr = v.as_array().ok_or_else(|| {
+                StoreError::invalid_input("\"layers\" must be a non-empty array of layer names.")
+            })?;
+            if arr.is_empty() || arr.len() > 64 {
+                return Err(StoreError::invalid_input(
+                    "\"layers\" must contain between 1 and 64 layer names.",
+                ));
+            }
+            let mut names = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    StoreError::invalid_input("each entry in \"layers\" must be a string layer name.")
+                })?;
+                names.push(s.to_owned());
+            }
+            initial_layers = Some(names);
+        } else if matches!(k.as_str(), "ops" | "ops_path" | "ops_jsonc" | "legend" | "label" | "preview" | "export") {
             batch_obj.insert(k.clone(), v.clone());
         } else {
             create_obj.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(names) = initial_layers {
+        let mut setup_ops = Vec::with_capacity(names.len());
+        setup_ops.push(json!({ "op": "rename_layer", "layer": "Layer 1", "name": names[0] }));
+        for name in &names[1..] {
+            setup_ops.push(json!({ "op": "add_layer", "name": name }));
+        }
+        match batch_obj.get_mut("ops") {
+            Some(Value::Array(existing)) => {
+                setup_ops.append(existing);
+                *existing = setup_ops;
+            }
+            None => {
+                batch_obj.insert("ops".into(), Value::Array(setup_ops));
+            }
+            Some(_) => {}
         }
     }
     let has_batch = batch_obj.contains_key("ops")
