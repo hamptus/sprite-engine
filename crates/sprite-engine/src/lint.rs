@@ -483,7 +483,7 @@ pub(crate) fn edit_report(before: &Document, after: &Document, lock: &crate::app
             "Layer '{name}' frame {frame}: {replaced} of its {prior} existing pixels were drawn over.{more} If that was not intended, undo and draw on a new layer."
         ));
     }
-    if after.color_mode == ColorMode::Rgba {
+    if after.color_mode == ColorMode::Rgba && !crate::session::palette_unset(after) {
         let palette = palette_set(after);
         let off: BTreeSet<[u8; 3]> = colors.iter().filter(|c| !palette.contains(*c)).copied().collect();
         report.off_palette_count = off.len();
@@ -641,10 +641,10 @@ pub(crate) fn lint(doc: &Document) -> LintReport {
         });
     }
     report.colors = colors.len();
-    // Only RGBA sprites can leave their palette: indexed pixels are palette entries and
+    // Only RGBA sprites with a palette can leave it: indexed pixels are palette entries and
     // grayscale sprites do not draw from one.
     let palette = palette_set(doc);
-    let rgba = doc.color_mode == ColorMode::Rgba;
+    let rgba = doc.color_mode == ColorMode::Rgba && !crate::session::palette_unset(doc);
     let off: BTreeSet<[u8; 3]> = colors.iter().filter(|c| rgba && !palette.contains(*c)).copied().collect();
     report.off_palette_count = off.len();
     report.off_palette = off.iter().take(16).map(|c| hex(*c)).collect();

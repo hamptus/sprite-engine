@@ -293,7 +293,7 @@ impl Tones {
         let tone = match close {
             Some((d, p)) if d < 0.0025 => p,
             _ => {
-                if !self.palette.is_empty() && self.palette.len() + self.added.len() < 256 {
+                if self.palette.iter().any(|p| p.a != 0) && self.palette.len() + self.added.len() < 256 {
                     self.added.push(wanted);
                 }
                 wanted

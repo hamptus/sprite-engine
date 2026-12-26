@@ -97,12 +97,12 @@ pub struct PreviewOptions {
     /// several. `"single"` with more than one frame is an error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layout: Option<PreviewLayout>,
-    /// Output pixels per sprite pixel, 1..=16. Defaults to the largest scale that keeps the whole
+    /// Output pixels per sprite pixel, from 1 to 16. Defaults to the largest scale that keeps the whole
     /// image within 512 px per side (at least 1). The image may not exceed 2048 px per side; an
-    /// explicit scale that would is a `limit_exceeded` error.
+    /// explicit scale over either limit is reduced to the largest that fits, and the result says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(range(min = 1, max = 16))]
-    pub scale: Option<u8>,
+    #[schemars(range(min = 1))]
+    pub scale: Option<u32>,
     /// `"inspect"` (the default) or `"clean"`. `"clean"` shows the sprite as a viewer sees it: no
     /// grid, no rulers, a flat `background` (mid gray unless given), and a default scale that
     /// keeps the image within 256 px per side. Use it to judge shapes, shading, and readability; use `"inspect"` to find
@@ -191,6 +191,10 @@ pub struct RenderedImage {
     /// Whether coordinate rulers were drawn.
     #[serde(default)]
     pub rulers: bool,
+    /// The scale that was asked for, when it was over the scale or size limit and `scale` is the
+    /// largest that fits instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reduced_from: Option<u32>,
 }
 
 /// Cell arrangement of a preview at one scale.
@@ -369,15 +373,17 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
     let default_dim = if clean { CLEAN_PREVIEW_DIM } else { DEFAULT_PREVIEW_DIM };
 
     let (scale, lay) = match opts.scale {
-        Some(s) if s == 0 || s > MAX_PREVIEW_SCALE => {
-            return Err(EngineError::invalid(format!("scale must be 1..={MAX_PREVIEW_SCALE}, got {s}")))
-        }
+        Some(0) => return Err(EngineError::invalid("scale must be at least 1")),
         Some(s) => {
-            let lay = lay_at(s);
-            if lay.width > MAX_PREVIEW_DIM as u64 || lay.height > MAX_PREVIEW_DIM as u64 {
-                return Err(too_large(lay.width, lay.height, "use a smaller scale, fewer frames, or omit scale"));
+            let fits = |l: &Layout| l.width <= MAX_PREVIEW_DIM as u64 && l.height <= MAX_PREVIEW_DIM as u64;
+            let most = s.min(MAX_PREVIEW_SCALE.into()) as u8;
+            match (1..=most).rev().map(|s| (s, lay_at(s))).find(|(_, l)| fits(l)) {
+                Some(found) => found,
+                None => {
+                    let least = lay_at(1);
+                    return Err(too_large(least.width, least.height, "render fewer frames or use the grid layout"));
+                }
             }
-            (s, lay)
         }
         None => {
             let fits = |l: &Layout, max: u32| l.width <= max as u64 && l.height <= max as u64;
@@ -475,6 +481,7 @@ pub(crate) fn render(doc: &Document, opts: &PreviewOptions) -> Result<RenderedIm
         scale,
         frames,
         rulers,
+        reduced_from: opts.scale.filter(|&asked| asked != u32::from(scale)),
     })
 }
 

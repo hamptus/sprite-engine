@@ -13,15 +13,15 @@ use sprite_engine::export::ExportOptions;
 use sprite_engine::lint::EditReport;
 use sprite_engine::read::{ReadInclude, ReadRequest};
 use sprite_engine::render::PreviewOptions;
-use sprite_engine::schema::{engine_schema, parse_input, parse_ops};
+use sprite_engine::schema::{engine_schema, ops_called, parse_input, parse_ops};
 use sprite_engine::session::{
-    CreateSpec, ImportSpec, LayerKindName, PaletteFileFormat, PasteSpec, SpriteSummary,
+    ColorModeSpec, CreateSpec, ImportSpec, LayerKindName, PaletteFileFormat, PasteSpec, SpriteSummary,
 };
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
 pub const SERVER_NAME: &str = "sprite-engine";
-pub const SERVER_VERSION: &str = "1.0.0";
+pub const SERVER_VERSION: &str = "1.2.0";
 
 pub const TOOL_NAMES: &[&str] = &[
     "create_sprite",
@@ -60,11 +60,11 @@ pub const INSTRUCTIONS: &str = concat!(
     "- render_preview: {sprite_id, frames?, layout?, scale?, style? (\"inspect\"|\"clean\"), background?, rulers?, grid?, checkerboard?, frame_labels?, layers?, include_hidden?, onion?, reference_path?, reference_crop?, reference_cell?}\n",
     "- read_sprite: {sprite_id, include?: [\"structure\"|\"palette\"|\"pixels\"|\"lint\"|\"history\"], pixels?: {target, region?, composite?}}\n",
     "- inspect_reference: {path (PNG/JPG/WebP), crop?: {x,y,w,h}, cell?: {cols,rows,col,row}, target_size?: [w,h], sample_points?: [[x,y],...], grid_overlay?: bool} (read-only: slices sheets in-memory, returns bbox/ratios, optional target_size fit + 8-band silhouette widths, pixel-art stride, hue-grouped dark->light color ramps, optional eyedropper & ruler PNG; never imports pixels)\n",
-    "- describe: {op?, family?, query?} (schema-generated op signatures, field details, search, and built-in workflow recipes)\n",
+    "- describe: {op?, family?, query?} (query finds ops by plain words such as \"circle\"; op gives exact fields; no fields lists families and workflow recipes)\n",
     "- undo / redo: {sprite_id, steps?: 1..50} | delete_sprite: {sprite_id}\n",
     "- list_sprites: {}\n",
     "- export: {sprite_id, format (\"png\"|\"gif\"|\"sheet\"|\"aseprite\"|\"svg\"), filename? (base name without extension), frames?, layers?, scale?, sheet?}\n",
-    "Core ops (points [x,y]; color \"#rrggbb\"|\"#rrggbbaa\"|\"transparent\"|{\"index\":n}; target {\"layer\":name|id,\"frame\"?,\"frames\"?}):\n",
+    "Core ops (points [x,y]; color \"#rrggbb\"|\"#rrggbbaa\"|\"transparent\"|{\"index\":n}; target {\"layer\":name|id,\"frame\"?,\"frames\"?}, or give layer/frame directly; rect and ellipse also take x,y,w,h):\n",
     "- layers: add_layer(name, kind?, index?, parent?), rename_layer(layer, name), delete_layer(layer), move_layer(layer, index, parent?, to_root?), set_layer(layer, blend_mode?, locked?, opacity?, visible?), duplicate_layer(layer), merge_down(layer), flatten()\n",
     "- drawing: pixels(target, points, color, brush?, ink?, symmetry?, tiled?), pixels_grid(target, x?, y, center_x?, rows, legend?, mode?: \"overlay\"|\"replace\"|\"replace_cel\", flip_x?, brush?, ink?, symmetry?, tiled?) [legend is remembered per sprite across batches], line(target, from, to, color, ...), rect(target, from, to, color, filled?, ...), ellipse(target, from, to, color, filled?, ...), polygon(target, points, color, filled?, ...), curve(target, from, to, control, color, ...), ribbon(target, nodes: [[x,y,r],...], color, ...), fill(target, at, color, contiguous?, tolerance?, sample?), gradient(target, from, to, colors: [c1,c2], kind?, dither?, overwrite?, selection_only?), erase(target, points?|rect?, ...), clear(target)\n",
     "- transforms & select: move(target, dx, dy, region?), copy_to(target, to, dx?, dy?), flip(target, axis), rotate(target, degrees, algorithm?), scale(target, sx, sy), select(shape, mode?), deselect()\n",
@@ -114,6 +114,22 @@ pub const OP_FAMILIES: &[(&str, &[&str], &str)] = &[
         "whole sprite",
         &["resize_canvas", "scale_sprite", "set_color_mode", "add_slice", "remove_slice"],
         "scale_sprite method \"dominant\" shrinks without inventing colors; slices mark hitboxes and 9-slices",
+    ),
+];
+
+/// Workflow recipes, each with the words that find it in a `describe` query.
+pub const RECIPES: &[(&str, &str)] = &[
+    (
+        "Reference-guided character (zero external scripts): inspect_reference({path, cell?, target_size: [64,64], grid_overlay: true}) -> create_sprite({width:64, height:64, palette, ops, preview: {both:true, reference_path, reference_cell?}}) -> refine with apply_ops until Lint is clean.",
+        "reference image photo picture character trace match copy",
+    ),
+    (
+        "Multi-frame animation: draw Frame 0 across named body-part layers -> add_frame(copy: true) + move/pixels_grid per frame -> add_tag(name, from, to) -> render_preview({frames: \"all\", layout: \"strip\", scale: 2, style: \"clean\"}).",
+        "animation animate frame walk run cycle idle loop jump attack motion legs arms",
+    ),
+    (
+        "Safe experimentation: pass dry_run: true to apply_ops to inspect changed bounds, lint, and preview before committing; undo({sprite_id, steps: N}) rolls back N batches cleanly.",
+        "dry run test try experiment undo revert mistake rollback",
     ),
 ];
 
@@ -330,8 +346,8 @@ fn build_tool_definitions() -> Vec<Value> {
             [
                 "Creates a new sprite (.aseprite on disk) and returns its sprite_id. Starts with frame 0 and \"Layer 1\".",
                 r#"Fields: width, height (1..1024), name?, color_mode? ("rgba"|"indexed"|"grayscale"), palette? (preset or [hex...]), palette_lock?, background?, ops?, ops_path?, legend?, label?, preview?, export?."#,
-                "Optional ops/ops_path runs atomically right after creation (rolled back on error). Presets: \"endesga-32\" (default), \"pico-8\", \"sweetie-16\", \"db16\", \"db32\", \"gameboy\", \"grayscale-16\". Indexed mode inserts transparent at index 0 if the first color is opaque.",
-                "Shade with finish, explicit shade ramps, or directly with drawing ops. Then edit with apply_ops.",
+                "Optional ops/ops_path runs atomically right after creation (rolled back on error); preview and export also work without ops. Without palette, an rgba sprite has none and takes any color. Presets: \"endesga-32\", \"pico-8\", \"sweetie-16\", \"db16\", \"db32\", \"gameboy\", \"grayscale-16\". Indexed mode inserts transparent at index 0 if the first color is opaque.",
+                "Nothing is shaded, outlined, or recolored unless an op asks for it. Edit further with apply_ops.",
             ]
             .join("\n"),
             create_schema,
@@ -355,14 +371,14 @@ fn build_tool_definitions() -> Vec<Value> {
             [
                 "Edits a sprite: applies a batch of operations as one undo step and saves the .aseprite file. The batch is atomic (if any operation fails, none apply) and runs in order, so later operations see the frames and layers earlier ones made.".to_owned(),
                 drawing_method!().trim_end().to_owned(),
-                r#"Each item is {"op": "<name>", ...fields}. Points are [x, y] from the top left (0, 0). A color is a hex string, "transparent", or {"index": n}. A layer is its id or exact name. frames is an index, a list, {"from", "to"}, {"tag"}, or "all". A target with "frames" in place of "frame" (default 0) repeats the operation on each of those frames."#.to_owned(),
+                r#"Each item is {"op": "<name>", ...fields}. Points are [x, y] from the top left (0, 0). A color is a hex string, "transparent", or {"index": n}. A layer is its id or exact name. frames is an index, a list, {"from", "to"}, {"tag"}, or "all". A target with "frames" in place of "frame" (default 0) repeats the operation on each of those frames. Any op with a target also takes layer (and frame or frames) directly in its place, and rect and ellipse take x, y, w, h in place of from and to."#.to_owned(),
                 "Operations by family, as op(fields): required fields are plain, optional ones end in ?, and a field that is not a plain number, string, flag, or point shows its JSON form:".to_owned(),
                 op_lines.join("\n"),
                 shared_line,
                 r#"Check your work: pass preview (true, or render_preview options such as {"frames": "all", "scale": 4}) to get a PNG of the result from the same call. Request one with every batch. The text result also says what changed (each cel, how many pixels, and their bounding box as [x, y, w, h]) and notes likely mistakes: colors outside the palette, a cel mostly overwritten, stray single pixels, a selection left active."#.to_owned(),
                 r#"Gotchas: drawing on a hidden or locked layer (or one inside a hidden or locked group) fails until set_layer makes it visible and unlocked. In pixels_grid, "." and space leave the pixel unchanged unless mode is "replace". In indexed mode palette indexes may be shifted by one (see transparent_index). While a selection exists, drawing, effects, and transforms only touch selected pixels; deselect when done."#.to_owned(),
                 format!(r#"Errors are {{"code", "message", "op_index", "details"}}: op_index is the failing operation and the message names the field path and the accepted forms. Nothing was applied, so fix that operation and send the batch again. At most {MAX_OPS} operations per batch."#),
-                r##"Example of the quick way, a 24x24 mushroom (flat parts, one finish, then details): {"sprite_id": "spr_...", "ops": [{"op": "add_layer", "name": "stem"}, {"op": "rect", "target": {"layer": "stem"}, "from": [9, 12], "to": [14, 21], "color": "#e8c9a0", "filled": true}, {"op": "add_layer", "name": "cap"}, {"op": "ellipse", "target": {"layer": "cap"}, "from": [2, 3], "to": [21, 14], "color": "#b13e53", "filled": true}, {"op": "finish"}, {"op": "ellipse", "target": {"layer": "cap"}, "from": [6, 6], "to": [8, 8], "color": "#f4f4f4", "filled": true}, {"op": "ellipse", "target": {"layer": "cap"}, "from": [14, 5], "to": [16, 7], "color": "#f4f4f4", "filled": true}, {"op": "pixels", "target": {"layer": "stem"}, "points": [[10, 16], [13, 16]], "color": "#1a1c2c"}], "label": "mushroom", "preview": {"scale": 8}}"##.to_owned(),
+                r##"Example request, showing the JSON forms rather than a look to copy: {"sprite_id": "spr_...", "ops": [{"op": "add_layer", "name": "shapes"}, {"op": "rect", "layer": "shapes", "x": 2, "y": 3, "w": 6, "h": 4, "color": "#808080", "filled": true}, {"op": "line", "target": {"layer": "shapes", "frame": 0}, "from": [2, 10], "to": [9, 12], "color": "#404040"}, {"op": "pixels_grid", "layer": "shapes", "x": 11, "y": 4, "rows": ["a.a", ".b."], "legend": {"a": "#404040", "b": "#c0c0c0"}}], "label": "forms", "preview": true}"##.to_owned(),
             ]
             .join("\n"),
             apply_ops_schema,
@@ -412,7 +428,7 @@ fn build_tool_definitions() -> Vec<Value> {
         ),
         (
             "describe",
-            "Schema-generated self-discovery for sprite-engine: look up an exact op signature and fields (op), list an op family (family), search ops/fields/recipes (query), or omit all fields to list families and built-in workflow recipes.".into(),
+            "Looks up operations. query: a few plain words for what you want to do, such as \"circle\" or \"walk cycle\", ranked over ops, tools, and recipes. op: one op's exact fields. family: every op in a family. With no fields, lists families and workflow recipes.".into(),
             json!({
                 "type": "object",
                 "properties": {
@@ -459,7 +475,7 @@ fn build_tool_definitions() -> Vec<Value> {
             "export",
             [
                 r#"Exports to the exports folder and returns absolute paths. format: "aseprite"|"png"|"gif"|"sheet"|"svg"."#,
-                r#"Fields: format, filename?, frames?, layers?, scale? (1..16), sheet? ({layout, json, border_padding, shape_padding, inner_padding, trim, extrude, split_layers, split_tags, filename_format})."#,
+                r#"Fields: format, filename?, frames?, layers?, scale? (1..16), sheet? ({layout, json ("hash"|"array"|false for no data file), border_padding, shape_padding, inner_padding, trim, extrude, split_layers, split_tags, filename_format})."#,
             ]
             .join("\n"),
             with_sprite_id(&defs, "ExportOptions", &["format"]),
@@ -1223,6 +1239,40 @@ fn with_side_by_side_ref(
     Ok((encoded, desc))
 }
 
+/// What `create_sprite` was asked for besides operations when it was given none: remembers the
+/// legend and returns the preview and export content.
+fn blank_sprite_extras(store: &mut LocalStore, id: &str, asked: &Map<String, Value>) -> Result<Vec<Value>, StoreError> {
+    match asked.get("legend") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(legend)) => store.update_sprite_legend(id, &normalize_legend_map(legend)),
+        Some(_) => return Err(StoreError::invalid_input("\"legend\" must be an object mapping single characters to colors.")),
+    }
+    let mut results = Vec::new();
+    if let Some(spec) = batch_preview_of(asked)? {
+        let mut opts = asked.get("preview").and_then(Value::as_object).cloned().unwrap_or_default();
+        opts.remove("both");
+        if spec.both {
+            opts.insert("style".into(), json!("inspect"));
+        }
+        opts.insert("sprite_id".into(), json!(id));
+        results.push(handle_render_preview(store, &opts)?);
+        if spec.both {
+            opts.insert("style".into(), json!("clean"));
+            results.push(handle_render_preview(store, &opts)?);
+        }
+    }
+    match asked.get("export") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(export)) => {
+            let mut opts = export.clone();
+            opts.insert("sprite_id".into(), json!(id));
+            results.push(handle_export(store, &opts)?);
+        }
+        Some(_) => return Err(StoreError::invalid_input("\"export\" must be an object matching the export tool options.")),
+    }
+    Ok(results.iter().filter_map(|r| r["content"].as_array()).flatten().cloned().collect())
+}
+
 fn handle_create_sprite(store: &mut LocalStore, obj: &Map<String, Value>) -> Result<Value, StoreError> {
     let merged = expand_ops_envelope(obj)?;
     let mut create_obj = Map::new();
@@ -1269,26 +1319,35 @@ fn handle_create_sprite(store: &mut LocalStore, obj: &Map<String, Value>) -> Res
             Some(_) => {}
         }
     }
+    // An empty list of operations is the same as none.
+    if batch_obj.get("ops").and_then(Value::as_array).is_some_and(Vec::is_empty) {
+        batch_obj.remove("ops");
+    }
     let has_batch = batch_obj.contains_key("ops")
         || batch_obj.contains_key("ops_path")
         || batch_obj.contains_key("ops_jsonc");
     let spec: CreateSpec = parse_input(&Value::Object(create_obj).to_string())?;
     let created = store.create_sprite(&spec)?;
     if !has_batch {
-        if !batch_obj.is_empty() {
-            // Roll back if caller passed legend/label/preview/export without ops/ops_path/ops_jsonc.
-            let _ = store.delete_sprite(&created.sprite_id);
-            return Err(StoreError::invalid_input(
-                "create_sprite fields legend/label/preview/export require \"ops\", \"ops_path\", or \"ops_jsonc\".",
-            ));
-        }
-        return Ok(text_result(&[
+        let mut lines = vec![
             format!("Created sprite {}.", created.sprite_id),
             format!("File: {}", created.path.display()),
             format!("Sprite: {}", summary_line(&created.summary)),
             palette_line(&created.summary),
-            "Next: draw with apply_ops (preview: \"both\" or {\"both\": true, \"reference_path\": \"...\"}).".into(),
-        ]));
+        ];
+        if batch_obj.get("label").is_some_and(|l| !l.is_null()) {
+            lines.push("Note: label names an undo step. Nothing was drawn, so there is no step to name.".into());
+        }
+        lines.push("Next: draw with apply_ops (preview: \"both\" or {\"both\": true, \"reference_path\": \"...\"}).".into());
+        let mut content = vec![json!({ "type": "text", "text": lines.join("\n") })];
+        match blank_sprite_extras(store, &created.sprite_id, &batch_obj) {
+            Ok(extras) => content.extend(extras),
+            Err(err) => {
+                let _ = store.delete_sprite(&created.sprite_id);
+                return Err(err);
+            }
+        }
+        return Ok(json!({ "content": content }));
     }
     let header = vec![
         format!("Created sprite {}.", created.sprite_id),
@@ -1366,12 +1425,13 @@ fn enrich_ops_parse_error(ops_val: &Value, mut err: StoreError) -> StoreError {
             })
             .collect();
         ranked.sort_by_key(|&(d, n)| (d, n));
-        let suggestions: Vec<String> = ranked
-            .into_iter()
-            .take(3)
-            .filter(|&(d, _)| d <= 6)
-            .map(|(_, cand)| op_signature(defs, &shared, cand))
-            .collect();
+        let mut close = ops_called(op_name);
+        for (_, cand) in ranked.into_iter().filter(|&(d, _)| d <= 6) {
+            if !close.contains(&cand) {
+                close.push(cand);
+            }
+        }
+        let suggestions: Vec<String> = close.into_iter().take(3).map(|cand| op_signature(defs, &shared, cand)).collect();
         if !suggestions.is_empty() {
             err.message = format!(
                 "{}\nDid you mean:\n  - {}",
@@ -1469,7 +1529,7 @@ fn apply_ops_to_sprite(
                 .unwrap_or(64)
                 .max(1);
             // Fit 3 panels + ruler + separators comfortably within ~1200 px wide (scale 1..=8).
-            let chosen = ((1200u32.saturating_sub(48)) / (3 * doc_dim)).clamp(1, 8) as u8;
+            let chosen = ((1200u32.saturating_sub(48)) / (3 * doc_dim)).clamp(1, 8);
             bp.primary.scale = Some(chosen);
         }
     }
@@ -1601,7 +1661,7 @@ fn apply_ops_to_sprite(
                 lines.push(preview_line(&img));
             }
         } else {
-            let clean_scale = if bp.reference_path.is_some() { Some(img.scale) } else { None };
+            let clean_scale = if bp.reference_path.is_some() { Some(img.scale.into()) } else { None };
             let clean_opts = PreviewOptions {
                 style: sprite_engine::render::PreviewStyle::Clean,
                 scale: clean_scale,
@@ -2169,12 +2229,21 @@ fn handle_describe(obj: &Map<String, Value>) -> Result<Value, StoreError> {
     if let Some(op_name) = opt_str(obj, "op")? {
         let names = schema_op_names(&defs);
         if !names.contains(&op_name) {
+            if TOOL_NAMES.contains(&op_name) {
+                return Ok(text_result(&[crate::search::tool_line(op_name)]));
+            }
+            let mut near = ops_called(op_name);
             let mut ranked: Vec<(usize, &str)> = names
                 .iter()
                 .map(|&cand| (edit_distance(op_name, cand), cand))
                 .collect();
             ranked.sort_by_key(|&(d, n)| (d, n));
-            let near: Vec<&str> = ranked.into_iter().take(4).map(|(_, n)| n).collect();
+            for (_, n) in ranked {
+                if !near.contains(&n) {
+                    near.push(n);
+                }
+            }
+            near.truncate(4);
             return Err(StoreError::invalid_input(format!(
                 "Unknown op \"{op_name}\". Closest ops: {}.",
                 near.join(", ")
@@ -2246,24 +2315,7 @@ fn handle_describe(obj: &Map<String, Value>) -> Result<Value, StoreError> {
     }
 
     if let Some(query) = opt_str(obj, "query")? {
-        let q = query.to_ascii_lowercase();
-        let mut lines = Vec::new();
-        for (fam, ops, hint) in OP_FAMILIES {
-            for &op in *ops {
-                let sig = op_signature(&defs, &shared, op);
-                if op.to_ascii_lowercase().contains(&q)
-                    || sig.to_ascii_lowercase().contains(&q)
-                    || fam.to_ascii_lowercase().contains(&q)
-                    || hint.to_ascii_lowercase().contains(&q)
-                {
-                    lines.push(format!("[{fam}] {sig}"));
-                }
-            }
-        }
-        if lines.is_empty() {
-            lines.push(format!("No ops matched \"{query}\". Call describe({{}}) to list all families and recipes."));
-        }
-        return Ok(text_result(&lines));
+        return Ok(text_result(&crate::search::search_lines(&defs, &shared, query)));
     }
 
     let mut lines = vec!["Sprite Engine op families (call describe({\"op\": \"...\"}) or describe({\"family\": \"...\"}) for details):".into()];
@@ -2271,9 +2323,9 @@ fn handle_describe(obj: &Map<String, Value>) -> Result<Value, StoreError> {
         lines.push(format!("- {fam} ({} ops): {} — {hint}", ops.len(), ops.join(", ")));
     }
     lines.push("Built-in workflow recipes:".into());
-    lines.push("1. Reference-guided character (zero external scripts): inspect_reference({path, cell?, target_size: [64,64], grid_overlay: true}) -> create_sprite({width:64, height:64, palette, ops, preview: {both:true, reference_path, reference_cell?}}) -> refine with apply_ops until Lint is clean.".into());
-    lines.push("2. Multi-frame animation: draw Frame 0 across named body-part layers -> add_frame(copy: true) + move/pixels_grid per frame -> add_tag(name, from, to) -> render_preview({frames: \"all\", layout: \"strip\", scale: 2, style: \"clean\"}).".into());
-    lines.push("3. Safe experimentation: pass dry_run: true to apply_ops to inspect changed bounds, lint, and preview before committing; undo({sprite_id, steps: N}) rolls back N batches cleanly.".into());
+    for (n, (text, _)) in RECIPES.iter().enumerate() {
+        lines.push(format!("{}. {text}", n + 1));
+    }
     Ok(text_result(&lines))
 }
 
@@ -2855,7 +2907,7 @@ fn parse_export_options(opts_obj: &Map<String, Value>) -> Result<ExportOptions, 
         (opts_obj.get("filename").cloned(), opts_obj.get("format").cloned())
     {
         let ext = match fmt.as_str() {
-            "png" => Some(".png"),
+            "png" | "sheet" => Some(".png"),
             "gif" => Some(".gif"),
             "svg" => Some(".svg"),
             "aseprite" => Some(".aseprite"),
@@ -2931,8 +2983,12 @@ fn preview_line(img: &sprite_engine::render::RenderedImage) -> String {
         format!("frames {}", joined.join(", "))
     };
     let rulers = if img.rulers { " The rulers on the top and left label sprite x and y." } else { "" };
+    let reduced = img
+        .reduced_from
+        .map(|asked| format!(" Scale {asked} is over the limit (scale 16, 2048 px per side), so the largest that fits was used."))
+        .unwrap_or_default();
     format!(
-        "Preview: {frames} as a {}x{} PNG at scale {}.{rulers}",
+        "Preview: {frames} as a {}x{} PNG at scale {}.{reduced}{rulers}",
         img.width, img.height, img.scale
     )
 }
@@ -2956,9 +3012,17 @@ fn export_text(files: &[LocalExportFile]) -> String {
     lines.join("\n")
 }
 
+/// Whether an rgba sprite has no palette: it holds no visible color.
+fn no_palette(s: &SpriteSummary) -> bool {
+    s.color_mode == ColorModeSpec::Rgba && s.palette.iter().all(|c| c.len() == 9 && c.ends_with("00"))
+}
+
 /// The palette by index, such as `Palette: 0 #000000, 1 #1d2b53`. Long palettes are cut at 64
 /// entries; read_sprite returns all of them.
 pub fn palette_line(s: &SpriteSummary) -> String {
+    if no_palette(s) {
+        return "Palette: none set, so any color can be used. set_palette takes a preset or your own colors.".into();
+    }
     let shown: Vec<String> = s.palette.iter().take(64).enumerate().map(|(i, c)| format!("{i} {c}")).collect();
     let more = if s.palette.len() > shown.len() {
         format!(
@@ -3058,11 +3122,15 @@ pub fn summary_line(s: &SpriteSummary) -> String {
         ),
         format!("layers: {}", layers.join(", ")),
         format!("tags: {tags}"),
-        format!(
-            "palette {} colors{transparent}{}",
-            s.palette_size,
-            if s.palette_lock { ", locked" } else { "" }
-        ),
+        if no_palette(s) {
+            "no palette set".into()
+        } else {
+            format!(
+                "palette {} colors{transparent}{}",
+                s.palette_size,
+                if s.palette_lock { ", locked" } else { "" }
+            )
+        },
     ];
     if let Some(ref sel) = s.selection {
         parts.push(format!(
@@ -3299,14 +3367,14 @@ fn field_form(defs: &Map<String, Value>, schema: &Value) -> Option<String> {
     (!plain).then_some(form)
 }
 
-fn op_variants(defs: &Map<String, Value>) -> &[Value] {
+pub(crate) fn op_variants(defs: &Map<String, Value>) -> &[Value] {
     defs.get("Op")
         .and_then(|o| o.get("oneOf"))
         .and_then(Value::as_array)
         .map_or(&[], Vec::as_slice)
 }
 
-fn variant_name(variant: &Value) -> Option<&str> {
+pub(crate) fn variant_name(variant: &Value) -> Option<&str> {
     variant.pointer("/properties/op/enum/0").and_then(Value::as_str)
 }
 

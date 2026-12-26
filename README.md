@@ -27,15 +27,20 @@ Options:
 
 ## Tools
 
-`create_sprite`, `import_file`, `apply_ops`, `render_preview`, `read_sprite`, `undo`, `redo`, `export`, `list_sprites`, `delete_sprite`. Every tool except `create_sprite`, `import_file`, and `list_sprites` takes the `sprite_id` they return.
+`create_sprite`, `import_file`, `apply_ops`, `render_preview`, `read_sprite`, `inspect_reference`, `describe`, `undo`, `redo`, `export`, `list_sprites`, `delete_sprite`. Every tool except `create_sprite`, `import_file`, and `list_sprites` takes the `sprite_id` they return.
 
 `apply_ops` runs a batch of operations as one undo step and can return a preview in the same call. Previews come back as `image/png` content. Exports (`aseprite`, `png`, `gif`, `sheet`, `svg`) are written to the exports folder and returned as local paths. Engine errors are tool results with `isError: true` whose text is the error JSON (`code`, `message`, `op_index`, `details`), so the model can read and fix them.
 
 What the tools do to help a model draw well:
 
 - `apply_ops` lists every operation with its fields, enum values, and object shapes, generated from the schema, and a wrong field is answered with the JSON it accepts.
+- `describe` finds operations, tools, and recipes by plain words ("circle" finds `ellipse`).
+- Operations with a `target` also take `layer` and `frame` directly, and `rect` and `ellipse` take `x`, `y`, `w`, `h` in place of `from` and `to`.
+- A preview scale over 16, or one that would pass 2048 px, is reduced to the largest that fits, and the result says so.
+- `create_sprite` can preview or export a blank sprite, with no operations.
+- In a sprite sheet export, `json: false` writes only the image.
 - Every edit reports what it changed (each cel, the pixel count, and the bounding box) and notes likely mistakes: colors outside the palette, a cel mostly overwritten, stray single pixels, a selection left active.
-- `create_sprite` returns the palette by index. `palette_lock` (or the `set_palette_lock` operation) snaps everything drawn to the nearest palette color, measured in OKLab; `snap_to_palette` recolors existing pixels.
+- A sprite has no palette until you choose one, so any color can be used. Give `create_sprite` a preset or your own colors and it returns the palette by index; indexed mode and `palette_lock` use `endesga-32` when none is given. `palette_lock` (or the `set_palette_lock` operation) snaps everything drawn to the nearest palette color, measured in OKLab; `snap_to_palette` recolors existing pixels.
 - The `finish` operation shades every flat part into a rounded form and outlines it, on every frame, for fast drafts and small icons.
 - Previews have two styles: `"inspect"` (pixel grid, checkerboard, and rulers labeled with sprite coordinates) and `"clean"` (flat background, no overlays, at most 4x) for judging the art.
 - `read_sprite` with `include: ["lint"]` checks the rendered sprite for off-palette colors, near-duplicate colors, isolated pixels, and partly transparent pixels.
