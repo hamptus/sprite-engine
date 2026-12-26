@@ -68,7 +68,9 @@ pub struct CreateSpec {
     /// `"rgba"` (default), `"indexed"`, or `"grayscale"`.
     #[serde(default)]
     pub color_mode: ColorModeSpec,
-    /// Palette preset or color list. Defaults to `"endesga-32"` (`"grayscale-16"` in grayscale).
+    /// Palette preset or color list. An rgba sprite starts without a palette when this is omitted,
+    /// so any color may be used. Indexed mode and `palette_lock` cannot work without one, so there
+    /// it defaults to `"endesga-32"` (`"grayscale-16"` in grayscale).
     /// In indexed mode a transparent entry is added at index 0 when the first color is opaque,
     /// which shifts every given or preset color up one index; check `transparent_index` in the
     /// summary before using `{ "index": n }` colors.
@@ -440,6 +442,9 @@ impl Session {
         doc.palette_lock = spec.palette_lock;
         if let Some(palette) = &spec.palette {
             doc.palette = build_palette(palette)?;
+        } else if spec.color_mode == ColorModeSpec::Rgba && !spec.palette_lock {
+            // Nothing needs a palette yet, so none is chosen for the caller.
+            doc.palette = Palette::from_colors("None", vec![Rgba::TRANSPARENT]);
         }
         if spec.color_mode == ColorModeSpec::Indexed && doc.palette.get(0).is_some_and(|c| c.a != 0) {
             if doc.palette.len() >= 256 {
@@ -801,6 +806,12 @@ impl Session {
             }),
         }
     }
+}
+
+/// Whether the sprite has no palette to keep to: an rgba sprite whose palette holds no visible
+/// color. `.aseprite` files always carry a palette, so this survives saving and loading.
+pub(crate) fn palette_unset(doc: &Document) -> bool {
+    doc.color_mode == ColorMode::Rgba && doc.palette.colors().iter().all(|c| c.a == 0)
 }
 
 pub(crate) fn build_palette(spec: &PaletteSpec) -> Result<Palette, EngineError> {

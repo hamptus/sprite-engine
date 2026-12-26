@@ -603,3 +603,21 @@ fn streamed_svg_pieces_join_to_the_whole_file() {
     assert_eq!(joined, whole.bytes);
     assert!(pieces.next_piece(SVG_PIECE_BYTES).is_none());
 }
+
+#[test]
+fn a_sheet_can_leave_out_its_json_and_takes_switches_as_numbers() {
+    let s = session(4, 4);
+    let names = |sheet: serde_json::Value| -> Vec<String> {
+        let files = export(&s, json!({ "format": "sheet", "filename": "hero", "sheet": sheet })).unwrap();
+        files.into_iter().map(|f| f.name).collect()
+    };
+    for json in [json!(false), json!("none")] {
+        assert_eq!(names(json!({ "json": json, "extrude": 0, "trim": 1 })), ["hero.png"]);
+    }
+    for json in [json!(true), json!("hash"), json!("array")] {
+        assert_eq!(names(json!({ "json": json })), ["hero.png", "hero.json"]);
+    }
+    for bad in [json!({ "json": "xml" }), json!({ "json": 3 }), json!({ "extrude": 2 }), json!({ "trim": "yes" })] {
+        assert!(sprite_engine::schema::parse_input::<sprite_engine::export::ExportOptions>(&json!({ "format": "sheet", "sheet": bad }).to_string()).is_err(), "{bad}");
+    }
+}

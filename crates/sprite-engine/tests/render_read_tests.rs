@@ -231,7 +231,8 @@ fn read_structure_and_palette_with_transparent_index() {
     assert!(out.summary.unwrap().transparent_index.is_none());
     assert!(out.palette.is_none() && out.transparent_index.is_none());
     let as_json = serde_json::to_value(read(&s, json!({ "include": ["palette"] })).unwrap()).unwrap();
-    assert_eq!(as_json["palette"][0], "#be4a2f");
+    // No palette was chosen, so it holds only the transparent placeholder.
+    assert_eq!(as_json["palette"], json!(["#00000000"]));
     assert!(as_json.get("transparent_index").is_none());
 }
 
@@ -452,22 +453,24 @@ fn preview_onion_tints_neighbors() {
 }
 
 #[test]
-fn preview_over_2048_errors_with_explicit_scale() {
+fn preview_over_2048_uses_the_largest_scale_that_fits() {
     let s = session(256, 256);
-    let err = preview(&s, json!({ "scale": 16 })).unwrap_err();
-    assert_eq!(err.code, ErrorCode::LimitExceeded, "{err:?}");
+    let (img, _) = preview(&s, json!({ "scale": 16 })).unwrap();
+    assert_eq!((img.width, img.height, img.scale, img.reduced_from), (2048, 2048, 8, Some(16)));
     let (img, _) = preview(&s, json!({ "scale": 8 })).unwrap();
-    assert_eq!((img.width, img.height), (2048, 2048));
-    for bad in [json!({ "scale": 0 }), json!({ "scale": 17 })] {
-        let err = preview(&s, bad).unwrap_err();
-        assert_eq!(err.code, ErrorCode::InvalidInput);
-    }
+    assert_eq!((img.width, img.height, img.reduced_from), (2048, 2048, None));
+    assert_eq!(preview(&s, json!({ "scale": 0 })).unwrap_err().code, ErrorCode::InvalidInput);
+    // Past the largest scale there is, small sprites get that scale.
+    let (img, _) = preview(&session(8, 8), json!({ "scale": 1000, "style": "clean" })).unwrap();
+    assert_eq!((img.width, img.scale, img.reduced_from), (128, 16, Some(1000)));
 
     // Even scale 1 cannot fit three 1024 px frames side by side.
     let mut s = session(1024, 8);
     s.apply(&ops(json!([{ "op": "add_frame" }, { "op": "add_frame" }])), None).unwrap();
-    let err = preview(&s, json!({ "frames": "all", "layout": "strip" })).unwrap_err();
-    assert_eq!(err.code, ErrorCode::LimitExceeded);
+    for opts in [json!({ "frames": "all", "layout": "strip" }), json!({ "frames": "all", "layout": "strip", "scale": 4 })] {
+        let err = preview(&s, opts).unwrap_err();
+        assert_eq!(err.code, ErrorCode::LimitExceeded);
+    }
     let (img, _) = preview(&s, json!({ "frames": "all", "layout": "grid", "frame_labels": false })).unwrap();
     assert_eq!((img.width, img.height), (2048, 16));
 }

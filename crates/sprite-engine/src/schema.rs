@@ -434,12 +434,125 @@ pub fn parse_ops(json: &str) -> Result<Vec<Op>, EngineError> {
     list.iter()
         .enumerate()
         .map(|(i, item)| {
-            Op::deserialize(item).or_else(|e| {
-                // Common slips a model makes are taken as meant; the error names the original.
-                repaired(item).and_then(|fixed| Op::deserialize(&fixed).ok()).ok_or_else(|| op_error(i, item, &e.to_string()))
+            Op::deserialize(item).or_else(|_| {
+                // Other ways to write the same thing are taken as meant, and so are common slips.
+                let item = &with_aliases(item);
+                Op::deserialize(item).or_else(|e| {
+                    repaired(item)
+                        .and_then(|fixed| Op::deserialize(&with_aliases(&fixed)).ok())
+                        .ok_or_else(|| op_error(i, item, &e.to_string()))
+                })
             })
         })
         .collect()
+}
+
+/// `item` with the accepted alternative spellings written the schema's way: `layer`, `frame`, and
+/// `frames` beside an operation's other fields in place of `target`, a layer alone as `target`,
+/// and `x`, `y`, `w`, `h` (or `width`, `height`) in place of `from` and `to` on `rect` and
+/// `ellipse`. Anything ambiguous, such as both spellings at once, is left for the error to name.
+fn with_aliases(item: &Value) -> Value {
+    let mut out = item.clone();
+    let Some(obj) = out.as_object_mut() else { return out };
+    let Some(name) = obj.get("op").and_then(Value::as_str).map(str::to_owned) else { return out };
+    let Some(props) = op_variant_schema(&name).map(|s| &s["properties"]) else { return out };
+
+    if props.get("target").is_some() {
+        if let Some(layer @ (Value::String(_) | Value::Number(_))) = obj.get("target").cloned() {
+            obj.insert("target".into(), serde_json::json!({ "layer": layer }));
+        }
+        if props.get("layer").is_none() && obj.contains_key("layer") && !obj.contains_key("target") {
+            let mut target = serde_json::Map::new();
+            for key in ["layer", "frame", "frames"] {
+                // Some operations have their own `frames`, which stays where it is.
+                if props.get(key).is_none() {
+                    if let Some(v) = obj.remove(key) {
+                        target.insert(key.into(), v);
+                    }
+                }
+            }
+            obj.insert("target".into(), Value::Object(target));
+        }
+    }
+
+    if matches!(name.as_str(), "rect" | "ellipse") && !obj.contains_key("from") && !obj.contains_key("to") {
+        let int = |keys: &[&str]| {
+            let mut given = keys.iter().filter_map(|k| obj.get(*k));
+            let value = given.next().and_then(Value::as_i64);
+            if given.next().is_some() { None } else { value }
+        };
+        let size = (int(&["w", "width"]), int(&["h", "height"]));
+        if let (Some(x), Some(y), (Some(w), Some(h))) = (int(&["x"]), int(&["y"]), size) {
+            let corner = (x.checked_add(w - 1), y.checked_add(h - 1));
+            if let (true, (Some(x1), Some(y1))) = (w >= 1 && h >= 1, corner) {
+                for key in ["x", "y", "w", "h", "width", "height"] {
+                    obj.remove(key);
+                }
+                obj.insert("from".into(), serde_json::json!([x, y]));
+                obj.insert("to".into(), serde_json::json!([x1, y1]));
+            }
+        }
+    }
+    out
+}
+
+/// Other words for an operation, for finding it by what someone would call it.
+pub const OP_SYNONYMS: &[(&str, &[&str])] = &[
+    ("add_layer", &["new", "create", "group", "folder"]),
+    ("delete_layer", &["remove"]),
+    ("move_layer", &["reorder", "order", "raise", "lower", "front", "back", "behind"]),
+    ("set_layer", &["hide", "show", "visibility", "transparency", "lock", "blend"]),
+    ("merge_down", &["combine", "join"]),
+    ("flatten", &["combine", "merge"]),
+    ("add_frame", &["animation", "animate", "new", "create", "keyframe"]),
+    ("delete_frame", &["remove"]),
+    ("set_frame_duration", &["speed", "timing", "fps", "delay", "slow", "fast"]),
+    ("link_cels", &["share", "reuse"]),
+    ("set_cel", &["offset", "position"]),
+    ("add_tag", &["animation", "loop", "name", "sequence"]),
+    ("pixels", &["dot", "point", "plot", "draw", "pencil"]),
+    ("pixels_grid", &["bitmap", "ascii", "map", "draw", "rows"]),
+    ("line", &["stroke", "draw"]),
+    ("rect", &["rectangle", "square", "box", "block", "draw"]),
+    ("ellipse", &["circle", "oval", "round", "disc", "disk", "ring", "draw"]),
+    ("polygon", &["triangle", "diamond", "shape", "star", "hexagon", "draw"]),
+    ("curve", &["arc", "bezier", "bend", "draw"]),
+    ("ribbon", &["taper", "tapered", "thick", "stroke", "limb", "tail", "draw"]),
+    ("fill", &["bucket", "flood", "paint"]),
+    ("gradient", &["blend", "fade", "dither"]),
+    ("text", &["font", "letters", "words", "write", "label"]),
+    ("erase", &["rub", "remove", "delete", "eraser", "cut"]),
+    ("select", &["wand", "marquee", "region", "mask"]),
+    ("move", &["shift", "translate", "nudge", "offset"]),
+    ("copy_to", &["duplicate", "paste", "clone"]),
+    ("flip", &["mirror", "reflect", "reverse"]),
+    ("rotate", &["turn", "spin", "angle"]),
+    ("scale", &["resize", "enlarge", "shrink", "bigger", "smaller", "stretch"]),
+    ("clear", &["empty", "delete", "remove", "wipe"]),
+    ("outline", &["border", "edge", "stroke", "contour"]),
+    ("brightness_contrast", &["lighten", "darken", "brighter", "darker"]),
+    ("hsv", &["hue", "saturation", "tint", "recolor"]),
+    ("invert", &["negative"]),
+    ("replace_color", &["recolor", "swap", "change"]),
+    ("convolve", &["blur", "sharpen", "emboss", "filter"]),
+    ("despeckle", &["noise", "stray", "cleanup", "clean"]),
+    ("shade", &["shadow", "shading", "highlight", "light", "lighting"]),
+    ("finish", &["shadow", "shading", "outline"]),
+    ("set_palette", &["colors", "swatches", "preset"]),
+    ("set_palette_color", &["swatch"]),
+    ("add_ramp", &["shades", "tones", "blend"]),
+    ("quantize_palette", &["reduce", "limit", "fewer"]),
+    ("snap_to_palette", &["match", "nearest"]),
+    ("resize_canvas", &["crop", "extend", "pad", "bigger", "smaller", "size"]),
+    ("scale_sprite", &["resize", "enlarge", "shrink", "bigger", "smaller", "size"]),
+    ("set_color_mode", &["convert", "indexed", "grayscale", "greyscale"]),
+    ("add_slice", &["hitbox", "hit", "nine", "region", "pivot"]),
+];
+
+/// Operations that `word` is another name for, in schema order.
+pub fn ops_called(word: &str) -> Vec<&'static str> {
+    let word = word.to_ascii_lowercase();
+    OP_SYNONYMS.iter().filter(|(_, words)| words.contains(&word.as_str())).map(|(op, _)| *op).collect()
 }
 
 /// `item` with common slips fixed, when any were found: a value quoted twice (`"\"all\""`),
@@ -496,8 +609,11 @@ fn op_error(index: usize, item: &Value, raw: &str) -> EngineError {
             .flatten()
             .filter_map(|v| v["properties"]["op"]["enum"][0].as_str())
             .collect();
-        let nearest = names.iter().map(|n| (edit_distance(unknown, n), *n)).min().filter(|(d, _)| *d <= 3 || *d * 2 <= unknown.len());
-        let hint = nearest.map(|(_, n)| format!(" Did you mean \"{n}\"?")).unwrap_or_default();
+        let nearest = ops_called(unknown).first().copied().or_else(|| {
+            let near = names.iter().map(|n| (edit_distance(unknown, n), *n)).min();
+            near.filter(|(d, _)| *d <= 3 || *d * 2 <= unknown.len()).map(|(_, n)| n)
+        });
+        let hint = nearest.map(|n| format!(" Did you mean \"{n}\"?")).unwrap_or_default();
         format!("Operation {index}: there is no operation \"{unknown}\".{hint} The operations are: {}", names.join(", "))
     } else if let Some(type_name) = untagged_type(raw) {
         let forms = accepted_forms(type_name).unwrap_or_default();

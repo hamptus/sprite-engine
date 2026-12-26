@@ -395,6 +395,10 @@ fn schema_carries_documented_ranges_and_color_pattern() {
     assert!(!ok(&mut v, "BrushSpec", serde_json::json!({ "size": 65 })));
     assert!(!ok(&mut v, "ExportOptions", serde_json::json!({ "format": "png", "scale": 17 })));
     assert!(!ok(&mut v, "PreviewOptions", serde_json::json!({ "scale": 0 })));
+    assert!(ok(&mut v, "PreviewOptions", serde_json::json!({ "scale": 20 })));
+    for json in [serde_json::json!("array"), serde_json::json!("none"), serde_json::json!(false)] {
+        assert!(ok(&mut v, "ExportOptions", serde_json::json!({ "format": "sheet", "sheet": { "json": json } })), "{json}");
+    }
     for good in ["#abc", "#A1B2C3", "#a1b2c3d4", "transparent", "Transparent"] {
         assert!(ok(&mut v, "ColorRef", Value::from(good)), "{good}");
     }
@@ -445,3 +449,50 @@ fn parse_input_explains_untagged_values_with_their_path() {
     assert!(err.message.contains("height"), "{}", err.message);
 }
 
+
+#[test]
+fn other_spellings_of_a_target_and_a_box_mean_the_same() {
+    let parse = |v: Value| parse_ops(&Value::Array(vec![v]).to_string());
+    let same = |a: Value, b: Value| assert_eq!(parse(a.clone()).unwrap_or_else(|e| panic!("{a}: {e:?}")), parse(b).unwrap());
+    use serde_json::json;
+    let rect = json!({ "op": "rect", "target": { "layer": "a", "frame": 2 }, "from": [1, 2], "to": [4, 6], "color": "#ff0000" });
+    same(json!({ "op": "rect", "layer": "a", "frame": 2, "x": 1, "y": 2, "w": 4, "h": 5, "color": "#ff0000" }), rect.clone());
+    same(json!({ "op": "rect", "target": { "layer": "a", "frame": 2 }, "x": 1, "y": 2, "width": 4, "height": 5, "color": "#ff0000" }), rect);
+    same(
+        json!({ "op": "ellipse", "target": "a", "x": -1, "y": 0, "w": 1, "h": 1, "color": "#ff0000" }),
+        json!({ "op": "ellipse", "target": { "layer": "a" }, "from": [-1, 0], "to": [-1, 0], "color": "#ff0000" }),
+    );
+    // An op's own `frames` is not taken for the target's.
+    same(
+        json!({ "op": "shade", "layer": "a", "frames": [0, 1] }),
+        json!({ "op": "shade", "target": { "layer": "a" }, "frames": [0, 1] }),
+    );
+    // text has its own x and y.
+    same(
+        json!({ "op": "text", "layer": "a", "x": 1, "y": 2, "text": "A", "color": "#ff0000" }),
+        json!({ "op": "text", "target": { "layer": "a" }, "x": 1, "y": 2, "text": "A", "color": "#ff0000" }),
+    );
+    // Both spellings at once, an empty box, or a missing side is still an error.
+    for bad in [
+        json!({ "op": "rect", "layer": "a", "from": [0, 0], "to": [1, 1], "x": 0, "y": 0, "w": 2, "h": 2, "color": "#ff0000" }),
+        json!({ "op": "rect", "layer": "a", "target": { "layer": "b" }, "from": [0, 0], "to": [1, 1], "color": "#ff0000" }),
+        json!({ "op": "rect", "layer": "a", "x": 0, "y": 0, "w": 0, "h": 2, "color": "#ff0000" }),
+        json!({ "op": "rect", "layer": "a", "x": 0, "y": 0, "w": 2, "color": "#ff0000" }),
+        json!({ "op": "rect", "layer": "a", "x": 0, "y": 0, "w": 2, "width": 3, "h": 2, "color": "#ff0000" }),
+    ] {
+        assert_eq!(parse(bad.clone()).unwrap_err().code, ErrorCode::InvalidInput, "{bad}");
+    }
+    // The real mistake is named, not the spelling.
+    let err = parse(json!({ "op": "rect", "layer": "a", "x": 0, "y": 0, "w": 2, "h": 2, "color": 5 })).unwrap_err();
+    assert!(err.message.contains("color") && !err.message.contains("unknown field"), "{}", err.message);
+}
+
+#[test]
+fn every_synonym_belongs_to_a_real_op() {
+    let schema = schema_value();
+    let names: Vec<&str> =
+        schema["definitions"]["Op"]["oneOf"].as_array().unwrap().iter().filter_map(|v| v["properties"]["op"]["enum"][0].as_str()).collect();
+    for (op, _) in sprite_engine::schema::OP_SYNONYMS {
+        assert!(names.contains(op), "{op}");
+    }
+}

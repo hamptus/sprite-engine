@@ -5,5 +5,6 @@
 //! over newline-delimited JSON-RPC 2.0 on stdin/stdout.
 
 pub mod protocol;
+pub mod search;
 pub mod store;
 pub mod tools;
