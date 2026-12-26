@@ -181,6 +181,14 @@ fn apply_op(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Resul
                     Ok(())
                 }
                 (ColorModeSpec::Indexed, _) => {
+                    if crate::session::palette_unset(doc) {
+                        // No palette was chosen, so the sprite's own colors become it.
+                        let samples = sample_pixels(doc);
+                        if !samples.iter().any(|c| c.a != 0) {
+                            return Err(EngineError::invalid("Indexed mode needs a palette and this sprite has no palette or colors yet; run set_palette first"));
+                        }
+                        doc.palette = Palette::quantize_from_rgba_samples("Sprite colors", &samples, MAX_PALETTE - 1);
+                    }
                     let mut palette = doc.palette.clone();
                     ensure_transparent(&mut palette, 0)?;
                     doc.palette = palette;
@@ -191,6 +199,9 @@ fn apply_op(doc: &mut Document, op: &Op, created: &mut Vec<CreatedRef>) -> Resul
             }
         }
         Op::SetPaletteLock { locked } => {
+            if *locked {
+                opaque_palette(doc)?;
+            }
             doc.palette_lock = *locked;
             Ok(())
         }

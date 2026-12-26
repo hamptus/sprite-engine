@@ -355,9 +355,11 @@ fn apply_ops_description_lists_every_op_with_its_form() {
     // Some clients never show the instructions, so the method must also ride in the tool descriptions.
     assert!(description("apply_ops").contains("This is a drawing tool, not a style"));
     assert!(description("apply_ops").contains("pixels_grid"));
-    assert!(description("create_sprite").contains("finish"));
+    // Neither the example nor the create text steers toward one look.
+    assert!(!description("create_sprite").contains("finish"));
     let ops_desc = description("apply_ops");
-    let ex = ops_desc.lines().find(|l| l.starts_with("Example of the quick way, a 24x24 mushroom")).expect("apply_ops example");
+    let ex = ops_desc.lines().find(|l| l.starts_with("Example request")).expect("apply_ops example");
+    assert!(!ex.contains("finish") && !ex.contains("shade") && !ex.contains("outline"), "{ex}");
     let mut example: Value = serde_json::from_str(&ex[ex.find('{').unwrap()..]).expect("example is JSON");
     let sprite = extract_sprite_id(&call_tool(&mut store, 3, "create_sprite", json!({ "width": 24, "height": 24 })));
     example["sprite_id"] = json!(sprite);
@@ -468,7 +470,7 @@ fn import_adds_a_file_or_another_sprite_as_a_layer() {
     // Each paste is one undo step, and the file on disk follows. Undo shows the palette again.
     let undone = text_of(&call_tool(&mut store, 6, "undo", json!({ "sprite_id": scene })));
     assert!(!undone.contains("coin 2"), "{undone}");
-    assert!(undone.lines().any(|l| l.starts_with("Palette: 0 #")), "{undone}");
+    assert!(undone.lines().any(|l| l.starts_with("Palette: none set")), "{undone}");
 
     // An import can return a preview of the result.
     let previewed = call_tool(
@@ -1612,5 +1614,105 @@ fn aci_v2_features_work_end_to_end() {
     let r2_txt = text_of(&r2);
     assert!(r2_txt.contains("Redid 2 steps") && r2_txt.contains("History: undo=2, redo=0"), "{r2_txt}");
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn describe_finds_ops_tools_and_recipes_by_plain_words() {
+    let dir = temp_dir("describe_search");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let mut search = |q: &str| text_of(&call_tool(&mut store, 1, "describe", json!({ "query": q })));
+    for (query, first) in [
+        ("circle", "[drawing] ellipse("),
+        ("how do I draw a circle", "[drawing] ellipse("),
+        ("mirror", "[transforms] flip("),
+        ("rectangle", "[drawing] rect("),
+        ("hitbox", "[whole sprite] add_slice("),
+        ("walk cycle legs", "[recipe] Multi-frame animation"),
+        ("undo", "[tool] undo"),
+        ("export gif", "[tool] export"),
+    ] {
+        let found = search(query);
+        assert!(found.starts_with(first), "{query}: {found}");
+        assert!(found.lines().count() <= 10, "{query}: {found}");
+    }
+    let partly = search("circle zzyzx");
+    assert!(partly.starts_with("[drawing] ellipse(") && partly.contains("No match for: zzyzx."), "{partly}");
+    assert!(search("zzyzx").starts_with("Nothing matched"));
+
+    // Looking up a tool, or an op by another name, leads to the right one.
+    assert!(text_of(&call_tool(&mut store, 2, "describe", json!({ "op": "export" }))).starts_with("[tool] export"));
+    let circle = call_tool(&mut store, 3, "describe", json!({ "op": "circle" }));
+    assert!(circle["content"][0]["text"].as_str().unwrap().contains("Closest ops: ellipse"), "{circle}");
+    let bad = call_tool(&mut store, 4, "create_sprite", json!({ "width": 8, "height": 8, "ops": [{ "op": "circle" }] }));
+    let err: Value = serde_json::from_str(bad["content"][0]["text"].as_str().unwrap()).unwrap();
+    let message = err["message"].as_str().unwrap();
+    assert!(message.contains("Did you mean \"ellipse\"?") && message.contains("Did you mean:\n  - ellipse("), "{message}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_sprite_has_no_palette_until_one_is_chosen() {
+    let dir = temp_dir("no_palette");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let created = call_tool(&mut store, 1, "create_sprite", json!({ "width": 16, "height": 16 }));
+    let id = extract_sprite_id(&created);
+    let text = text_of(&created);
+    assert!(text.contains("no palette set") && text.contains("Palette: none set") && !text.contains("#be4a2f"), "{text}");
+
+    // Any color goes, and shading adds nothing to a palette nobody chose.
+    let drawn = text_of(&call_tool(&mut store, 2, "apply_ops", json!({ "sprite_id": id, "preview": true, "ops": [
+        { "op": "rect", "layer": "Layer 1", "x": 3, "y": 3, "w": 9, "h": 9, "color": "#123456", "filled": true }, { "op": "finish" }] })));
+    assert!(!drawn.contains("off-palette") && !drawn.contains("not in the palette"), "{drawn}");
+    assert!(drawn.contains("no palette set"), "{drawn}");
+
+    // It stays that way when another server opens the file.
+    drop(store);
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let again = text_of(&call_tool(&mut store, 3, "apply_ops", json!({ "sprite_id": id, "ops": [{ "op": "pixels", "layer": 1, "points": [[0, 0]], "color": "#fedcba" }] })));
+    assert!(again.contains("no palette set") && !again.contains("not in the palette"), "{again}");
+
+    // A chosen palette is kept to as before.
+    let chosen = text_of(&call_tool(&mut store, 4, "create_sprite", json!({ "width": 8, "height": 8, "palette": "pico-8", "ops": [{ "op": "pixels", "layer": 1, "points": [[0, 0]], "color": "#123456" }] })));
+    assert!(chosen.contains("not in the palette (#123456)"), "{chosen}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_oversized_preview_is_reduced_and_says_so() {
+    let dir = temp_dir("reduced_preview");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let id = extract_sprite_id(&call_tool(&mut store, 1, "create_sprite", json!({ "width": 200, "height": 100 })));
+    let r = call_tool(&mut store, 2, "render_preview", json!({ "sprite_id": id, "scale": 16, "style": "clean" }));
+    assert_ne!(r["isError"], json!(true), "{r}");
+    assert_eq!(png_size(&r), (2000, 1000));
+    assert!(text_of(&r).contains("Scale 16 is over the limit"), "{r}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_blank_sprite_can_be_labelled_previewed_and_exported() {
+    let dir = temp_dir("blank_extras");
+    let mut store = LocalStore::open(StoreConfig::new(dir.clone(), None)).unwrap();
+    let images = |r: &Value| r["content"].as_array().unwrap().iter().filter(|c| c["type"] == "image").count();
+
+    let labelled = call_tool(&mut store, 1, "create_sprite", json!({ "width": 8, "height": 8, "label": "blank canvas" }));
+    assert!(text_of(&labelled).contains("Created sprite") && text_of(&labelled).contains("no step to name"), "{labelled}");
+
+    let both = call_tool(&mut store, 2, "create_sprite", json!({ "width": 8, "height": 8, "ops": [], "preview": "both", "legend": { "a": "#ff0000" },
+        "export": { "format": "sheet", "filename": "blank.png", "sheet": { "json": false, "extrude": 0 } } }));
+    assert_eq!(images(&both), 2, "{both}");
+    assert!(dir.join("exports/blank.png").exists() && !dir.join("exports/blank.png.png").exists());
+
+    // The legend is remembered for later batches.
+    let id = extract_sprite_id(&both);
+    let grid = call_tool(&mut store, 3, "apply_ops", json!({ "sprite_id": id, "ops": [{ "op": "pixels_grid", "layer": 1, "x": 0, "y": 0, "rows": ["a"] }] }));
+    assert!(text_of(&grid).contains("1 px"), "{grid}");
+
+    // A request that cannot be met leaves no sprite behind.
+    let before = text_of(&call_tool(&mut store, 4, "list_sprites", json!({})));
+    let bad = call_tool(&mut store, 5, "create_sprite", json!({ "width": 8, "height": 8, "preview": { "frames": 7 } }));
+    assert_eq!(bad["isError"], json!(true), "{bad}");
+    assert_eq!(before.matches("sprite_id").count(), text_of(&call_tool(&mut store, 6, "list_sprites", json!({}))).matches("sprite_id").count());
     let _ = fs::remove_dir_all(&dir);
 }

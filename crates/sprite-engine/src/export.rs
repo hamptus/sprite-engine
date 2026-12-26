@@ -6,7 +6,8 @@ use crate::{
     refs::{find_tag, resolve_frames, resolve_layer, FrameSel, LayerRef},
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::{de::Error as _, Deserialize, Serialize, Deserializer};
+use serde_json::Value;
 use sprite_core::{
     codecs::{
         aseprite::encode_aseprite,
@@ -73,6 +74,39 @@ pub enum SheetJson {
     Hash,
     /// A list of frames with a `filename` field (Aseprite `json-array`).
     Array,
+    /// No JSON file, only the image.
+    None,
+}
+
+/// The JSON forms `sheet.json` takes: a shape by name, or whether to write the file at all.
+#[derive(JsonSchema)]
+#[serde(untagged)]
+#[allow(dead_code)] // Only describes the schema; `sheet_json` reads the value.
+enum SheetJsonForm {
+    /// The shape of the JSON file.
+    Shape(SheetJson),
+    /// `true` for the default shape, or `false` for no JSON file.
+    Write(bool),
+}
+
+/// Reads `sheet.json`: `false` writes no JSON file and `true` is the default shape.
+fn sheet_json<'de, D: Deserializer<'de>>(de: D) -> Result<SheetJson, D::Error> {
+    match Value::deserialize(de)? {
+        Value::Bool(true) => Ok(SheetJson::Hash),
+        Value::Bool(false) => Ok(SheetJson::None),
+        other => SheetJson::deserialize(&other).map_err(|_| D::Error::custom("expected \"hash\", \"array\", \"none\", true, or false")),
+    }
+}
+
+/// Reads a switch given as `true` or `false`, or as 1 or 0.
+fn switch<'de, D: Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    let value = Value::deserialize(de)?;
+    match (value.as_bool(), value.as_u64()) {
+        (Some(on), _) => Ok(on),
+        (_, Some(0)) => Ok(false),
+        (_, Some(1)) => Ok(true),
+        _ => Err(D::Error::custom(format!("expected true or false, got {value}"))),
+    }
 }
 
 /// Sprite sheet settings, matching the Aseprite CLI flags in each description.
@@ -95,21 +129,22 @@ pub struct SheetOptions {
     pub inner_padding: u32,
     /// Crop each frame to its visible pixels; the JSON `spriteSourceSize` gives the crop. An empty
     /// frame becomes 1x1 (`--trim`). Default false.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "switch")]
     pub trim: bool,
     /// Repeat each frame's edge pixels one pixel outward, to stop texture bleeding
     /// (`--extrude`). Default false.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "switch")]
     pub extrude: bool,
-    /// `"hash"` (default) or `"array"`.
-    #[serde(default)]
+    /// `"hash"` (default) or `"array"`. `"none"` or `false` writes only the image.
+    #[serde(default, deserialize_with = "sheet_json")]
+    #[schemars(with = "SheetJsonForm")]
     pub json: SheetJson,
     /// One set of frames per visible layer, bottom layer first (`--split-layers`). Default false.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "switch")]
     pub split_layers: bool,
     /// One set of frames per tag, so frames in two tags appear twice and untagged frames are left
     /// out (`--split-tags`). Ignored when `frames` selects a tag. Default false.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "switch")]
     pub split_tags: bool,
     /// Frame names in the JSON (`--filename-format`). Placeholders: `{title}` (sprite name),
     /// `{frame}` (counts from 0 in each tag or selection; `{frame1}` counts from 1, `{frame001}`
@@ -448,7 +483,7 @@ pub fn start(doc: &Document, opts: &ExportOptions) -> Result<ExportJob, EngineEr
             let core = SpritesheetExportOptions {
                 layout,
                 json_format: match sheet.json {
-                    SheetJson::Hash => AtlasJsonFormat::Hash,
+                    SheetJson::Hash | SheetJson::None => AtlasJsonFormat::Hash,
                     SheetJson::Array => AtlasJsonFormat::Array,
                 },
                 trim: sheet.trim,
@@ -479,10 +514,11 @@ pub fn start(doc: &Document, opts: &ExportOptions) -> Result<ExportJob, EngineEr
                 }
             })?;
             check_budget(artifact.png_bytes.len() as u64 + artifact.metadata_json.len() as u64)?;
-            Ok(ExportJob::ready(vec![
-                file(image_name, "image/png", artifact.png_bytes),
-                file(format!("{base}.json"), "application/json", artifact.metadata_json.into_bytes()),
-            ]))
+            let mut files = vec![file(image_name, "image/png", artifact.png_bytes)];
+            if sheet.json != SheetJson::None {
+                files.push(file(format!("{base}.json"), "application/json", artifact.metadata_json.into_bytes()));
+            }
+            Ok(ExportJob::ready(files))
         }
     }
 }

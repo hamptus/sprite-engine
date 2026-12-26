@@ -809,3 +809,26 @@ fn common_slips_in_ops_are_taken_as_meant() {
     assert_eq!(ops.len(), 3);
     assert!(sprite_engine::schema::parse_ops(r#"[{"op": "set_frame_duration", "frames": "most", "duration_ms": 1}]"#).is_err());
 }
+
+#[test]
+fn modes_that_need_a_palette_get_one_from_the_art_or_ask() {
+    // Indexed mode takes the sprite's own colors when no palette was chosen.
+    let mut s = session(json!({ "width": 4, "height": 4 }));
+    let err = apply(&mut s, json!([{ "op": "set_color_mode", "mode": "indexed" }])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    let err = apply(&mut s, json!([{ "op": "set_palette_lock", "locked": true }])).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    apply(&mut s, json!([
+        { "op": "pixels", "target": target(), "points": [[0, 0]], "color": "#123456" },
+        { "op": "pixels", "target": target(), "points": [[1, 0]], "color": "#fedcba" },
+        { "op": "set_color_mode", "mode": "indexed" }
+    ]))
+    .unwrap();
+    assert_eq!(px(&s, "Layer 1", 0, 0, 0).to_hex(false).to_lowercase(), "#123456");
+    assert_eq!(px(&s, "Layer 1", 0, 1, 0).to_hex(false).to_lowercase(), "#fedcba");
+
+    // Asking for those modes at creation still works without naming a palette.
+    for spec in [json!({ "width": 4, "height": 4, "color_mode": "indexed" }), json!({ "width": 4, "height": 4, "palette_lock": true })] {
+        assert!(session(spec).summary().palette_size > 2);
+    }
+}
